@@ -18,7 +18,7 @@
  *   getTopicList         动态流          {paged, circle_id, type, order_by, role, file, author}
  *   getDataByTopicId     动态详情        {topic_id}
  *   topicVote            点赞            {topic_id, index}
- *   getTopicCommentList  评论列表        {topicId, paged, orderBy}
+ *   getTopicCommentList  评论列表        {topicId, paged, orderBy}（orderBy 仅 ASC|DESC）
  *   commentSubmit        提交评论        {comment_post_ID, comment, comment_parent}
  *   insertCircleTopic    发布动态        {type, circle, title, content}
  *   joinCircle           加入圈子        {circle_id}
@@ -35,6 +35,16 @@
   const PAGE_SIZE = 20;
   const MAX_CONTENT = 2000;
 
+  /**
+   * 站点 getTopicCommentList 的 orderBy 枚举只有 ASC / DESC。
+   * 实测（2026-12-10）：orderBy:'new' → 403 circle_error「参数错误」，
+   * 不传 orderBy → 403 circle_error「错误的参数」，只有 ASC/DESC 返回 200。
+   * 因此这里维护白名单，白名单外的值一律回落到 DESC，
+   * 杜绝再传出站点不认的排序值导致整块评论永远打不开。
+   */
+  const COMMENT_ORDER = ['ASC', 'DESC'];
+  const COMMENT_ORDER_DEFAULT = 'DESC';
+
   /* ==========================================================================
    * 状态
    * ========================================================================== */
@@ -47,8 +57,13 @@
   const feed = { list: [], paged: 0, pages: 1, locked: false, loaded: false };
   /** 当前打开的动态详情。 */
   let openTopic = null;
-  /** 评论列表状态。 */
-  const comments = { list: [], paged: 0, pages: 1, locked: false };
+  /**
+   * 评论列表状态。
+   * locked 是「请求在途」标记；lockTopic 记录这次在途请求属于哪条动态。
+   * 用户快速关闭详情再打开另一条动态时必须靠 lockTopic 丢弃过期响应，
+   * 否则上一条动态的响应会把 locked 占住，新详情永远停在骨架屏。
+   */
+  const comments = { list: [], paged: 0, pages: 1, locked: false, lockTopic: 0, error: '' };
 
   /* ==========================================================================
    * 工具
@@ -457,6 +472,8 @@
     } : { topic_id: num(topicId) };
     comments.list = [];
     comments.paged = 0;
+    comments.pages = 1;
+    comments.error = '';
     renderTopicLayer();
     ui.stack.push('circle');
     loadComments(true);
@@ -501,77 +518,286 @@
       '<button class="tg-ctopic__send" data-action="circle-reply" type="button">' + icon('i-send') + '</button>' +
       '</div>' +
       '</div>';
+    // 重新渲染详情层（如详情内点赞）时保留已加载的评论，
+    // 否则评论会被骨架屏覆盖且不再触发拉取，用户体感同样是「评论打不开」。
+    if (comments.list.length || comments.error) {
+      if (comments.error) renderCommentsError();
+      else renderComments();
+    }
   }
 
-  /** 拉取评论（getTopicCommentList）。 */
+  /* ==========================================================================
+   * 评论归一
+   * ========================================================================== */
+
+  /** 排序值白名单归一：非法值回落到 DESC（站点只认 ASC / DESC）。 */
+  function safeOrderBy(v) {
+    const s = String(v || '').toUpperCase();
+    return COMMENT_ORDER.indexOf(s) >= 0 ? s : COMMENT_ORDER_DEFAULT;
+  }
+
+  /** 详情层是否仍停在指定动态上（用户可能已关闭或切到别的动态）。 */
+  function isCurrentTopic(topicId) {
+    return !!openTopic && num(openTopic.topic_id) === num(topicId);
+  }
+
+  /** 从站点 date 字段的 HTML 片段里抽 datetime（如 `<time datetime="2026-12-06 08:55:37">`）。 */
+  function pickDatetime(html) {
+    const m = /datetime\s*=\s*["']([^"']+)["']/i.exec(String(html || ''));
+    return m ? m[1] : '';
+  }
+
+  /**
+   * 归一评论时间 → 秒级时间戳。
+   * 站点 getTopicCommentList 的真实字段是 `__date`（'YYYY-MM-DD HH:mm:ss' 字符串），
+   * `_date`（人类可读，如「12月6日」），`date` 是 HTML 片段而不是时间戳，
+   * 旧实现 `num(c.date)` 必然得到 0，渲染出来就是 1970 年 / 空白。
+   * 解析失败统一返回 0，渲染层遇到 0 直接不渲染时间，绝不出现 NaN / 1970。
+   * @param {Object} c 站点原始评论
+   * @returns {number} 秒级时间戳，无法解析为 0
+   */
+  function commentTime(c) {
+    if (!c || typeof c !== 'object') return 0;
+    const candidates = [c.__date, c._date, pickDatetime(c.date), c.date, c.time, c.created];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const v = candidates[i];
+      if (v === null || v === undefined || v === '') continue;
+      if (typeof v === 'number') {
+        if (v > 0) return v > 1e11 ? Math.floor(v / 1000) : v;
+        continue;
+      }
+      const s = String(v);
+      if (/^\d+$/.test(s)) {
+        const n = num(s);
+        if (n > 0) return n > 1e11 ? Math.floor(n / 1000) : n;
+        continue;
+      }
+      // 'YYYY-MM-DD HH:mm:ss' 在部分 WebView 里 Date.parse 会 fail，先规范成近似 ISO。
+      const iso = s.replace(' ', 'T');
+      let parsed = Date.parse(iso);
+      if (isNaN(parsed)) parsed = Date.parse(s);
+      if (!isNaN(parsed)) return Math.floor(parsed / 1000);
+    }
+    return 0;
+  }
+
+  /** 文案里是否含中文（站点原始错误多为英文 code 串，不宜直接展示给用户）。 */
+  function hasCJK(s) {
+    return /[\u4e00-\u9fa5]/.test(String(s || ''));
+  }
+
+  /**
+   * 把评论接口失败归一成用户可读的中文文案。
+   * 403（circle_error 参数错误）不再暴露站点原始英文硬报错。
+   * @param {Object} res api.js 的 envelope {ok, status, message, reason}
+   * @returns {string}
+   */
+  function commentErrorText(res) {
+    const status = num(res && res.status);
+    const reason = String((res && res.reason) || '');
+    const msg = String((res && res.message) || '');
+    if (status === 401 || reason === 'auth') return '请先登录之后再查看评论';
+    if (status === 403 || reason === 'param') return '评论暂时打不开，请稍后重试';
+    if (status === 0 || reason === 'network') return '网络不太稳定，请稍后重试';
+    if (status === 404) return '这条动态的评论接口不可用';
+    return hasCJK(msg) ? msg : '评论加载失败，请稍后重试';
+  }
+
+  /* ==========================================================================
+   * 评论拉取 / 渲染
+   * ========================================================================== */
+
+  /**
+   * 拉取评论（getTopicCommentList）。
+   * 改动要点：
+   *   1. orderBy 只传站点认识的 ASC / DESC（原 'new' 直接 403，评论永远空）；
+   *   2. 失败必须收敛成可见错误态，不能 return 走人把骨架屏留在屏幕上；
+   *   3. 过期响应（已切到别的动态）必须丢弃，避免污染当前详情。
+   * @param {boolean} reset true = 从第一页重新拉取
+   * @returns {Promise<void>}
+   */
   function loadComments(reset) {
-    if (!openTopic || comments.locked) return Promise.resolve();
+    if (!openTopic) return Promise.resolve();
+    const topicId = num(openTopic.topic_id);
+    // 同一条动态的在途请求去重；属于上一条动态的在途请求不拦，否则新详情会一直停在骨架屏。
+    if (comments.locked && comments.lockTopic === topicId) return Promise.resolve();
     comments.locked = true;
+    comments.lockTopic = topicId;
+    comments.error = '';
     if (reset) {
       comments.paged = 0;
       comments.list = [];
+      comments.pages = 1;
+      renderCommentsSkeleton();
     }
     const paged = comments.paged + 1;
     return call('getTopicCommentList', {
       topicId: openTopic.topic_id,
       paged: paged,
-      orderBy: 'new'
+      // 默认 DESC；将来若要支持排序切换，只往 openTopic.orderBy 塞 'ASC'|'DESC'，
+      // 白名单会把 'new' 这类站点不认的值兜回 DESC。
+      orderBy: safeOrderBy(openTopic.orderBy)
     }).then(function (res) {
+      // 已切到别的动态：这次响应整包丢弃，locked 属于当前在途请求，不能在这里清。
+      if (comments.lockTopic !== topicId) return;
       comments.locked = false;
-      if (!res || !res.ok) return;
+      if (!res || !res.ok) {
+        // 失败必须收敛成可见状态（覆盖骨架屏），否则用户只看到「打不开」。
+        handleCommentsFailure(commentErrorText(res));
+        return;
+      }
       const data = res.data || {};
       // 与 loadFeed 同理：代理可能已把站点 data 上抽一层，res.data 本身就是评论数组。
       const list = Array.isArray(res.data)
         ? res.data
         : (data.data || data.list || data.comments || []);
-      const pages = num(data.pages) || 1;
+      const pages = num(data.pages);
       comments.paged = paged;
+      // pages 为 0 是站点明确的「没有更多」，不要兜成 1 造成永远显示「加载更多」。
       comments.pages = pages;
-      comments.list = comments.list.concat((Array.isArray(list) ? list : []).map(normalizeComment));
-      renderComments();
+      comments.list = comments.list.concat(
+        (Array.isArray(list) ? list : []).map(normalizeComment).filter(Boolean)
+      );
+      if (isCurrentTopic(topicId)) renderComments();
     }).catch(function () {
+      if (comments.lockTopic !== topicId) return;
       comments.locked = false;
+      handleCommentsFailure('网络不太稳定，请稍后重试');
     });
   }
 
-  /** 归一评论项。 */
+  /**
+   * 评论拉取失败的 UI 收敛。
+   * 没有数据时落成可见错误态（覆盖骨架屏）；已有评论时（「加载更多」失败）
+   * 只 toast 提示，不能把用户已经看到的评论整块覆盖掉。
+   * @param {string} message 可读中文文案
+   */
+  function handleCommentsFailure(message) {
+    const text = message || '评论加载失败，请稍后重试';
+    if (comments.list.length) {
+      comments.error = '';
+      TG.toast(text, 'warn');
+      return;
+    }
+    comments.error = text;
+    renderCommentsError();
+  }
+
+  /**
+   * 归一评论项。
+   * 站点真实字段（b2/v1 getTopicCommentList，实测 2026-12-10）：
+   *   comment_ID / comment_content / comment_author{name,avatar,avatar_webp} /
+   *   __date(字符串) / _date(人类可读) / date(HTML 片段) / parent / child_comments{list,...}
+   * 旧实现读的是 comment_id / content / author / date(当时间戳)，全部对不上，
+   * 结果渲染出「匿名 + 空内容 + 无时间」。旧字段保留为兜底以兼容改版。
+   * @param {Object} c
+   * @returns {Object|null} {id, content, author, time, parent, children}
+   */
   function normalizeComment(c) {
-    if (!c) return null;
-    const a = c.author || c.user || {};
+    if (!c || typeof c !== 'object') return null;
+    const a = c.comment_author || c.author || c.user || {};
+    const rawChildren = (c.child_comments && c.child_comments.list) || c.children || [];
+    const children = (Array.isArray(rawChildren) ? rawChildren : [])
+      .map(normalizeComment)
+      .filter(Boolean);
     return {
-      id: num(c.comment_id || c.id),
-      content: String(c.content || c.comment || c.text || ''),
+      id: num(c.comment_ID || c.comment_id || c.id),
+      content: String(c.comment_content || c.content || c.comment || c.text || ''),
       author: {
         name: String(a.name || a.nickname || a.display_name || '匿名'),
-        avatar: a.avatar || a.user_avatar || a.avatar_url || ''
+        avatar: a.avatar || a.avatar_webp || a.user_avatar || a.avatar_url || ''
       },
-      time: num(c.date || c.time || c.created),
-      parent: num(c.comment_parent || 0)
+      time: commentTime(c),
+      parent: num(c.parent || c.comment_parent || 0),
+      children: children
     };
+  }
+
+  /** 渲染评论骨架屏（重置拉取时占位；失败态会把它覆盖掉）。 */
+  function renderCommentsSkeleton() {
+    const box = document.getElementById('cComments');
+    if (!box) return;
+    box.innerHTML = ui.skeleton('comment');
+  }
+
+  /**
+   * 渲染评论错误态。
+   * 原实现在拿到 !res.ok 时直接 return，骨架屏永远不消失、也没有任何提示，
+   * 用户看到的就是「评论打不开」。任何失败都必须收敛到这个可见状态。
+   */
+  function renderCommentsError() {
+    const box = document.getElementById('cComments');
+    if (!box) return;
+    box.innerHTML = ui.empty({
+      icon: 'i-chat',
+      title: '评论加载失败',
+      desc: comments.error || '下拉重试',
+      action: { label: '重新加载', action: 'circle-comments-retry' }
+    });
+  }
+
+  /**
+   * 单条评论 HTML（复用 .tg-comment 结构）。
+   * @param {Object} c 归一后的评论
+   * @param {boolean} isChild true = 二级回复（加 tg-comment--child 并用间距变量缩进）
+   * @returns {string}
+   */
+  function commentHTML(c, isChild) {
+    if (!c) return '';
+    const name = (c.author && c.author.name) ? c.author.name : '匿名';
+    const time = ago(c.time);
+    // styles.css 里暂无 tg-comment--child 规则，缩进用现有间距变量内联，
+    // 避免为一行缩进去改 3 份 styles.css 与版本号（版本由主理人统一收紧）。
+    const cls = 'tg-comment' + (isChild ? ' tg-comment--child' : '');
+    const style = isChild ? ' style="margin-left: var(--sp-5)"' : '';
+    // 正文为空时不留空 <p>，给占位文案，避免出现空瘪的评论行。
+    const text = c.content
+      ? esc(c.content)
+      : '（这条评论没有文字内容）';
+    return '<div class="' + cls + '"' + style + '>' +
+      '<span class="tg-comment__avatar">' + ui.avatar(name, (c.author && c.author.avatar) || '', 'tg-avatar--32') + '</span>' +
+      '<div class="tg-comment__body">' +
+      '<div class="tg-comment__meta">' +
+      '<span>' + esc(name) + '</span>' +
+      (time ? '<span>' + time + '</span>' : '') +
+      '</div>' +
+      '<p class="tg-comment__text">' + text + '</p>' +
+      '</div>' +
+      '</div>';
   }
 
   /** 渲染评论列表。 */
   function renderComments() {
     const box = document.getElementById('cComments');
-    if (!box) return;
+    if (!box) return; // 详情层已关闭：安全返回
     if (!comments.list.length) {
       box.innerHTML = ui.empty({ icon: 'i-chat', title: '还没有评论', desc: '来抢沙发' });
       return;
     }
-    const items = comments.list.map(function (c) {
-      return '<div class="tg-comment">' +
-        '<span class="tg-comment__avatar">' + ui.avatar(c.author.name, c.author.avatar, 'tg-avatar--32') + '</span>' +
-        '<div class="tg-comment__body">' +
-        '<div class="tg-comment__meta"><span>' + esc(c.author.name) + '</span><span>' + ago(c.time) + '</span></div>' +
-        '<p class="tg-comment__text">' + esc(c.content) + '</p>' +
-        '</div>' +
-        '</div>';
-    }).join('');
-    let more = '';
-    if (comments.paged < comments.pages) {
-      more = '<button class="tg-circle-more" data-action="circle-comments-more" type="button">' + icon('i-refresh') + '加载更多评论</button>';
+    const html = [];
+    for (let i = 0; i < comments.list.length; i += 1) {
+      const c = comments.list[i];
+      if (!c) continue;
+      const kids = (c.children || []).filter(function (k) { return k && k.content; });
+      // 既没有正文也没有回复的评论直接跳过，不渲染空行。
+      if (!c.content && !kids.length) continue;
+      html.push(commentHTML(c, false));
+      // 二级回复只展开一层，与主评论同级插在评论容器里以复用容器的 gap 间距。
+      for (let j = 0; j < kids.length; j += 1) {
+        html.push(commentHTML(kids[j], true));
+      }
     }
-    box.innerHTML = items + more;
+    if (!html.length) {
+      box.innerHTML = ui.empty({ icon: 'i-chat', title: '还没有评论', desc: '来抢沙发' });
+      return;
+    }
+    let more = '';
+    // pages 为 0 表示站点明确返回「没有评论」（{list:[],pages:0}），不要显示「加载更多」。
+    if (comments.pages > 0 && comments.paged < comments.pages) {
+      more = '<button class="tg-circle-more" data-action="circle-comments-more" type="button">' +
+        icon('i-refresh') + '加载更多评论' + '</button>';
+    }
+    box.innerHTML = html.join('') + more;
   }
 
   /** 提交评论（commentSubmit）。 */
@@ -738,6 +964,10 @@
     });
     ui.on('circle-comments-more', function () {
       loadComments(false);
+    });
+    // 评论错误态的「重新加载」：必须能自己自愈，不依赖用户去下拉刷新整页。
+    ui.on('circle-comments-retry', function () {
+      loadComments(true);
     });
     ui.on('circle-submit-post', function () {
       submitPost();

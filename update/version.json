@@ -1,11 +1,12 @@
 {
-  "version": "3.0.16",
-  "versionCode": 30016,
+  "version": "3.0.17",
+  "versionCode": 30017,
   "releasedAt": "2026-12-10",
   "size": 201797894,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
+    "3.0.17：修复灵异圈评论打不开（排序值非法导致403、评论字段映射错误、失败无提示）",
     "3.0.16：全新推特风格UI + 修复灵异圈空白(activate漏circle)",
     "3.0.15：修复v3.0.14崩溃(profile.js资源缺失)",
     "3.0.14：修复灵异圈抓不到(order_by参数)、相关故事排版错乱(行宽塌陷)",
@@ -27,6 +28,6 @@
     "音色面板改为只显示真实可用的音色：离线引擎只显示「小雅（离线）」，不再显示无法使用的假选项，联网后可用更多音色",
     "开屏动画去掉「能听、能点赞、能签到」等宣传文案，只保留应用名与进度条"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.0.16.bin",
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.0.17.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json"
 }
