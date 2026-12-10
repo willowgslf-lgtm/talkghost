@@ -81,12 +81,43 @@ i.b2-vrenzhengguanli{ position:absolute; bottom:-5px; right:-5px; font-weight:40
 .user-w-name .b2-vrenzhengguanli{ position:initial }
 ```
 
+### 2.1 ✅ 认证色已补齐：真源是 `verify_icon` 里的 `b2-color` class
+
+第一次只 grep `b2-vrenzhengguanli` 是**漏了**。站点真实 API 返回的 `verify_icon` 值是（实测自 `site_probe/topiclist.json` 真实快照）：
+
+```json
+"verify_icon": "<i class=\"b2-vrenzhengguanli b2font b2-color\"></i>"
+```
+
+真正给颜色的是 **`b2-color`**（不是 `b2-vrenzhengguanli`），定义在子主题内联样式块（页面第 5 个 `<style>`，wordpress 自定义 CSS）：
+
+```css
+.b2-color { color: #000000 !important }
+```
+
 | 项 | 实测值 | App 落地 |
 | --- | --- | --- |
-| `b2-vrenzhengguanli` 的 `color` | **未取到（无此声明）** | 不设 token，直接 `color: currentColor` |
-| `b2-vrenzhengguanli` 的 `background` | **未取到（无此声明）** | 同上 |
-| 字体族 | `.b2font`（b2 自带图标字体，经 `@font-face` 引入） | App 用 `#i-verify` 内联 SVG，**不复刻图标字体**（不引外部字体文件，符合「零外部引用」） |
-| 图标形状 | 站点是字体 glyph（§4 未取到 glyph 形状，须人工比对截图） | 降级为 App 现有 `tg-badge--verify` 的勾选图标，**并在验收中标注「形状未逐像素复刻」** |
+| 认证图标颜色 | **`#000000`**（`.b2-color`，带 `!important`） | `--badge-verify-fg: #000000`；暗色下站点靠整页滤镜反相 → 白，App 用 `currentColor`（见 §4 暗色口径） |
+| `b2-vrenzhengguanli` 的 `color` / `background` | 无（仅定位：`position:absolute;bottom:-5px;right:-5px`） | 不设色 |
+| 字体族 | `.b2font`（站点图标字体，`@font-face` 引入） | App 用内联 SVG `#i-verify`，**不引外部字体**（守住「零外部引用」） |
+| 图标形状 | 字体 glyph（`b2-vrenzhengguanli` 字形），**形状未逐像素比对** | 降级为现有勾选图标 + 验收标注「形状未逐像素复刻」；需 glyph 精确复刻请提供该字体的 SVG 或截图 |
+| 认证文案 | `verify` = `user_title` = `"灵异事件特别调查员"`（**实测两者同值**） | 原样显示，不加工不截断存储 |
+
+> 站点模板还有一处：`<h2>{{userData.name}}<span v-if="userData.user_title">已认证</span></h2>` —— 即 `user_title` 存在时名字旁还会打「已认证」三字。是否复刻由产品侧定（我建议**不复刻**，否则每个认证用户名字后面都多三个字，信息冗余）。
+
+### 2.2 等级 chip 的真实 HTML（不只是 `LV.n`）
+
+实测 `author.lv.lv.icon`：
+
+```html
+<span class="lv-icon user-lv b2-lv2"><b>通灵学士</b><i>lv2</i></span>
+```
+
+| 站点构成 | App 现状 | 差异 |
+| --- | --- | --- |
+| `<b>通灵学士</b>` 等级**名称**（`lv.lv.name`）+ `<i>lv2</i>` 等级**编号**（`lv.lv.lv`），同处一个 chip | 只显示 `LV.2` | **站点显示「名称 + 编号」，App 只有编号** → P0-9「等级」项按逐字一致会判不一致 |
+
+> 需产品侧定：等级 chip 是否也显示名称（如「通灵学士 lv2」）。字段已在 payload 里（`author.lv.lv.name`），实现零成本；但会让作者行变长。**建议显示名称**，否则「逐字一致」过不了。
 
 **关键机制（必须写进实现）**：站点认证有两条渲染路径
 
@@ -133,6 +164,38 @@ i.b2-vrenzhengguanli{ position:absolute; bottom:-5px; right:-5px; font-weight:40
 
 **未取到项**：`lv18` 及以上 —— 站点 CSS 只到 `b2-lv17`，若线上出现更高等级，属未收录 → 降级 + `unknown-badge-class`。
 
+### 3.1 暗色档位标注（PM §6.4 E3：暗色只验可读，不验逐色）
+
+站点暗色是**整页 CSS 滤镜**（`html.b2dm-dark{filter:invert(1) hue-rotate(180deg)}`），18 档色在暗色下会被整体反相。App 做不到也不应逐档复刻反相结果（那会连带把文字、图片、品牌标一起反相）。
+
+**口径**：亮色**逐档逐色复刻**（18/18 硬验收）；暗色**只验可读**，档位允许等效替换。
+
+| 档 | 亮色 BG | 在 `#18191A` 画布上的可读性 | 暗色处置 |
+| --- | --- | --- | --- |
+| lv0 | `#E7C6D8` | 浅粉，白色文字 7.1:1 但**块面过亮，刺眼** | **暗色专用**：降明度至 `#7A5A6B` 一类中调色，字色 `#F2E8EE` |
+| lv1 | `#D8BFD8` | 同上（蓟紫，块面过亮） | **暗色专用**：降明度，字色提亮 |
+| lv2 | `#008B8B` | 深青，可读 | ✅ 暗色沿用 |
+| lv3 | `#7FFFAA` | 亮薄荷，**块面过亮** | **暗色专用**：降明度 |
+| lv4 | `#ADFF2F` | 绿黄，**块面过亮** | **暗色专用**：降明度 |
+| lv5 | `#556B2F` | 橄榄，暗底上偏暗但够区分 | ✅ 暗色沿用（可微提亮） |
+| lv6 | `#FFFF00` | 纯黄，**最刺眼** | **暗色专用**：降明度至 `#8A7A00` 一类 |
+| lv7 | `#FFD700` | 金，**块面过亮** | **暗色专用**：降明度 |
+| lv8 | `#8B4513` | 棕，可读 | ✅ 暗色沿用 |
+| lv9 | `#FF4500` | 橙红，可读 | ✅ 暗色沿用 |
+| lv10 | `#FF0000` | 纯红，可读 | ✅ 暗色沿用 |
+| lv11 | `#006400` | 深绿，**暗底上偏暗** | **暗色专用**：提亮至 `#1E8E3E` 一类 |
+| lv12 | `#20B2AA` | 浅海绿，可读 | ✅ 暗色沿用 |
+| lv13 | `#AFEEEE` | 淡青，**块面过亮** | **暗色专用**：降明度 |
+| lv14 | `#4169E1` | 皇家蓝，可读 | ✅ 暗色沿用 |
+| lv15 | `#8A2BE2` | 蓝紫，可读 | ✅ 暗色沿用 |
+| lv16 | `#FF69B4` | 亮粉，**块面过亮** | **暗色专用**：降明度 |
+| lv17 | `#8F1D18` | 暗红，可读 | ✅ 暗色沿用（可微提亮） |
+
+**结论：10 档亮色沿用（lv2/5/8/9/10/12/14/15/17 + 视情况），8 档需暗色等效替换（lv0/1/3/4/6/7/11/13/16 中的过亮与过暗项）。**
+
+> **实现纪律**：暗色不是随手调，必须**成对定义**——`TG.badge.COLORS.lv[i] = { light:[bg,fg], dark:[bg,fg] }`，暗色值由设计/前端在实现时一次性定好并**截图可读性验证**，不要运行时算亮度。定完后在 `v310_badge_parity_check.js` 里断言「暗色 18 档全部存在且 fg/bg 对比度 ≥ 3:1」。
+> **验收边界**：亮色逐色比对（硬）；暗色只验「文字可读、块面不刺眼、18 档彼此可区分」（不逐色比对）。这是 PM §6.4 E3 给的豁免，不是偷懒。
+
 ---
 
 ## 4. 称号 `user_title` · `.user-title`
@@ -147,10 +210,20 @@ i.b2-vrenzhengguanli{ position:absolute; bottom:-5px; right:-5px; font-weight:40
 | 排版 | `-webkit-line-clamp:1`（单行截断，`width:50%`）；帖子区无 `width` | 同上 |
 | 暗色模式 | **未取到** —— `.user-title` 无暗色覆盖（站点暗色靠 `b2-dark-mode` 插件 `html.b2dm-dark{--b2dm-filter:invert(1) hue-rotate(180deg)…}` **整页滤镜**反转，不逐类改色） | 页面 `<style id="b2dm-critical">` |
 
-**两条口径建议（需产品侧定）**
+**口径已由产品侧定稿（PRD v1.3 §6.4 E2）：按实测执行，且是硬口径不是豁免。**
 
-1. **按实测**：App 称号渲染为 `12px` + `rgba(0,0,0,.31)` 文字，**无底色无描边**，单行截断。此时「逐色一致」= 灰字一致。
-2. **若要保留 chip 观感**：则必须承认「底色/描边是 App 自加设计，站点没有」，P0-9 的验收口径要相应豁免这一项，否则一定被判不达标。
+> **App 若仍出现称号的底色 / 描边，直接判 P0-9 不通过。** 理由：chip 的底色与描边是 App 自加的，正是原则 A 明令禁止的「本地拼装」。
+
+| App 落地 | 值 |
+| --- | --- |
+| 字色 | `rgba(0,0,0,.31)` |
+| 底色 | `transparent`（**不得有任何 background**） |
+| 边框 | `transparent`（**不得有任何 border**） |
+| 字号 / 行高 | `12px` / 单行截断（`-webkit-line-clamp:1`） |
+| 列表作者行 | 站点 `.post-user-name .user-title` 只做 1 行截断、**继承父色** → App 列表处**不覆写色值**，跟随宿主 `--fb-text-2` |
+| 暗色 | 站点无逐类参照（整页滤镜）→ PM §6.4 E3：暗色用 App 主题等效可读色，**逐色比对只在亮色做** |
+
+**必须删掉的现有实现**：`js/profile.js` 的 `.tg-badge--title` 底色与描边（`styles.css` 内对应规则同步移除）。
 
 > App 现状：`profile.js` `badgesHTML()` 用 `.tg-badge--title`（带描边），**与站点不一致**。这是 §6.0 之外新发现的一处违反原则 A。
 
@@ -163,10 +236,10 @@ i.b2-vrenzhengguanli{ position:absolute; bottom:-5px; right:-5px; font-weight:40
 | class 名 | 用途 | 站点色值 | App 落地 token | 状态 |
 | --- | --- | --- | --- | --- |
 | `b2-lv0` … `b2-lv17`（18 条） | 等级（头像角标 + 作者行 chip） | 见 §3 全表 | `--lv-0` … `--lv-17` | ✅ **已取到，18/18** |
-| `b2-vrenzhengguanli` | 认证图标（`user_title` 存在时的回落图标） | **无颜色**（继承 `currentColor`） | 不设色；图标用内联 SVG `#i-verify` | ⚠️ **无独立色可复刻** |
+| `b2-color`（在 `verify_icon` 内） | 认证图标**真实颜色** | **`#000000 !important`** | `--badge-verify-fg:#000000`；图标用内联 SVG `#i-verify` | ✅ **已取到（§2.1）** |
 | 认证文案「已认证」 | 认证文案 | 继承父级（`h2` 内），站点无独立色 | 沿用 `tg-badge--verify` 文字色 | ✅ 无独立色即可 |
 | `.user-title`（`.post-user-name` / `.comment-author`） | 称号 tag | `color: rgb(0 0 0 / 31%)`；**无底色/无边框** | `--badge-title-fg: rgba(0,0,0,.31)`，`--badge-title-bg: transparent` | ⚠️ **有字色、无底色（与 PRD 表述不符）** |
-| `verify_icon` 的 `v-html` 片段 | 认证图标（有 verify 时的真实图标） | **未取到**（登录态 API 返回，匿抓为空） | 需测试账号抓一次真实值后补表 | ❌ **未取到**，走降级 + `unknown-badge-class` |
+| `verify_icon` 的 `v-html` 片段 | 认证图标（有 verify 时的真实图标） | `<i class="b2-vrenzhengguanli b2font b2-color">`（实测自 `site_probe/topiclist.json`） | 见 §2.1 | ✅ **已取到** |
 | `b2c-violated` / `.b2c-vbox--pending .b2c-vbox-seal` | 违规/待审角标 | `border-color:#a87907; color:#a87907` | 本期不做（P2） | 登记不实现 |
 | `b2zy` 徽章插件其余 class | 第三方徽章 | **未取到**（站内仅 2 处 `b2zy`，均为上述等级 style id） | 降级色 + `unknown-badge-class` | ❌ **未取到** |
 
@@ -217,10 +290,21 @@ TG.diag.log({
 
 ---
 
-## 7. 需要产品侧回话的两点（不阻塞开工，但阻塞 P0-9 判分）
+## 7. 回话状态（PRD v1.3 已全部答复）
 
-| # | 问题 | 我的建议口径 |
-| --- | --- | --- |
-| **C-1** | 称号 `.user-title` **站点无底色无描边**，PRD 写的「底色/字色」不成立 | 改 PRD 为「称号 tag = 12px `rgba(0,0,0,.31)` 灰字、无底色」；App 去掉 `.tg-badge--title` 的描边。否则按现 PRD 画 chip 反而判不达标 |
-| **C-2** | 等级是 **18 档**不是 10 档，PRD/验收表多处写 `lv0..lv9` | 改 PRD 为 `b2-lv0..b2-lv17`；`profile.js` 的等级映射同步扩到 18 |
-| **C-3** | 暗色下站点靠**整页滤镜反相**，等级色会整体变反色 | 建议明确「App 暗色不反相，沿用同一组 18 档色」，并在 P0-9 暗色截图项豁免滤镜反相 |
+| # | 事项 | 状态 | PRD v1.3 落点 |
+| --- | --- | --- | --- |
+| **C-1** | 称号无底色 → 删 chip | ✅ **已采纳，硬口径** | §6.0 称号行 / §6.1 称号行 / §6.4 E2 / Q6；`tg-badge--title` 描边底色列为必须移除 |
+| **C-2** | 等级是 18 档不是 10 档 | ✅ **已采纳** | §6 导语 / §6.0 / §6.1 表头与 lv 行 / §7 Q3 / P0-9 / 交付物全部改 `b2-lv0..b2-lv17` |
+| **C-3** | 暗色滤镜反相 | ✅ **已定口径** | §6.4 E3：暗色只验可读不验逐色；本附件 §3.1 给出逐档标注 |
+| **C-4** | 等级 chip 站点是「名称 + 编号」 | ⏳ **未明确** —— 见下方 O-1 | — |
+| **C-5** | `verify_icon` 字形 | ✅ **已豁免** | §6.4 E1：只判位置 + 有无认证 + 继承色，**不判字形**；字形走 App 线性对勾 + `unknown-badge-class` 日志 |
+
+### 仍未闭环的两项
+
+| # | 事项 | 现状 | 建议 |
+| --- | --- | --- | --- |
+| **O-1** | 等级 chip 是否显示**名称**（站点 `通灵学士 lv2` vs App `LV.2`） | 字段现成（`author.lv.lv.name`），实现零成本；但不显示名称则「等级逐字一致」这条过不了 | 建议显示「名称 lvN」。若不显示，请把 P0-9 的等级项改为「只比编号与颜色」 |
+| **O-2** | 认证角标**位置**：站点是头像右下角 `position:absolute;bottom:-5px;right:-5px`，不是昵称后 chip | 小头像（评论行 32px）放不下角标时的降级策略未定 | 建议：≥40px 头像显示角标，<40px 只保留认证文案不显示角标。需产品侧确认 |
+
+> **另**：`verify_icon` 的**精确字形**要等有认证的测试账号抓到真实值后才能比对（PM 已计划向主理人申请）。在那之前按 §6.4 E1 豁免，**不算漏项**，但必须留 `unknown-badge-class` 日志作凭据。

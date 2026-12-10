@@ -193,20 +193,31 @@ async function run() {
   a.TG.circle.mount({ innerHTML: '' });
   await settle();
   const htmlA = a.els.circleBody.innerHTML;
-  assert.strictEqual(countArticles(htmlA), 11,
-    'Case1：getTopicList 返回 11 条时应渲染 11 张动态卡，实际 html=' + htmlA.slice(0, 300));
-  assert.ok(htmlA.indexOf('猫廿叁') >= 0, 'Case1：首条作者「猫廿叁」应为真实数据');
-  assert.ok(htmlA.indexOf('记录') >= 0, 'Case1：首条标题「记录」应为真实数据');
-  assert.ok(htmlA.indexOf('解梦') >= 0, 'Case1：首条圈子「解梦」应来自 t.circle.name');
-  assert.ok(htmlA.indexOf('131015') >= 0, 'Case1：首条 topic_id 应为真实数据');
+  assert.strictEqual(countArticles(htmlA), TOPICS.length,
+    'Case1：getTopicList 返回 ' + TOPICS.length + ' 条时应渲染同样数量的动态卡，实际 html=' + htmlA.slice(0, 300));
+  // 断言值取自 fixture 自身：site_probe/*.json 会随时重新抓取（首条内容会变），
+  // 写死「猫廿叁 / 记录 / 131015」会在 fixture 刷新后变成假失败。
+  const first = TOPICS[0] || {};
+  const firstAuthor = String((first.author && first.author.name) || '');
+  const firstTitle = String(first.title || '');
+  const firstCircle = String((first.circle && first.circle.name) || '');
+  const firstId = String(first.topic_id === undefined ? '' : first.topic_id);
+  assert.ok(firstAuthor && htmlA.indexOf(firstAuthor) >= 0,
+    'Case1：首条作者「' + firstAuthor + '」应为真实数据，actual html=' + htmlA.slice(0, 300));
+  assert.ok(firstTitle && htmlA.indexOf(firstTitle.slice(0, 12)) >= 0,
+    'Case1：首条标题「' + firstTitle + '」应为真实数据');
+  assert.ok(firstCircle && htmlA.indexOf(firstCircle) >= 0,
+    'Case1：首条圈子「' + firstCircle + '」应来自 t.circle.name');
+  assert.ok(firstId && htmlA.indexOf('data-id="' + firstId + '"') >= 0,
+    'Case1：首条 topic_id ' + firstId + ' 应为真实数据');
   assert.ok(a.calls.indexOf('getTopicList') >= 0, 'Case1：应真实发起 getTopicList 调用');
 
   // 2. 兼容未抽 data 的形态：res.data = {list:[...], pages:44}。
   const b = createHarness(fixedSource, defaultResponder({ list: TOPICS, pages: TOPICLIST.pages }));
   b.TG.circle.mount({ innerHTML: '' });
   await settle();
-  assert.strictEqual(countArticles(b.els.circleBody.innerHTML), 11,
-    'Case2：res.data={list,pages} 形态也应渲染 11 条');
+  assert.strictEqual(countArticles(b.els.circleBody.innerHTML), TOPICS.length,
+    'Case2：res.data={list,pages} 形态也应渲染 ' + TOPICS.length + ' 条');
 
   // 3. 反向用例：换回旧解析逻辑，同一响应下必须渲染 0 条，证明 bug 与修复都真实有效。
   const newFragment = '      const list = Array.isArray(res.data)\n' +

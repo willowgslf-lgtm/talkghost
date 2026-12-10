@@ -17,7 +17,9 @@
  *   getAllCircleData     圈子列表        {tag, paged}
  *   getTopicList         动态流          {paged, circle_id, type, order_by, role, file, author}
  *   getDataByTopicId     动态详情        {topic_id}（参数名是 topic_id，传 topicId 站点返回 []）
- *   topicVote            点赞            {topic_id, index}
+ *   postVote             普通动态点赞    {type:'up'|'down', post_id}→{up:增量,down:增量}
+ *   topicVote            PK 投票类型专用  {topic_id, index}（index 是选项 0/1，不是点赞）
+ *   getPostVote          点赞状态        {post_id}
  *   getTopicCommentList  评论列表        {topicId, paged, orderBy}（orderBy 仅 ASC|DESC）
  *   commentSubmit        提交评论        {comment_post_ID, comment, comment_parent}
  *   insertCircleTopic    发布动态        {type, circle, title, content}
@@ -39,6 +41,11 @@
 
   const PAGE_SIZE = 20;
   const MAX_CONTENT = 2000;
+  /**
+   * 切回「灵异圈」时静默刷新的节流窗口（毫秒）。
+   * 窗口内切 Tab 只重绘不清求，避免每次切 Tab 都打接口。
+   */
+  const FEED_REFRESH_MS = 60 * 1000;
 
   /**
    * 站点 getTopicCommentList 的 orderBy 枚举只有 ASC / DESC。
@@ -58,8 +65,12 @@
   let circles = [];
   /** 当前选中的圈子 id，0 表示全部/默认。 */
   let currentCircle = 0;
-  /** 动态流：{list, paged, pages, locked, loaded} */
-  const feed = { list: [], paged: 0, pages: 1, locked: false, loaded: false };
+  /**
+   * 动态流：list/paged/pages/locked/loaded
+   * + at：上次**成功**加载的时刻（毫秒），用于切 Tab 时的静默刷新节流
+   * + silent：静默刷新是否在途（避免并发）
+   */
+  const feed = { list: [], paged: 0, pages: 1, locked: false, loaded: false, at: 0, silent: false };
   /**
    * 当前打开的动态详情。
    * 字段一律预先声明并带默认值：从「作者页 / 相关故事」等没有列表索引的入口进来时，
@@ -266,16 +277,25 @@
    * 动态流
    * ========================================================================== */
 
-  /** 拉取动态流（getTopicList）。 */
-  function loadFeed(reset) {
-    if (feed.locked) return Promise.resolve();
+  /**
+   * 拉取动态流（getTopicList）。
+   * @param {boolean} reset true = 从第一页重新拉
+   * @param {{silent?:boolean}} [opts] silent=true 静默刷新：
+   *   不清空现有列表、不显示骨架、失败也不覆盖已有内容（切 Tab 后台刷新专用）
+   * @returns {Promise<boolean>} 静默模式下返回「列表是否真的变了」（需要重绘）；
+   *   其它模式返回值无意义（调用方只当 then 的触发信号用）
+   */
+  function loadFeed(reset, opts) {
+    const silent = !!(opts && opts.silent);
+    if (feed.locked) return Promise.resolve(false);
     feed.locked = true;
-    if (reset) {
+    if (reset && !silent) {
       feed.paged = 0;
       feed.list = [];
       feed.loaded = false;
     }
-    const paged = feed.paged + 1;
+    // 静默刷新永远只拉第一页（拿最新一批，不打乱「加载更多」的起点）
+    const paged = silent ? 1 : feed.paged + 1;
     return call('getTopicList', {
       paged: paged,
       circle_id: currentCircle,
@@ -288,8 +308,9 @@
     }).then(function (res) {
       feed.locked = false;
       if (!res || !res.ok) {
-        feed.loaded = true;
-        return;
+        // 静默刷新失败：保持现有列表不动（不显示错误态，不清空），等下次再试
+        if (!silent) feed.loaded = true;
+        return false;
       }
       const data = res.data || {};
       // 代理 normalizeCallResult 会把站点 {pages, data:[topic...]} 的 data 上抽一层，
@@ -299,15 +320,65 @@
         ? res.data
         : (data.data || data.list || []);
       const pages = num(data.pages) || 1;
+      const items = (Array.isArray(list) ? list : []).map(normalizeTopic).filter(Boolean);
+      if (silent) {
+        const beforeKey = feed.list.length ? topicKey(feed.list[0].topic_id) : '';
+        const afterKey = items.length ? topicKey(items[0].topic_id) : '';
+        feed.loaded = true;
+        feed.at = Date.now();
+        // 首条没变 = 没有新内容：保留原来的列表与分页游标，省一次 DOM 重建
+        if (afterKey === beforeKey) return false;
+        // 有新内容：整体换成新的第一页，paged 重置为 1，丢弃比当前更旧的后续页，
+        // 「加载更多」会从第 2 页重新往下翻。
+        feed.list = items;
+        feed.paged = 1;
+        feed.pages = pages;
+        return true;
+      }
       feed.paged = paged;
       feed.pages = pages;
-      feed.list = feed.list.concat(
-        (Array.isArray(list) ? list : []).map(normalizeTopic)
-      );
+      feed.list = feed.list.concat(items);
       feed.loaded = true;
+      feed.at = Date.now();
+      return true;
     }).catch(function () {
       feed.locked = false;
-      feed.loaded = true;
+      if (!silent) feed.loaded = true;
+      return false;
+    });
+  }
+
+  /** 当前是否有浮层（详情/发帖/sheet 等）打开。 */
+  function layerOpen() {
+    const list = TG.state.get('overlay');
+    return Array.isArray(list) && list.length > 0;
+  }
+
+  /**
+   * 切回「灵异圈」时的后台静默刷新。
+   *
+   * 真机问题：App 后台常驻几天后再切回 Tab，update() 只 renderBody() 重绘内存里的旧列表，
+   * 于是动态流永远停在几天前（站点接口其实是新鲜的）。
+   * 这里在 60 秒节流窗口外后台拉第一页：调用方先重绘现有列表（不白屏），
+   * 拿到新数据后**只在首条变化时**才重绘；浮层打开时连重绘都跳过，绝不打断用户。
+   * @returns {Promise<boolean>} 是否真的重绘了列表
+   */
+  function refreshFeedSilently() {
+    if (!feed.loaded) return Promise.resolve(false);
+    if (feed.locked || feed.silent) return Promise.resolve(false);
+    // 距上次成功加载 < 60 秒：只重绘，不请求
+    if (feed.at && Date.now() - feed.at < FEED_REFRESH_MS) return Promise.resolve(false);
+    feed.silent = true;
+    return loadFeed(true, { silent: true }).then(function (changed) {
+      feed.silent = false;
+      if (!changed) return false;
+      // 详情层/发帖层打开时不重建底层列表：数据已更新，等下次 renderBody 自然带出
+      if (layerOpen()) return false;
+      renderBody();
+      return true;
+    }).catch(function () {
+      feed.silent = false;
+      return false;
     });
   }
 
@@ -473,7 +544,13 @@
     if (body) body.innerHTML = feedHTML();
   }
 
-  /** 刷新（切回 Tab / 下拉 / 登录态到达时调用）。 */
+  /**
+   * 刷新（切回 Tab / 登录态到达时调用）。
+   *
+   * 关键：已加载过时不能只重绘内存里的旧列表 —— App 后台常驻几天后切回 Tab，
+   * 动态流就会「停在几天前」。这里先立刻重绘现有列表（不白屏），
+   * 再按 60 秒节流后台静默刷新第一页。
+   */
   function update() {
     // 冷启动时 probe 可能晚于 mount：先渲染了登录引导，登录态到达后
     // app.js 的 tg:session 会再调到这里，此时必须真正补拉动态流。
@@ -486,7 +563,9 @@
       loadFeed(true).then(renderBody);
       return;
     }
-    renderBody();
+    // 浮层（详情/发帖）打开时不要重建底层列表：视觉上看不到，却会冲掉滚动位置
+    if (!layerOpen()) renderBody();
+    refreshFeedSilently();
   }
 
   /* ==========================================================================
@@ -506,25 +585,75 @@
     loadFeed(false).then(renderBody);
   }
 
-  /** 点赞（乐观更新）。 */
+  /**
+   * 调站点普通动态点赞（postVote）。
+   *
+   * 站点主题（circle.js / circle.html）里普通动态的绑定是：
+   *   `@click="postVote(ti,'up',item.topic_id)"` / `postVote(ti,'down',...)`
+   * 主题实现：`$http.post(b2_rest_url+'postVote', 'type='+type+'&post_id='+topic_id)`
+   *   → endpoint = postVote，参数 {type, post_id}，返回 {up: 增量, down: 增量}。
+   * 而 `topicVote(ti,0/1)` 是 **PK 投票类型专用**（index 是选项下标）。
+   * 旧实现调的是 topicVote({topic_id, index})：接口名、参数名、语义三处全错，
+   * 站点根本没有记录这次点赞，前端只能回滚并弹「点赞失败」。
+   * @param {number|string} topicId 站点原始 topic_id
+   * @returns {Promise<Object>} api.js envelope
+   */
+  function postVoteUp(topicId) {
+    return call('postVote', { type: 'up', post_id: topicId });
+  }
+
+  /**
+   * 从 postVote 回包里取「站点认可的增量」。
+   * 回包是增量语义：up=1 点赞成功 / up=-1 取消点赞 / up=0 无变化或被限流。
+   * 回包不是对象（例如站点直接回裸 false）说明操作没被接受，按失败处理。
+   * @param {Object} res api.js envelope
+   * @returns {number|null} 增量；无法判定返回 null
+   */
+  function voteDelta(res) {
+    if (!res || !res.ok) return null;
+    const data = res.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    const up = U.num(data.up);
+    return up === null ? null : up;
+  }
+
+  /**
+   * 点赞（乐观更新 + 站点增量校正）。
+   * @param {number|string} topicId 站点原始 topic_id
+   * @param {number} index feed.list 下标
+   */
   function vote(topicId, index) {
     const t = feed.list[index];
     if (!t) return;
     const wasOn = t.vote_set;
+    const wasVote = num(t.vote);
+    // 乐观：先翻一次，等回包再用站点增量校正（站点才是真源）
     t.vote_set = !wasOn;
-    t.vote = Math.max(0, t.vote + (wasOn ? -1 : 1));
+    t.vote = Math.max(0, wasVote + (wasOn ? -1 : 1));
     renderBody();
-    call('topicVote', { topic_id: topicId, index: index }).then(function (res) {
-      if (!res || !res.ok) {
-        // 回滚
+    const target = t.topic_id !== undefined && t.topic_id !== '' ? t.topic_id : topicId;
+    postVoteUp(target).then(function (res) {
+      const delta = voteDelta(res);
+      if (delta === null) {
+        // 回滚到点击前状态
         t.vote_set = wasOn;
-        t.vote = Math.max(0, t.vote + (wasOn ? 1 : -1));
+        t.vote = wasVote;
         renderBody();
-        TG.toast('点赞失败，请重试', 'warn');
+        TG.toast((res && res.message) || '点赞失败，请重试', 'warn');
+        return;
+      }
+      t.vote = Math.max(0, wasVote + delta);
+      t.vote_set = delta > 0;
+      renderBody();
+      // 详情层正开着同一条动态时一并同步，避免两处数字不一致
+      if (openTopic && topicKey(openTopic.topic_id) === topicKey(target)) {
+        openTopic.vote = t.vote;
+        openTopic.vote_set = t.vote_set;
+        renderTopicLayer();
       }
     }).catch(function () {
       t.vote_set = wasOn;
-      t.vote = Math.max(0, t.vote + (wasOn ? 1 : -1));
+      t.vote = wasVote;
       renderBody();
       TG.toast('点赞失败，请重试', 'warn');
     });
@@ -1095,30 +1224,40 @@
     });
   }
 
-  /** 详情层点赞。 */
+  /** 详情层点赞（同样走 postVote 增量语义）。 */
   function voteDetail() {
     if (!openTopic) return;
     const wasOn = openTopic.vote_set;
+    const wasVote = num(openTopic.vote);
     openTopic.vote_set = !wasOn;
-    openTopic.vote = Math.max(0, openTopic.vote + (wasOn ? -1 : 1));
+    openTopic.vote = Math.max(0, wasVote + (wasOn ? -1 : 1));
     renderTopicLayer();
+    const target = openTopic.topic_id;
     const idx = feed.list.findIndex(function (item) {
-      return topicKey(item.topic_id) === topicKey(openTopic.topic_id);
+      return topicKey(item.topic_id) === topicKey(target);
     });
-    call('topicVote', { topic_id: openTopic.topic_id, index: idx >= 0 ? idx : 0 }).then(function (res) {
-      if (!res || !res.ok) {
+    postVoteUp(target).then(function (res) {
+      const delta = voteDelta(res);
+      if (delta === null) {
         openTopic.vote_set = wasOn;
-        openTopic.vote = Math.max(0, openTopic.vote + (wasOn ? 1 : -1));
+        openTopic.vote = wasVote;
         renderTopicLayer();
-      } else if (idx >= 0) {
-        feed.list[idx].vote_set = openTopic.vote_set;
+        TG.toast((res && res.message) || '点赞失败，请重试', 'warn');
+        return;
+      }
+      openTopic.vote = Math.max(0, wasVote + delta);
+      openTopic.vote_set = delta > 0;
+      renderTopicLayer();
+      if (idx >= 0) {
         feed.list[idx].vote = openTopic.vote;
+        feed.list[idx].vote_set = openTopic.vote_set;
         renderBody();
       }
     }).catch(function () {
       openTopic.vote_set = wasOn;
-      openTopic.vote = Math.max(0, openTopic.vote + (wasOn ? 1 : -1));
+      openTopic.vote = wasVote;
       renderTopicLayer();
+      TG.toast('点赞失败，请重试', 'warn');
     });
   }
 

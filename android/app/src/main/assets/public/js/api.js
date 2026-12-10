@@ -18,7 +18,7 @@
    * 这些接口返回 401 只表示「当前接口需要登录」，并不代表会话过期，
    * 因此不广播 tg:auth-lost，避免未登录浏览公开内容时被误登出 / 弹「登录已过期」。
    * 与 Router.kt 的 ANON_ENDPOINTS 及 circle.js 的读取调用对齐。
-   * 写操作（topicVote / commentSubmit / insertCircleTopic / joinCircle 等）不在此列，
+   * 写操作（postVote / commentSubmit / insertCircleTopic / joinCircle 等）不在此列，
    * 其 401 仍按会话过期处理（确实需要重新登录）。
    */
   const READ_ONLY_ENDPOINTS = {
