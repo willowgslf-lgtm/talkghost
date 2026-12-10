@@ -1253,6 +1253,10 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 }
 .tg-layer--reader .tg-sec--related .tg-row {
   background: var(--surface);
+  /* 通栏按钮宽度：.tg-row 是 <button>，UA 的 width:auto 走 shrink-to-fit，
+     WebView 实测只有 261.6px（容器 358px），导致内容挤在左侧、右侧空一条、
+     分隔线也断在半路。显式补回左右各 16px 负外边距，恢复通栏设计。 */
+  width: calc(100% + (var(--gutter) * 2));
 }
 .tg-layer--reader .tg-sec--related .tg-row:active {
   background: var(--surface-3);

@@ -192,7 +192,7 @@
       paged: paged,
       circle_id: currentCircle,
       type: 'all',
-      order_by: 'new',
+      // order_by removed: site rejects ANY order_by value with 403 circle_error (verified 2026-12-10)
       role: 'all',
       file: 'all',
       status: '',

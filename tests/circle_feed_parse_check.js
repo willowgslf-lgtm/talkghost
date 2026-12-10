@@ -183,7 +183,9 @@ function countArticles(html) {
 }
 
 async function run() {
-  const fixedSource = fs.readFileSync(CIRCLE, 'utf8');
+  // Normalize CRLF to LF so the string-based reverse-case assertions match
+  // regardless of the checkout's line-ending convention on Windows.
+  const fixedSource = fs.readFileSync(CIRCLE, 'utf8').replace(/\r\n/g, '\n');
   assert.ok(fixedSource.length > 1000, 'circle.js 源码读取失败');
 
   // 1. 真实样本：代理抽出 data 后 res.data 是数组（pages 丢失）。
