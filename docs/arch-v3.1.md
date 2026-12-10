@@ -20,6 +20,17 @@
 | `renderCompose()` / `publishPost()`（标题→正文→发丝线→工具行→chip） | 957–997 |
 | 顶栏 brand：`svg.site-mark` + `<use href="#i-site-logo"/>` | 647 / 657 |
 
+**随本文交付的附件**
+
+| 附件 | 文件 | 服务的 P0 | 内容 |
+| --- | --- | --- | --- |
+| 附件 1 · 站点徽章取色表 | `docs/site-badge-colors.md` | P0-9 | 实测抓取站点 CSS 得到的 **18 档等级色全表** + 认证/称号实测结论 + 3 条需产品侧改口径的纠正 |
+| 附件 2 · diag 契约 | `docs/api-diag-contract.md` | P0-8 | `POST /api/diag` 完整契约、COS 落盘与签名、回执短哈希构造、离线队列、隐私白名单 |
+| 序列图 | `docs/sequence-diagram.mermaid` | 全部 | 6 条链路 |
+| 类图 | `docs/class-diagram.mermaid` | 全部 | 数据结构 + 服务类 |
+
+> ⚠️ 附件 1 推翻了两处 PRD 现有表述（`topic-lv*` 不是等级、等级是 18 档不是 10 档、称号无底色），**先读附件 1 的 §0 再开工**，否则等级色会整张取错。
+
 ---
 
 ## 1. 实现方案
@@ -110,6 +121,111 @@ WebView (http://127.0.0.1:18099/)         ← MainActivity.kt:122-124 注入 ser
 - 蓝的允许清单：底栏选中、分段选中、赞/收藏激活、发布按钮、chip 选中。其余处零蓝。
 - 圆角：卡 8px / 图 4px / chip 与搜索药丸 9999px / **零 box-shadow**（`.fb-card` 不给 `box-shadow`）。
 
+#### F. 「从原型提取 → 写入项目」的具体做法（逐类复刻，非重新设计）
+
+客户要求「布局必须和 ui-v4.html 一模一样」，所以**不允许凭视觉重画**，必须按下列四步搬。
+
+**Step 1 · 按段落切取，不整体搬运**
+原型是单文件 543KB，CSS 分散在多个「v4 增量」段落里，且**前面是 v2/v3 的 IG 样式、后面才是 FB 覆盖**（184 行 IG、315 行起 FB）。必须只抄 FB/CP 两段，否则会把作废的 IG 规则一起搬进来。
+
+| 原型行区间 | 内容 | 处置 |
+| --- | --- | --- |
+| 172–177 | v2 初版 `.tabbar`（53px / `.icon{fill:currentColor}`） | ❌ 作废，**不抄** |
+| 278–287 | v3 IG `.tabbar`（50px / `#737373` / `.icon.solid` 双态） | ❌ 作废，**不抄** |
+| **315–316** | FB token 亮/暗 | ✅ 抄 |
+| **318–325** | FB `.tabbar`（49px / 26px / 11px / `.solid{display:none!important}` / `.on` 不换填充） | ✅ 抄 |
+| **331–332** | `.fb-title` / 顶栏搜索色 | ✅ 抄 |
+| **334–360** | `.fb-search` / `.fb-tabs` / `.fb-feed` / `.fb-card*` / `.fb-media*` / `.fb-end` | ✅ 抄 |
+| **363–384** | `.cp-publish` / `.cp-canvas` / `.cp-sheet` / `.cp-field` / `.cp-k` / `.cp-input` / `.cp-rule` / `.cp-body` / `.cp-tools` / `.cp-tool` / `.cp-hint` / `.cp-cats*` / `.cp-chip` / `.cp-note` | ✅ 抄 |
+| 45 | `.site-mark{width:26px;height:26px}` | ✅ 抄（改挂到 `.tg-topbar__brand .site-mark`） |
+| 436–446 | sprite symbol × 8 | ✅ 抄 |
+| 481–487 | nav 结构 | ✅ 抄（仅改 `profile`→`me`、加 `data-action="tab"`、`class="on"`→`is-active`） |
+| 902–997 | `fbPool` / `fbCardHtml` / `renderCircle` / `renderCompose` / `publishPost` | ⚠️ **只抄 HTML 结构与 CSS 类名，不抄 JS 逻辑**（原型读内存 `A[]`/`S.posts`，App 走真实 API） |
+
+**Step 2 · selector 前缀隔离（避免与既有 `styles.css` 冲突）**
+
+`styles.css` 已有 101KB、含 `.tg-*` 体系与多轮覆盖段。原型用的是**裸类名**（`.tabbar`、`.fb-card`、`.cp-chip`），直接粘进来会与既有 `.tab-*`/`.feed*` 命名空间打架，且可能被后续覆盖段（如 2878 行）再次改写。
+
+做法：**统一加作用域前缀**，全部收进一个新增段：
+
+```css
+/* ===== 26.3 v3.1.0 · FB/CP 增量（真源 design/preview/ui-v4.html，勿手改数值） ===== */
+.tg-app { /* 令牌 */ }
+.tg-app.light { --fb-blue:#1877F2; /* … 315 行全量 */ }
+.tg-app.dark  { --fb-blue:#1877F2; /* … 316 行全量 */ }
+
+/* 底栏：原型 .tabbar → 项目 .tg-tabbar（沿用既有类名，不新增） */
+.tg-tabbar { height:49px; border-top:1px solid var(--fb-divider); background:var(--fb-bar); }
+.tg-tab    { color:#65676B; gap:2px; padding:0; min-height:44px; }
+.tg-tab .icon { width:26px; height:26px; fill:none; stroke:#65676B; stroke-width:1.9; }
+.tg-tab .tg-tab__label { font-size:11px; line-height:1.1; font-weight:400; }
+.tg-tab.is-active { color:var(--fb-blue); }
+.tg-tab.is-active .icon { stroke:var(--fb-blue); fill:none; }
+.tg-tab.is-active .tg-tab__label { color:var(--fb-blue); font-weight:600; }
+
+/* 信息流：原型 .fb-* 裸类 → 项目加 .tg-fb 作用域，杜绝全局泄漏 */
+.tg-fb .fb-search { /* 334 行原值 */ }
+.tg-fb .fb-card   { /* 343 行原值 */ }
+/* … .fb-tabs / .fb-feed / .fb-card-* / .fb-media / .fb-end 同理 */
+
+/* 发帖：原型 .cp-* → 项目加 .tg-cp 作用域 */
+.tg-cp .cp-sheet  { /* 366 行原值 */ }
+/* … 全部 .cp-* */
+```
+
+**三条隔离纪律**
+1. **`.fb-*` / `.cp-*` 一律不裸用**，宿主元素加 `tg-fb` / `tg-cp` 容器类（`#screen-circle` 根 `div` 与 `#screen-compose` 根 `div` 各加一个）。这样即使将来站点/其它库引入同名类，也不会串。
+2. **`.tabbar` 改成 `.tg-tabbar`**（复用项目既有类名），因为底栏是全局唯一元素，不需要作用域；但**必须同步改** 1621/2878 两处旧规则（见 §1.3-A 陷阱），否则旧的 10px/700 仍会盖上来。
+3. **抄进来的每个数值后面标注原型行号注释**（`/* ui-v4:343 */`），评审时可直接对行，避免「看起来对了但数值被谁改过」。
+
+**Step 3 · 结构照抄，绑定改造**
+
+原型的 `renderCircle()` 用 `el.onclick = ...` 直接绑；项目用 `ui.on(data-action)` 事件委托（`js/ui.js` 统一 `document` 级委托）。因此：
+
+- **结构 class 原样抄**，`data-*` 属性按项目约定改写（见 §2.4 接线表）；
+- **不抄原型的事件绑定代码**，只把资源 id 挂上去；
+- `#igSearch` / `#igTabs` 这类原型 id **不沿用**（`ig` 是 Instagram 时代遗产，会误导），改用 `circleSearch` / `circleTabs`。
+
+**Step 4 · 逐类验收比对（复刻的证明方式）**
+
+不只截图比对整页，要做**逐类计量比对表**（T01/T02 各出一份）：
+
+| 原型类 | 关键数值 | 项目类 | 实测值（getComputedStyle） | 一致 |
+| --- | --- | --- | --- | --- |
+| `.tabbar` | `height:49px; border-top:1px solid #E4E6EB` | `.tg-tabbar` | 待填 | ☐ |
+| `.tabbar button .icon` | `26×26; stroke-width:1.9; fill:none` | `.tg-tab .icon` | 待填 | ☐ |
+| `.tabbar button span` | `11px; line-height:1.1` | `.tg-tab__label` | 待填 | ☐ |
+| `.tabbar button.on` | `color:#1877F2`（**无填充切换**） | `.tg-tab.is-active` | 待填 | ☐ |
+| `.fb-card` | `border-radius:8px; margin:0 8px 8px; padding:12px; box-shadow:none` | `.tg-fb .fb-card` | 待填 | ☐ |
+| `.fb-card-img` | `aspect-ratio:3/2; object-fit:cover; border-radius:4px` | 同 | 待填 | ☐ |
+| `.fb-tabs` | `height:44px; sticky; 选中 2px 下划线` | 同 | 待填 | ☐ |
+| `.fb-ava` | `40×40; border-radius:9999px` | 同 | 待填 | ☐ |
+| `.cp-body` | `min-height:220px; line-height:1.7; 15px` | `.tg-cp .cp-body` | 待填 | ☐ |
+| `.cp-chip` | `min-height:44px; border-radius:9999px` | 同 | 待填 | ☐ |
+| `.cp-tool` | `44×44; border-radius:9999px` | 同 | 待填 | ☐ |
+| `.site-mark` | `26×26` | `.tg-topbar__brand .site-mark` | 待填 | ☐ |
+
+**取实测值的方法**（不能用「看源码觉得对」）：
+```js
+// 真机/DevTools 控制台粘贴，输出上表「实测值」列
+const probe = {
+  'tabbar':      ['.tg-tabbar',        ['height','borderTopWidth','backgroundColor']],
+  'tabIcon':     ['.tg-tab .icon',     ['width','height','strokeWidth','fill']],
+  'tabLabel':    ['.tg-tab__label',    ['fontSize','lineHeight','fontWeight']],
+  'tabActive':   ['.tg-tab.is-active', ['color']],
+  'fbCard':      ['.fb-card',          ['borderRadius','padding','boxShadow','marginLeft']],
+  'fbImg':       ['.fb-card-img',      ['aspectRatio','objectFit','borderRadius']],
+  'cpBody':      ['.cp-body',          ['minHeight','lineHeight','fontSize']],
+  'cpChip':      ['.cp-chip',          ['minHeight','borderRadius']],
+  'siteMark':    ['.site-mark',        ['width','height']]
+};
+Object.entries(probe).forEach(([k,[sel,props]])=>{
+  const el=document.querySelector(sel); if(!el) return console.log(k,'MISSING',sel);
+  const cs=getComputedStyle(el);
+  console.log(k, Object.fromEntries(props.map(p=>[p,cs[p]])));
+});
+```
+
 ---
 
 ## 2. 文件清单
@@ -161,7 +277,120 @@ WebView (http://127.0.0.1:18099/)         ← MainActivity.kt:122-124 注入 ser
 | `tests/v310_diag_check.js` | **新增** | traceId 格式、环形缓冲上限、脱敏断言（无 `token`/`password`/`cookie` 明文字段） |
 | `tests/v310_badge_parity_check.js` | **新增** | 五处 `TG.badge.html()` 输出文本与色值一致 |
 | `docs/arch-v3.1.md` | **新增** | 本文 |
+| `docs/site-badge-colors.md` | **新增** | 附件 1 · 站点取色表（P0-9 前置） |
+| `docs/api-diag-contract.md` | **新增** | 附件 2 · diag 契约（P0-8 前置） |
+| `scripts/diag-fetch.py` | **新增** | 开发侧按 traceId/短哈希取回日志（只读） |
+| `update/diag.example.json` | **新增** | COS 受限子账号配置模板（仓库内不含真密钥） |
 | `docs/sequence-diagram.mermaid` / `docs/class-diagram.mermaid` | **新增** | 见 §3 / §4 |
+
+### 2.4 功能接线表（原型 → App 事件委托）
+
+> 客户要求「功能都在对应位置、无遗漏」。下表是**逐项穷举**：原型 `ui-v4.html` 里所有 `data-tab` / `data-e` / `data-act` / `data-open` / `data-cat` / 交互 `id` 共 6 类，全部落到 App 现有 `ui.on(data-action)` 委托或既有入口上，每项标注 **复用 / 新增 / 废弃**。
+> 铁律：**原型的事件绑定代码一律不抄**（原型是 `el.onclick=…` 直绑内存数组，App 必须走 `ui.on` 委托 + 真实 API）。
+
+#### 2.4.1 `data-tab`（底栏 5 格）
+
+| 原型（ui-v4:481-487） | 原型值 | App 值 | 处置 | 落点 |
+| --- | --- | --- | --- | --- |
+| 发现 | `discover` | `discover` | **复用** | 键名不变 |
+| 书库 | `library` | `library` | **复用** | 键名不变 |
+| 灵异圈 | `circle` | `circle` | **复用** | 键名不变 |
+| 发帖 | `compose` | `compose` | **新增** | 唯一新键；`views.js` `mounted` 增键 |
+| 我的 | **`profile`** | **`me`** | **复用（键名不改）** | ⚠️ **原型叫 `profile`，App 内部叫 `me`**。按「不改内部路由键」约束，**保留 `me`**，仅 UI 文案「我的」 |
+| （原型无） | — | `saved` | **废弃底栏格，保留屏幕** | 入口收进「我的 → 站点收藏」（`profile.js:672` → `tg:tab saved`）；`#screen-saved` 与 `mounted.saved` 保留 |
+
+**底栏点击链路（端到端，确认无断点）**
+
+```
+tap .tg-tab[data-tab=X]
+  → data-action="tab"（index.html 每格都带）
+  → ui.on('tab')（app.js:82-84）
+  → TG.bus.emit('tg:tab', X)
+  → app.js go(X)
+      ├ TG.state.set({tab:X})
+      ├ TABS 校验（含 saved 与 compose，否则被兜成 discover）
+      ├ TG.views.mount(X) → activate(X) 遍历 Object.keys(mounted)
+      ├ TG.ui.tabbar(TABBAR_ALIAS[X] || X)   ← saved→me
+      ├ TG.ui.topbar(TOPBAR[X])
+      └ mainScroll.scrollTop = 0
+```
+
+#### 2.4.2 `data-e`（灵异圈三段）
+
+| 原型（ui-v4:935-943） | App 落地 | 处置 |
+| --- | --- | --- |
+| `data-e="foryou"` 为你推荐 | `data-action="circle-seg" data-seg="foryou"` | **新增** |
+| `data-e="circle"` 灵异圈 | `data-action="circle-seg" data-seg="circle"` | **新增** |
+| `data-e="hot"` 热门 | `data-action="circle-seg" data-seg="hot"` | **新增** |
+
+> 原型用 `data-e` 是 IG 时代缩写；App 统一走 `data-action` 委托（`ui.on` 只认 `data-action`），故**必须改属性名**，不能照抄 `data-e` —— 否则点击无任何反应（这是最容易被漏掉的一处）。
+
+#### 2.4.3 `data-open`（卡片进详情）
+
+| 原型（ui-v4:919-925，10 处） | App 落地 | 处置 |
+| --- | --- | --- |
+| `.fb-card-title[data-open=id]` | `data-action="circle-open" data-id data-index` | **复用**既有 `circle-open` |
+| `.fb-media[data-open=id]` / `.fb-media.noimg[data-open=id]` | 同上 | **复用** |
+
+> 原型 `data-open` → `openReader(id)` 读内存 `A[]`；App 必须走 `circle-open` → `openTopicDetail(id, index)`，因为它承载了 3.0.18 的防串帖校验（`topicKey` 比对）与详情补拉（`getDataByTopicId`）。**照抄 `data-open` = 丢掉四项修复**。
+
+#### 2.4.4 `data-act`（卡片互动栏）
+
+| 原型（ui-v4:927-931） | App `data-action` | 处置 | 后端/存储 |
+| --- | --- | --- | --- |
+| `data-act="like"` | `circle-vote`（既有） | **复用** | `b2/v1/topicVote` |
+| `data-act="comment"` | `circle-open`（既有，打开详情看评论） | **复用** | `getTopicCommentList` |
+| `data-act="bm"` 收藏 | **`circle-bookmark`** | **新增** | 复用 `TG.data.toggleSaved()`（本地收藏，无新接口） |
+| `data-act="more"` 更多 | `circle-more-menu` | **新增（仅示意）** | `toast('更多入口暂未开放')`，P2 |
+| `data-act="open"`（发现页 tweet 卡，ui-v4 非 FB 卡） | `open-reader`（既有） | **复用** | 与本次无关 |
+| `data-act="share"`（发现页 tweet 卡） | `share`（既有，`views.js:583`） | **复用** | 与本次无关 |
+
+> `data-act="bm"` 原型调 `doBookmark(id, btn, true)` 写 `S.bookmarks`；App 必须走 `TG.data.toggleSaved()` + `TG.bus.emit('tg:bookmarks')`，才能与阅读页书签、收藏页列表三处同步（既有 `views.js:614-631` 机制）。
+
+#### 2.4.5 `data-cat`（发帖分类 chip）
+
+| 原型（ui-v4:972-980，5 处） | App 落地 | 处置 |
+| --- | --- | --- |
+| `.cp-chip[data-cat="灵异事件/民间奇谈/亲身经历/未解之谜"]` | `data-action="compose-cat" data-cat="…"` | **新增** |
+
+> 原型点击直接切 `classList.toggle('on')`（原型类名）→ App 必须切 `is-active`（项目约定），且 `aria-checked` 同步（4 个 chip 是单选）。
+
+#### 2.4.6 交互 `id`（原型直绑的元素）
+
+| 原型 id（ui-v4:937/967-968/962-964） | App 替代 | 处置 | 原因 |
+| --- | --- | --- | --- |
+| `#igSearch` | `data-action="circle-search"` → `openSearch()` | **新增委托** | `ig` 是 IG 遗产；且 App 搜索走既有 `openSearch`（`overlays.js:87`） |
+| `#igTabs` | 容器 id 改 `circleTabs` | **改名** | 同上 |
+| `#cpTitle` | `id="cpTitle"` 保留 | **复用** | 无冲突，且原型/实现同名便于对照 |
+| `#cpBody` | `id="cpBody"` 保留 | **复用** | 同上 |
+| `#cpImg` / `#cpHash` | `data-action="compose-tool"` | **新增委托** | 原型 `onclick=toast(...)`；App 走委托 |
+
+#### 2.4.7 既有能力接线（不得因改版断链）
+
+| 能力 | 原入口 | 改版后入口 | 处置 | 验证 |
+| --- | --- | --- | --- | --- |
+| 发帖（旧编辑器 `TG.post.open()`） | 顶栏 `POST_ACTION`（除 circle 外 4 个 Tab） | 顶栏全部移除 | **入口废弃，能力保留** | `grep -c "post-open" app.js` = 0，`js/post.js` 内绑定仍在 |
+| 发动态（圈子面板） | `TOPBAR.circle` 的 `i-send / circle-post` | 移除（由底栏发帖页替代） | **入口废弃，面板保留** | `TG.circle.openPost()` 仍可调，`layer-sheet` 代码不删 |
+| 搜索 | 顶栏 `i-search / open-search` | 发现/书库保留 + 灵异圈新增 `.fb-search` | **复用** | 三处都能开 `openSearch` |
+| 收藏页 | 底栏第 3 格 | 我的 → 站点收藏 | **迁移** | 底栏高亮停「我的」；列表同源 |
+| 灵异圈圈子切换 | `tg-circle__bar` 横条 | 三段中的「灵异圈」段 | **改造** | 段内按 4 分类拼接，等效原圈子切换 |
+| 灵异圈登录门槛 | `renderBodyLogin()` | 不变 | **复用** | 未登录仍不空跑请求 |
+| 阅读页 / 播放器 / 评论 / 签到 / 主题 / 节日 | — | 不变 | **不动** | 按 §8 回归清单验 |
+
+#### 2.4.8 反向清单：原型里有、App 必须**不做**的
+
+| 原型行为 | 为什么不做 |
+| --- | --- |
+| `S.liked / S.bookmarks / S.posts` 内存态（`fbCardHtml` 917 行） | App 有真实后端 + `TG.social.vote` 缓存 + `TG.data` 收藏存储；改用内存态会丢持久化与跨页同步 |
+| `publishPost()` 只 unshift 内存（984-997） | 违反 Q1「必须真实落库」；App 走 `insertCircleTopic` |
+| `toast('原型阶段：更多入口仅示意')`（952） | 文案必须改成正式中文，不能出现「原型阶段」 |
+| `cp-hint` 文案「演示态 · 不保存」（969） | 改版后是真实发布，文案须改（成功「已发布」/ 失败「仅本机」） |
+| 生成器 `data-page-node-id` 属性 | 设计工具产物，App 不需要，进包只会增大体积 |
+| `<!--pnid:...-->` 注释 | 同上 |
+
+---
+
+**表覆盖率自查**：原型 6 类接线点（`data-tab` 5、`data-e` 3、`data-open` 10、`data-act` 6、`data-cat` 5、交互 id 5）**全部在下表出现**，无遗漏项；额外补了 2.4.7「既有能力迁移」与 2.4.8「反向不做」两张表，防「漏功能」与「多抄错功能」两个方向。
 
 ---
 
@@ -327,114 +556,102 @@ classDiagram
 
 ### 3.2 `POST /api/diag` 契约
 
-**请求**
+> **完整契约见附件 2 `docs/api-diag-contract.md`（含字段约束、失败码、COS 签名、离线队列、隐私白名单、开发侧取回脚本）。本节只留开工必需的最小摘要，避免两处漂移——以附件 2 为准。**
 
-```json
-{
-  "schema": 1,
-  "traceId": "tg31-20260107143012-30100-9f3c",
-  "parentTraceId": "tg31-20260105102033-30017-1a2b",
-  "build":  { "appVersion": "3.1.0", "versionCode": 30100, "assetBuild": "30100", "proxyVersion": "3.1.0" },
-  "device": { "model": "Pixel 7", "osVersion": "14", "webviewVersion": "126.0", "screen": "412x915@2.625", "lang": "zh-CN" },
-  "runtime":{ "platform": "android", "theme": "dark", "online": true, "proxyOk": true, "apiBase": "127.0.0.1:18099" },
-  "auth":   { "loggedIn": true, "userId": 1774, "tokenPresent": true, "tokenLen": 412 },
-  "route":  { "tab": "circle", "layer": "circle", "readerTopicId": "131334", "articleId": "" },
-  "errors": [ { "fingerprint": "a3f1", "name": "TypeError", "message": "x is not a function",
-                "stack": "...", "source": "api", "repeatCount": 3, "ts": 1767220203000 } ],
-  "http":   [ { "endpoint": "getTopicCommentList", "method": "POST", "status": 403,
-                "ms": 812, "ok": false, "retry": 1, "errorReason": "circle_error:参数错误",
-                "traceId": "tg31-20260107143012-30100-9f3c" } ],
-  "actions":[ { "ts": 1767220199000, "action": "tab", "targetId": "circle" },
-              { "ts": 1767220201000, "action": "circle-open", "targetId": "131334" } ],
-  "meta":   { "diagEnabled": true, "cacheSize": 148736, "fontScale": 1.0, "crashGuardFired": false }
-}
-```
-
-**响应（成功）**
-
-```json
-{ "code": 0, "message": "ok",
-  "data": { "receiptId": "dg-30100-9f3c-20260107143012",
-            "path": "/data/data/com.talkghost.reader/files/diag/tg31-20260107143012-30100-9f3c.json",
-            "bytes": 18432, "sha256": "e3b0c442…", "remoteUrl": "" } }
-```
-
-**响应（失败）** — 沿用既有 `Response.errorJson`：`{ "code": <非0>, "message": "<中文可读>", "data": null }`
-
-| 场景 | HTTP | message | 前端表现 |
-| --- | --- | --- | --- |
-| 请求体非 JSON | 400 | 日志格式不合法 | 「上报失败：日志格式不合法」，入待发队列 |
-| 脱敏后 > 512KB | 413 | 日志过大，已截断后保存 | 原生先按 FIFO 截断再落盘，仍返回成功（不阻断用户） |
-| 落盘 IO 失败 | 500 | 日志写入失败，请重试 | 「已存本地待重试」+ 入队 |
-| 未登录 | — | — | **不鉴权**：诊断上报必须允许未登录（故障者可能登不进） |
-
-**存储与回执**
-
-- 原始文件：`filesDir/diag/<traceId>.json`（`MODE_PRIVATE`，原子写：`.tmp` → `rename`）
-- 索引：`filesDir/diag/index.ndjson`（每行 `{traceId, bytes, sha256, at, versionCode}`，供「最近 N 份」列表）
-- 保留：7 天 / 1MB FIFO（`prune()` 在 `write()` 后执行）
-- `receiptId = "dg-" + versionCode + "-" + traceIdSuffix + "-" + yyyymmddHHmmss` —— **可从本地文件反查，不是随机装饰串**
-
-**COS 私有目录（P1，可后置到 3.1.1 而不阻断 3.1.0）**
-
-| 项 | 规格 |
+| 维度 | 结论 |
 | --- | --- |
-| 开关 | `assets/public/update/diag.json`：`{"enabled":true,"bucket":"willow-…","region":"ap-nanjing","prefix":"talkghost/diag/","presignUrl":"https://…/diag-presign"}`。缺失即视为关闭 |
-| 路径 | `talkghost/diag/<versionCode>/<yyyymmdd>/<traceId>.json`（**私有读**，ACL=private，不开公共读） |
-| 上传 | 原生 `DiagUploader` 用 `presignUrl` 换一次性 PUT URL（或直读配置里的静态 pre-signed 模板），`Content-Type: application/json`，5s 超时，失败入 `queue/` |
-| 回执扩展 | 成功上传回执 `remoteUrl` 填 `cos://<bucket>/<path>`；仅本地成功则 `remoteUrl:""`，UI 文案区分「已上报（云端）」/「已存本地（待上传）」 |
-| 二次投递 | 只在用户**再次点一键上报**时重试队列，不后台静默上传（PRD 5.2） |
+| 鉴权 | **不要求登录态**（故障者常登不进，要求登录会打穿 P0-8 场景）；靠「回环地址 + 同源 + 512KB 上限 + 每进程 20 次」三重限制 |
+| 请求 | `POST /api/diag`，`application/json`，`Content-Length ≤ 524288`（**读体前**校验，防代理线程 OOM，同 Router.kt:160-165 已记的历史事故） |
+| 响应 | `{code, message, data:{receiptId, receiptShort, traceId, localPath, bytes, sha256, remoteKey, remoteUrl, uploaded}}` |
+| 回执 | `remoteKey = "diag/<traceId>.json"`；`receiptShort = sha256(remoteKey)[0..10]`（10 位 hex）。**哈希派生**而非随机 UUID——这样「按短哈希反查」可本地重算 key 完成比对，不需要任何服务端索引表（PRD 明确「不建公开索引」） |
+| 落盘顺序 | ① 先原子落本地 `filesDir/diag/<traceId>.json`（`.tmp`→`rename`）+ `index.ndjson` + `prune(7d/1MB FIFO)` ② 再 PUT COS。**本地成功即不丢日志**，云端失败只降级文案（`uploaded:false`） |
+| COS | 桶 `willow-1540374946` / 区 `ap-nanjing`（与 `scripts/cos-upload.py:28-30` 同桶）；key `diag/<traceId>.json`；ACL **private**；元数据 `x-cos-meta-trace-id` |
+| 签名 | **直接复刻 `scripts/cos-upload.py:38-72` 的 COS v5 签名**（HMAC-SHA1），Kotlin 用 `Mac("HmacSHA1")` 照抄，**不引腾讯云 SDK**（省体积省依赖） |
+| 密钥 | 受限子账号（仅 `PutObject diag/*`，无 List/Get/Delete），置于 `update/diag.json`（`.gitignore`），CI 从 secrets 注入。**禁止主账号**（泄露即可读写删整桶） |
+| 失败码 | `4001` 格式不合法 / `4002` 版本不兼容 / `4130` 过大 / `4290` 频繁 / `5001` 本地写失败 / `5021` 云端失败已存本地 / `5030` 云端未配置 |
+| 离线队列 | **前端侧** `localStorage tg_diag_queue`，≤5 份，FIFO；只在用户再次点上报时重试；联网**只提示**「有 N 条待上报」，**不自动上传** |
+| 隐私 | 前端 `sanitize()` + 原生 `DiagStore.sanitize()` **双重执行**；白名单见附件 2 §3.2；反向断言写进 `v310_diag_check.js` |
+| 权限声明 | **无需新增**（COS 走 https，`INTERNET` 已有；`network_security_config` 只约束回环明文，不受影响） |
 
-### 3.3 徽章颜色映射表
+#### 3.2.1 与本次唯一的**返回值结构变更**（转生码 stale 标记）
+
+PRD §6.0 指出：代理解析失败时把过期值以 **`ok:true, stale:true`** 返回，而 `js/api.js:350-362` 只取 `code` 字符串，**丢掉了 `stale/cached` 标记** → 旧码被当当前值展示。
+
+**决定：改，且必须改。** 这是原则 A 的直接落地项。
+
+| 侧 | 现状 | 目标 |
+| --- | --- | --- |
+| `Router.kt handleRebirthCode` | 失败时返回 `{code:"8167", stale:true}` 且 `ok:true`；取值靠 `REBIRTH_CODE_KEYS` 候选键（1573）+ `REBIRTH_HTML_PATTERNS`（1592/1600）正则兜底 + 30 分钟缓存（1556） | **删候选键猜测**；**不返回 ok:true 的过期值**。改成两种明确返回：① 取到当前值 → `{ok:true, code:"8167", stale:false, fetchedAt:<ts>}`；② 取不到 → `{ok:false, reason:'unavailable', message:'未获取', stale:<bool>, fetchedAt:<ts>}`（`stale` 仅在确有历史值时给，用于前端标注） |
+| `js/api.js rebirthCode(force)` | `350-362` 把 `data.code` 取成字符串返回，`stale` 丢弃 | 透传 `{code, stale, fetchedAt}`；`force` 语义不变（手动点击必须 `force=1`） |
+| `js/profile.js fetchRebirthCode()` | 有值就写 `rebirthCode`，取不到写 `—` | 三态：有当前值 → 显示原值；仅有过期值 → 显示原值 **+ 后缀「离线数据 · 更新于 HH:mm」**；都没有 → 显示 **「未获取」**（不是 `—`） |
+
+> 为什么要动代理返回值：**不改结构就无法区分「当前值」与「过期值」**，前端无论怎么改都是猜。这是 PRD §6.0 点名的硬伤，属必改项，不是可选项。
+
+### 3.3 徽章颜色映射表（已按站点 CSS 实测取色）
+
+> **完整取色表见附件 1 `docs/site-badge-colors.md`。本节的表是它的落地形态，值必须与附件 1 逐字相同。**
+
+#### 3.3.1 三条必须先接受的实测事实（推翻 PRD 现表述）
+
+| # | PRD 现表述 | 实测 | 后果 |
+| --- | --- | --- | --- |
+| 1 | 等级 `lv0..lv9` / class `topic-lv1..lv9` | `topic-lv1/2` 是**评论层级**；真实等级是 **`b2-lv0..b2-lv17`（18 档）**，色值在 `<style id="b2zy-circle-levels">` | 照 `topic-lv*` 取色 → 等级色全错；只做 10 档 → lv10~17 无 color |
+| 2 | 称号 tag「文本 + 底色/字色」 | `.user-title` 只有 `color: rgb(0 0 0 / 31%)`，**无底色、无描边** | 画成带底色 chip 反而**不满足**「逐色一致」 |
+| 3 | 认证颜色 | `b2-vrenzhengguanli` 在 b2 `style.css` 里**只有定位、无 color**，继承 `currentColor` | 认证**无独立配色项**，不需要 token |
+
+#### 3.3.2 等级色（18 档 · 逐字取自站点，禁止调色）
+
+选择器对应：`.lv-icon.user-lv.b2-lvN i`（头像角标）与 `.author-lv.b2-lvN`（作者行 chip），**同色同表**。
 
 ```js
-// js/badge.js
-TG.badge.COLORS = {
-  // ① 站点 verify_icon.classList 里的语义 class → 色对
-  verify: {
-    'verify-icon-gold':   { bg: '#FBF0D0', fg: '#7A5A11', border: '#E6C766' },
-    'verify-icon-blue':   { bg: '#E7F3FF', fg: '#0A5FC8', border: '#B3D4F5' },
-    'verify-icon-red':    { bg: '#FDECEC', fg: '#B42318', border: '#F3B4B0' },
-    'verify-icon-silver': { bg: '#F1F3F5', fg: '#4A4F55', border: '#D5D9DE' }
-  },
-  // ② 站点 user_title 的 class 或 style 解析出的底色 → 文字色（对比度已校验 ≥4.5:1）
-  title: {
-    'user-title--default': { bg: 'transparent', fg: 'var(--text)', border: 'var(--line-strong)' }
-  },
-  // ③ 站点 lv0..lv9 十级色（与站点一致的顺序，不得重排）
-  lv: ['#8A8F98','#8A8F98','#5B8C5A','#5B8C5A','#3E7BB6','#3E7BB6','#8A5BB6','#B65B8A','#B6895B','#B64B4B'],
-  fallback: {
-    verify: { bg: 'transparent', fg: 'var(--jade)', border: 'var(--jade)' },
-    title:  { bg: 'transparent', fg: 'var(--text)', border: 'var(--line-strong)' },
-    lv:     { bg: 'var(--accent)', fg: 'var(--accent-ink)', border: 'transparent' }
-  }
+// js/badge.js · 真源 <style id="b2zy-circle-levels">（站点内联，带 !important）
+// 实测 2026-12-10。18 档一个值都不许改，含 lv9/lv10 对比度不足 3.6/4.0 的两档（站点原样 = 原则 A）
+TG.badge.COLORS.lv = [
+  ['#E7C6D8','#4D2638'], ['#D8BFD8','#5D3A5D'], ['#008B8B','#FFFFFF'], ['#7FFFAA','#1F5C3A'],
+  ['#ADFF2F','#355A00'], ['#556B2F','#FFFFFF'], ['#FFFF00','#5A4A00'], ['#FFD700','#5A4200'],
+  ['#8B4513','#FFFFFF'], ['#FF4500','#FFFFFF'], ['#FF0000','#FFFFFF'], ['#006400','#FFFFFF'],
+  ['#20B2AA','#003F3C'], ['#AFEEEE','#14515A'], ['#4169E1','#FFFFFF'], ['#8A2BE2','#FFFFFF'],
+  ['#FF69B4','#5C1738'], ['#8F1D18','#FFFFFF']
+];
+```
+
+#### 3.3.3 认证与称号
+
+```js
+TG.badge.COLORS.verify = { bg:'transparent', fg:'currentColor', border:'transparent' };
+TG.badge.COLORS.title  = { bg:'transparent', fg:'rgba(0,0,0,.31)', border:'transparent', size:'12px' };
+```
+
+#### 3.3.4 降级与凭据（PRD Q3 唯一允许的豁免路径）
+
+```js
+TG.badge.fallback = {
+  verify: { bg:'transparent',        fg:'var(--jade)',     border:'var(--jade)' },
+  title:  { bg:'transparent',        fg:'var(--text-2)',   border:'transparent' },
+  lv:     { bg:'var(--surface-2)',   fg:'var(--text-2)',   border:'var(--line-strong)' }
 };
+// 任何命中 fallback 的解析，必须留一条日志作为豁免凭据：
+TG.diag.log({ source:'ui', name:'unknown-badge-class',
+              message:'未收录徽章 class: '+cls, fingerprint:'ubc-'+cls, repeatCount:1 });
 ```
 
-**取值优先级（对齐 PRD §6.1 + Q3 默认决策）**
+#### 3.3.5 五处同源（同值同色由单一出口保证）
 
-1. 站点返回**内联 style 的颜色值**（`style="background:#xxx;color:#yyy"`）→ 直接采用，`title`/`verify` 都适用。
-2. `verify_icon` / `user_title` 的 **class 名** → `COLORS.verify[cls]` / `COLORS.title[cls]` 同名映射。
-3. 都取不到 → `fallback`（`--jade` 描边 / `--line-strong` 描边），并在 P0-9 验收中标为「未闭环项」。
-4. **禁止**：App 自造文案（「未认证」）、自造图标、`0`/`—`/空串冒充。
+`TG.badge.html(fields, opts)` 是唯一出口，五处调用点：
 
-`TG.badge.html(fields, opts)` 统一输出：
+| # | 展示位 | 文件 / 函数 | 备注 |
+| --- | --- | --- | --- |
+| 1 | 信息流作者行 | `circle.js` `fbCardHtml()` `.fb-meta` 后 | 等级 chip + 认证 + 称号 |
+| 2 | 帖子详情作者区 | `circle.js` `renderTopicLayer()` `.tg-ctopic__meta` 后 | 同上 |
+| 3 | 评论行 | `circle.js` `commentHTML()` 作者名后 | 同上 |
+| 4 | 作者层徽章行 | `overlays.js` `openAuthorById()` | 同上 |
+| 5 | 我的页徽章行 | `profile.js` `badgesHTML()`（委托 `TG.badge.html`） | 签名不变 |
 
-```html
-<span class="tg-badge tg-badge--verify" style="--badge-bg:#FBF0D0;--badge-fg:#7A5A11;--badge-bd:#E6C766">
-  <svg class="tg-badge__icon"><use href="#i-verify"/></svg>南天门马马小队下等兵甘
-</span>
-```
+**铁律**：除 `js/badge.js` 外，任何文件**不得**手写 `tg-badge--verify` / `tg-badge--title` / `tg-badge--lv` 的构造逻辑。`v310_badge_parity_check.js` 用 `grep` 断言这一点。
 
-五处调用点（同值同色由同一函数保证）：
+#### 3.3.6 暗色口径（需产品确认，附件 1 §7 C-3）
 
-| # | 展示位 | 文件 / 函数 |
-| --- | --- | --- |
-| 1 | 信息流作者行 | `circle.js` `fbCardHtml()` `.fb-meta` 后 |
-| 2 | 帖子详情作者区 | `circle.js` `renderTopicLayer()` `.tg-ctopic__meta` 后 |
-| 3 | 评论行 | `circle.js` `commentHTML()` 作者名后 |
-| 4 | 作者层徽章行 | `overlays.js` `openAuthorById()` |
-| 5 | 我的页徽章行 | `profile.js` `badgesHTML()`（委托） |
+站点暗色是**整页 CSS 滤镜**（`html.b2dm-dark{filter:invert(1) hue-rotate(180deg)}`），等级色会整体反相（红→青）。App 是真暗色 token 体系，**不复刻滤镜反相**。建议明确：暗色沿用同一组 18 档色，P0-9 暗色截图项豁免「滤镜反相」比对。
 
 ### 3.4 他人公开资料层数据结构
 
@@ -621,8 +838,8 @@ sequenceDiagram
 | **T01** | 底座：底栏 5 格 + 品牌标 + FB/CP 令牌 + compose 屏幕骨架 | `index.html`、`styles.css`、`js/ui.js`、`app.js`、`js/views.js` | — | P0 |
 | **T02** | 灵异圈 FB 信息流：单列卡 + 三段 + 封面全局去重 + 局部重绘 | `js/circle.js`、`styles.css`（新增段）、`tests/v310_feed_dedupe_check.js`、`tests/v310_tabbar_check.js` | T01 | P0 |
 | **T03** | 发帖整页：`js/compose.js` + 真实落库 + 乐观置顶/失败撤回 | `js/compose.js`（新增）、`js/circle.js`（仅 `prependTopic`/`replaceLocal`/`removeTopic`）、`index.html`（script 标签）、`tests/v310_compose_check.js` | T01, T02 | P0 |
-| **T04** | 资料一致性：`js/badge.js` 单点解析 + 作者层他人公开资料 + 转生码去猜测 | `js/badge.js`（新增）、`js/profile.js`、`js/overlays.js`、`js/api.js`、`android/.../Router.kt`、`tests/v310_badge_parity_check.js` | T01（+ T02 的挂点契约） | P0 |
-| **T05** | 诊断日志 + 发布前验证闭环 | `js/diag.js`（新增）、`android/.../DiagStore.kt`（新增）、`android/.../DiagUploader.kt`（新增 P1）、`android/.../Router.kt`（`/api/diag`）、`index.html`、`js/api.js`、`android/app/build.gradle`、`update/version.json`、`tests/v310_diag_check.js` | T01 | P0 |
+| **T04** | 资料一致性：`js/badge.js` 单点解析（**18 档色，见附件 1**）+ 作者层他人公开资料 + 转生码去猜测/stale 结构 | `js/badge.js`（新增）、`js/profile.js`、`js/overlays.js`、`js/api.js`、`android/.../Router.kt`、`tests/v310_badge_parity_check.js` | T01（+ T02 的挂点契约）· **前置物：附件 1 已就绪** | P0 |
+| **T05** | 诊断日志 + COS 回传 + 发布前验证闭环 | `js/diag.js`（新增）、`android/.../DiagStore.kt`（新增）、`android/.../DiagUploader.kt`（新增）、`android/.../Router.kt`（`/api/diag`）、`index.html`、`js/api.js`、`android/app/build.gradle`、`update/version.json`、`update/diag.json`(gitignore)+`update/diag.example.json`、`scripts/diag-fetch.py`（新增）、`scripts/preflight.sh`（新增）、`tests/v310_diag_check.js` | T01 · **前置物：附件 2 已就绪 + 受限子账号密钥就位** | P0 |
 
 ### 5.1 契约先行（让 T04/T05 能与 T02/T03 并行）
 
@@ -690,6 +907,11 @@ graph LR
 | **R10** | 顶栏 `POST_ACTION` 收敛后，`post.js` 的 `post-open` 委托没人触发，草稿/定时能力变成不可达代码 | PRD 3.3#1 要求「不再出现两个发帖按钮」 | ① 保留 `post-open` 委托与 `TG.post.open()` 导出（P2-2 能力不删）；② T01 验收断言 `grep -c "post-open" app.js` 为 0 但 `js/post.js` 内 `post-open` 绑定仍在 |
 | **R11** | 徽章只在「我的」上色，其它四处仍是灰字（现缺陷复发） | 五处渲染分散在 3 个文件，容易各写一遍 | ① `TG.badge.html()` 是唯一出口，五处 `grep` 不得出现 `tg-badge--verify` 手写；② `v310_badge_parity_check.js` 对同一 `fields` 断言五处输出字符串全等 |
 | **R12** | 发帖乐观项在 `loadFeed(true)` 校正时被服务端尚未返回的新条目吞掉 → 用户看到「发完就没了」 | 服务端有索引延迟，`loadFeed(true)` 可能拿到不含新帖的列表 | ① `replaceLocal` 只在 `real.topic_id` 存在时替换；② `loadFeed(true)` 后若本地乐观项 id 仍在 `feed.list` 则**保留**（去重用 `localId` 集合）；③ 失败时明确 `removeTopic` |
+| **R13** | **等级色整张取错**：按 PRD 字面去找 `topic-lv1..lv9`，但那是评论层级样式；真实等级是 `b2-lv0..17` | PRD v1.2 原文写错（已实测纠正，见附件 1 §0）；且 `b2-lv*` 色只在站点**内联** `<style id="b2zy-circle-levels">` 里，外链 CSS 查不到 | ① 只认附件 1 §3 的 18 档表，**不自行搜色**；② T04 验收先跑 `v310_badge_parity_check.js` 断言 18 档全命中、无 `topic-lv` 残留；③ 未收录 class 必须落 `unknown-badge-class` 日志 |
+| **R14** | 称号画成带底色 chip → 双端截图一比就判「颜色不一致」 | 站点 `.user-title` 实测无底色无描边（仅 31% 灰字），而 App 现有 `.tg-badge--title` 带描边 | ① 按附件 1 §4 改成 `rgba(0,0,0,.31)` 灰字、去描边；② 若产品侧坚持 chip 观感，须先拿到 PRD 书面豁免，否则不要动；③ P0-9 截图比对项里单列「称号」一行，避免被整页近似掩盖 |
+| **R15** | 照抄原型的 `data-e` / `data-open` / `data-act` 属性名 → 点击**完全没反应** | App 的事件委托只认 `data-action`（`ui.on`），原型是 `el.onclick` 直绑；属性名不同就等于没绑 | ① 严格按 §2.4 接线表逐项改写属性名；② T02 验收加「点击探针」：对三段/标题/大图/三栏各点一次，断言 `TG.state` 或 DOM 有预期变化；③ 代码评审禁止出现 `data-e=` / `data-open=` / `data-act=` |
+| **R16** | `data-index` 在去重过滤后错位 → 点赞/进详情**串到别的动态**（3.0.18 防串帖修复被绕过） | 原型是全量内存数组无过滤；App 有 `visibleFeed()` 过滤 + 分页，下标必须映射回原始 `feed.list` | ① 视图项挂 `origIndex`，`circle-vote` 传 `origIndex`，`topicFromCard` 用 `origIndex` 取；② `openTopicDetail` 仍做 `topicKey` 比对（双保险）；③ `v310_feed_dedupe_check.js` 断言「过滤后每项的 `origIndex` 指向的 `feed.list[origIndex].topic_id` 与自身相同」 |
+| **R17** | COS 主账号密钥被打进 APK → 泄露即可读写删整个桶（含 APK 分发目录与 `version.json`） | 附件 2 §5.2 已判定；内置密钥是唯一可行通道（预签名服务需改站点，被约束禁止） | ① **只允许受限子账号**（`PutObject diag/*`，无 List/Get/Delete）；② `update/diag.json` 进 `.gitignore`，仓库只留 `diag.example.json`；③ §7.1 加一条「解包后 `assets/public/update/diag.json` 的 sid 不得等于 CI 主账号 SID」断言；④ 日志本身不含正文/凭证（附件 2 §3.2）作为兜底 |
 
 ---
 
@@ -841,16 +1063,22 @@ cd android && gradlew :app:testDebugUnitTest   # Kotlin：JsonUtil / PageParser 
 
 ## 9. 待明确事项（≤5 条，只列真正阻塞）
 
-| # | 问题 | 我的默认决策（未回复即按此执行） | 若不确认会怎样 |
+> PRD v1.2 已拍板 Q1–Q5。以下 5 条是**拍板之后仍会卡住实现**的残余项，其中 **A-1 与 A-2 已用实测证据给出决策**，只需追认；B-1 / B-2 / C-1 是需要产品侧或客户给一句话的。
+
+| # | 问题 | 我的决策 / 请求 | 若不确认会怎样 |
 | --- | --- | --- | --- |
-| **Q-A** | **发帖落库目标**：PRD §3.3#5 说「复用 `post.js` → `b2/v1/createPost`」，但验收要求「发布后新卡出现在灵异圈信息流」。`createPost` 写的是 WP 文章（`wp/v2/posts`），**不会**出现在 `getTopicList` | 走 **`insertCircleTopic`**（圈子动态），与信息流同源；`TG.post.submit` 保持原样不删（P2-2 草稿/定时能力留存） | 若坚持 `createPost`，P0-4 的「发布后置顶于灵异圈」只能靠纯本地乐观项实现，等于假发布，违反 Q1「禁止静默当成功」 |
-| **Q-B** | **诊断日志 COS 私有目录的写入凭证**：App 内无法安全内置 COS SecretKey；预签名 URL 从哪来（每次上报向站点换？静态预签名模板？） | 3.1.0 **先只保证本地落盘 + 回执**；COS 走 `update/diag.json` 配置的预签名端点，未配置则 `remoteUrl` 留空、UI 显示「已存本地」。COS 部分标 **P1，可后置 3.1.1** | 若必须 3.1.0 就直传 COS，需客户提供预签名服务或允许内置密钥（安全不可接受），会卡住 T05 出包 |
-| **Q-C** | **他人资料补齐**：`Router.kt handleAuthor(key)` 现按「本地文章作者 key / `user_nicename` 推导 `/users/<slug>`」工作。能否由**数字 userId** 可靠解析出用户主页？（站点是否支持 `/users/?id=` 或 `circle-people?id=` 直取） | **能解析就补齐；不能就只展示列表/评论 payload 里的公开字段**（昵称/头像/徽章），不做补齐请求 —— 这已满足 P1-4「payload 已带字段时不额外请求」 | 若必须补齐却无法解析，作者层的「IP 归属/简介」在他人页会恒为空；不影响 P0-9（P0-9 的核心是「同值同色」，空也是合法降级） |
-| **Q-D** | **底栏「书库」图标**：原型用放大镜 `i-fb-search`，与顶栏搜索同形，可能被误认为搜索 | **按原型执行**（PRD 3.1#4 明确「按原型执行，QA 判定混淆可原位换书册线性图标，不阻塞验收」） | 不阻塞；若客户要求换，仅需替换一个 symbol 的 `d`，不影响任何逻辑 |
-| **Q-E** | **端口 18099 被占用时的降级**：现有实现回退随机端口 → `localStorage` 因 origin 变化全部失效（签到/积分/资料缓存丢失，体感=误登出） | **不改回退逻辑**（越界风险），只在 `notice` 细条明示「存储不可用（端口被占），重启设备后恢复」，并列入 §7 验证项 4.7 | 若不接受该体感，需要原生侧把固定端口改为「启动失败重试 + 引导用户重启」，属另一批改动，会推迟出包 |
+| **A-1** | **发帖落库目标（已实测，请追认）**：PRD v1.2 Q1 把范围收到「`createPost` 或 `wp/v2/posts`」。但 `js/post.js:267` 的 payload 是 `{title, content, status}` —— **没有任何 circle/category 字段**；`b2/v1/createPost` 写的是 WP 文章，`getTopicList` 读的是圈子动态，**两者不同表**。用这两条中的任意一条，P0-4 的「站点灵异圈能看到这条」**永远不可能满足** | **走 `insertCircleTopic`**（`type:'say'` + `title` + `content` + `circle`），与信息流同源，是唯一能通过 P0-4 双端并排验收的链路。`TG.post.submit`/`createPost` 原样保留不删（P2-2 草稿/定时能力留存）。失败文案用 PM 指定原文「未发布成功，已存为本地草稿（仅本机可见）」 | 若坚持 `createPost`/`wp/v2/posts`：P0-4 只能靠本地乐观项实现 = 假发布，且「双端并排截图」这条验收**无法交付**，出包前必然卡住 |
+| **A-2** | **`topic-lv*` 不是等级（已实测，请追认）**：PRD v1.2 Q3 写「等级为 `topic-lv1…lv9` class」。实测 `topic-lv1`/`topic-lv2` 是**评论层级**（`<li class="topic-lv1" v-for="list in commentList.list">`）；真实等级是 **`b2-lv0…b2-lv17`，共 18 档**，色值在 `<style id="b2zy-circle-levels">`（见附件 1 §3 全表） | 按 `b2-lv0..17` + 附件 1 的 18 档色实施；`profile.js` 的等级映射从 10 档扩到 18 档。**不按 `topic-lv*` 取色** | 照 `topic-lv*` 取色 = 取到评论列表样式，P0-9「等级色五处一致」直接判不达标；且 lv10~lv17 用户无颜色 |
+| **B-1** | **称号 tag 无底色（需产品侧改口径）**：PRD §6.1 写「称号 tag（文本 + **底色/字色**）」。实测 `.user-title` 只有 `color: rgb(0 0 0 / 31%)`，**无 background、无 border**，仅在 `.post-user-name`（帖子作者区）与 `.comment-author`（评论作者区）出现 | 两个口径二选一：**①（推荐）按实测**——称号渲染为 12px `rgba(0,0,0,.31)` 灰字、无底色，P0-9 该项比「灰字一致」；**②** 保留 chip 观感，但须在 PRD 里豁免「底色是 App 自加设计，站点无此元素」 | 按现 PRD 画带底色 chip → 双端截图一比就是「颜色不一致」，**必然被判不达标**；且 App 现有 `.tg-badge--title` 描边要拆 |
+| **B-2** | **暗色下等级色是否反相（需产品侧定）**：站点暗色是**整页 CSS 滤镜** `html.b2dm-dark{filter:invert(1) hue-rotate(180deg)}`，等级色会整体反相（`#FF0000` 红 → 青）。App 是真暗色 token 体系 | 建议明确「App 暗色沿用同一组 18 档色，**不复刻滤镜反相**」，并在 P0-9 暗色截图项豁免该项比对 | 若要求「暗色也一致」，只能整页加 CSS 滤镜 —— 会把文字、图片、品牌标一起反相，视觉灾难且违反「零外部/无滤镜」纪律 |
+| **C-1** | **端口 18099 被占用时的降级**：`ProxyServer.kt:107-125` 回退随机端口 → `localStorage` 按 origin 隔离，签到/积分/资料缓存全失效（体感=「又误登出了」） | **不改回退逻辑**（越界风险大），只在 `notice` 细条明示「存储不可用（端口被占），重启设备后恢复」，并列入 §7.4 验证项 4.7 | 若不接受该体感，需原生侧改「固定端口失败重试 + 引导重启」，属另一批改动，会推迟出包 |
+
+> 已由 PM/主理人拍板并**不再列为待明确**：Q1 真实落库（目标表见 A-1）、Q2 三层通道 + COS 私有目录 + 回执短哈希（见附件 2）、Q3 class 取色（见 A-2 + 附件 1）、Q4 只展公开字段、Q5 保持登录门槛。
 
 ---
 
 ## 10. 一句话交付口径
 
-> 底栏 5 格按 `ui-v4.html:481-487` 落地、灵异圈按 `fbCardHtml` 单列 3:2 + URL 全局去重、发帖走 `insertCircleTopic` 真发布并 300ms 乐观置顶、徽章五处由 `TG.badge` 单点同色、诊断日志本地落盘可回执 —— 8 项旧修复逐字节保留，出包以 §7 清单全绿为唯一放行条件。
+> 底栏 5 格按 `ui-v4.html:481-487` **逐类复刻**（§1.3-F 四步法 + 计量比对表）、灵异圈按 `fbCardHtml` 单列 3:2 + 封面 URL 全局去重、发帖走 `insertCircleTopic` 真发布并 300ms 乐观置顶、徽章五处由 `TG.badge` 单点同色（**18 档色逐字取自站点，见附件 1**）、诊断日志本地落盘 + COS 私有目录 + 回执短哈希（**契约见附件 2**）—— 8 项旧修复逐字节保留，出包以 §7 清单全绿为唯一放行条件。
+
+**开工前必读顺序**：本文 §1.3-F（怎么抄原型）→ 附件 1 §0（两个 PRD 硬错的纠正）→ §2.4（接线表，防漏功能）→ 附件 2 §3.2（隐私白名单）→ §6（12+5 条风险）。
