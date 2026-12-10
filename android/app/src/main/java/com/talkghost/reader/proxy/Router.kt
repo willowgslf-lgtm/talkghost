@@ -1459,13 +1459,19 @@ class Router(
 
         /**
          * 未登录也可读取的站点接口（对齐 server.py ANON_ENDPOINTS）。
-         * getAllCircleData / getCircleTopCats 经 curl 实测匿名 POST 返回 200 JSON，
-         * 加白名单后未登录也能浏览灵异圈，避免开屏同步阶段误报 401 "请先登录"。
-         * 注意：getTopicList 匿名实测 403，不可加入。
+         * 全部经 curl 实测匿名 POST（https://www.talkghost.com/wp-json/b2/v1/<endpoint>）：
+         *   getTopicList / getAllCircleData / getCircleTopCats / getDataByTopicId → 200 JSON
+         *   getPostVote / getCommentList / getNewComments / getStreamList → 200（既有白名单）
+         * getTopicList 是灵异圈动态流：若不在白名单，未登录会话点击「灵异圈」会被
+         * handleCall 直接回 401 → 前端 noteAuthLost 广播 → 误登出 + 动态流为空。
+         * 不加白名单的读取接口（实测匿名 403，勿加入）：
+         *   getTopicCommentList（circle_error 参数错误）、getCircleDataByCircleIds、
+         *   getUserPublicData（user_error）。这些接口未登录时由前端提示「需登录」。
          */
         private val ANON_ENDPOINTS = setOf(
             "getPostVote", "getCommentList", "getNewComments", "getStreamList",
             "getAllCircleData", "getCircleTopCats", "getDataByTopicId",
+            "getTopicList",
         )
         private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
         private val AUTH_PAT = Regex("请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")

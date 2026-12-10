@@ -14,6 +14,26 @@
   const DEFAULT_TIMEOUT = 15000;
 
   /**
+   * 浏览类只读接口：访问公开内容（圈子动态/详情/评论列表/文章流），未登录也应可读。
+   * 这些接口返回 401 只表示「当前接口需要登录」，并不代表会话过期，
+   * 因此不广播 tg:auth-lost，避免未登录浏览公开内容时被误登出 / 弹「登录已过期」。
+   * 与 Router.kt 的 ANON_ENDPOINTS 及 circle.js 的读取调用对齐。
+   * 写操作（topicVote / commentSubmit / insertCircleTopic / joinCircle 等）不在此列，
+   * 其 401 仍按会话过期处理（确实需要重新登录）。
+   */
+  const READ_ONLY_ENDPOINTS = {
+    getTopicList: 1,
+    getTopicCommentList: 1,
+    getAllCircleData: 1,
+    getCircleTopCats: 1,
+    getDataByTopicId: 1,
+    getPostVote: 1,
+    getCommentList: 1,
+    getNewComments: 1,
+    getStreamList: 1
+  };
+
+  /**
    * 组装统一信封。
    * @param {boolean} ok
    * @param {number} status
@@ -155,7 +175,9 @@
         }
         if (!res.ok) {
           const msg = pickMessage(body) || httpMessage(status);
-          if (status === 401) noteAuthLost();
+          // 浏览类读取接口的 401 由 api.call() 标记为 noAuthBroadcast：
+          // 只表示「该接口需登录」，并非会话过期，禁止广播全局登出。
+          if (status === 401 && !options.noAuthBroadcast) noteAuthLost();
           return envelope(false, status, body, msg, classify(envelope(false, status, body, msg)));
         }
         if (body === null) return envelope(false, 502, null, '返回数据格式异常', 'parse');
@@ -226,9 +248,16 @@
      * @param {{timeout?:number, signal?:AbortSignal}} [opts]
      */
     call: function (endpoint, params, opts) {
-      const payload = Object.assign({ endpoint: String(endpoint || '') }, params || {});
-      return request('/api/call', Object.assign({ method: 'POST', body: payload }, opts || {}))
-        .then(normalizeCall);
+      const ep = String(endpoint || '');
+      const payload = Object.assign({ endpoint: ep }, params || {});
+      // 浏览类读取接口返回 401 不广播 tg:auth-lost，避免误登出；
+      // 写操作（点赞/评论/发帖/加圈）的 401 仍走会话过期逻辑。
+      const noAuthBroadcast = Object.prototype.hasOwnProperty.call(READ_ONLY_ENDPOINTS, ep);
+      return request('/api/call', Object.assign({
+        method: 'POST',
+        body: payload,
+        noAuthBroadcast: noAuthBroadcast
+      }, opts || {})).then(normalizeCall);
     },
     /** 会话探活：proxy 存活即 ok，是否登录看 data.ok；带上 30 天有效期的 expiresAt。 */
     status: function () {

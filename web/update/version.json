@@ -1,11 +1,12 @@
 {
-  "version": "3.0.10",
-  "versionCode": 30010,
+  "version": "3.0.11",
+  "versionCode": 30011,
   "releasedAt": "2026-12-10",
   "size": 201797894,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
+    "3.0.11：修复点击灵异圈误退出登录、作者页帖子列表布局",
     "3.0.10：修复灵异圈/点赞评论/评论查看/作者头像/书库布局/收藏/返回键等8项问题",
     "3.0.9 修复版：我的页布局/转生码/作者头像/音色与点赞评论",
     "3.0.9 修复：我的页设置行分隔线通栏等宽，版本号与 APK 一致显示 3.0.8",
@@ -26,6 +27,6 @@
     "修复转生码获取失败：增加从个人主页链接与页面内容的多级回退解析，取不到时明确提示登录状态",
     "更新服务器地址：应用更新改为新的存储服务，不再受旧服务欠费影响"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.0.10.bin",
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.0.11.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json"
 }
