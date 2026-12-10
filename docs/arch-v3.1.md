@@ -36,14 +36,14 @@
 
 ## 0. 基线说明（排期硬约束）
 
-> **T01 起一律基于 `30018` 的 tag，不是线上 3.0.17。**
+> **T01 起一律基于 `3.0.19` 的 tag**（原计划 30018，因客户反馈「点赞仍失败」、根因是接口用错 —— 普通动态应走 `postVote({type:'up', post_id})`，`topicVote` 只用于 PK 投票 —— 已先出 3.0.19）。**不是 3.0.17，也不是 30018。**
 
 | 项 | 决定 |
 | --- | --- |
-| 发布顺序 | **先发 30018**（只修 bug、UI 完全不动）→ 再按 T01→T05 做 3.1.0 一次交付 |
-| 分支基线 | 30018 的 release tag / commit，**不得从 3.0.17 拉分支** |
-| 为什么 | 客户有一批人拿 3.0.17 在测试，正被「点赞失败 / 被踢登录」卡着；30018 先把这 8 项救出去。而 T02/T03 会**重写 `js/circle.js` 的渲染层**，若基线是 3.0.17，8 项修复会在重写时被整体回退 |
-| 工程纪律 | T01 开工第一步：`git checkout 30018` 后跑 `node tests/bugfix_3018_check.js`，**绿了再动手**；T02/T03 每批结束再跑一次（见 §7.7） |
+| 发布顺序 | **先发 3.0.19**（只修 bug、UI 完全不动）→ 再按 T01→T05 做 3.1.0 一次交付 |
+| 分支基线 | **3.0.19 的 release tag / commit**，不得从 3.0.17 / 30018 拉分支 |
+| 为什么 | 客户有一批人拿 3.0.17 在测试，正被「点赞失败 / 被踢登录」卡着；3.0.19 先把这批救出去。而 T02/T03 会**重写 `js/circle.js` 的渲染层**，若基线是 3.0.17，8 项修复 + 点赞接口修复会在重写时被整体回退 |
+| 工程纪律 | T01 开工第一步：`git checkout <3.0.19 tag>` 后跑**全量测试 16 个文件**（实测 3.0.19 已 16/16 绿），**全绿再动手**；T02/T03 每批结束再跑一次（见 §7.7） |
 
 ---
 
@@ -81,13 +81,28 @@ WebView (http://127.0.0.1:18099/)         ← MainActivity.kt:122-124 注入 ser
 
 #### A. 底栏（`index.html:94-110` + `styles.css:17,1593-1628`）
 
+> **口径变更（2026-12-11 客户定稿）**：底栏第 4 格是 **「收藏」**，不是「发帖」。
+> 顺序：**发现 / 书库 / 灵异圈 / 收藏 / 我的**。
+> 发帖入口改为**顶栏动作**，不进底栏、不进 Tab 集合。见 §1.3-C。
+> ⚠️ 此变更与 `视觉基调-v4.md §三`（第 4 格 compose、无收藏格）及 PRD v1.3 P0-1 验收（「底栏已无收藏 Tab」「第 4 格为发帖」）**直接冲突**，PRD 需同步改，否则 P0-1 会按旧条文判不通过。
+
 1. `--tabbar-h`：`53px → 49px`（styles.css:17）。`--safe-bottom` 叠加逻辑不动（`.tg-tabbar{height:calc(var(--tabbar-h)+var(--safe-bottom))}`）。
-2. `index.html` 5 个按钮改为：`discover / library / circle / compose / me`，图标换 `#i-fb-home / #i-fb-search / #i-fb-feed / #i-fb-compose / #i-fb-user`，第 4 格 `aria-label="发帖"`，删掉 `data-tab="saved"` 那格。`data-action="tab"` 委托不动。
+2. `index.html` 5 个按钮改为，**按下表顺序**：
+
+| 位次 | `data-tab`（内部路由键） | 文案 | 图标 symbol | 备注 |
+| --- | --- | --- | --- | --- |
+| 1 | `discover` | 发现 | `#i-fb-home` | 不变 |
+| 2 | `library` | 书库 | `#i-fb-search` | 按原型（放大镜） |
+| 3 | `circle` | 灵异圈 | `#i-fb-feed` | **位次从第 5 挪到第 3** |
+| 4 | `saved` | 收藏 | **`#i-fb-bm`** | **保留既有键与屏幕**；图标取原型 439 行 `i-fb-bm`（不是 `i-bookmark-f`） |
+| 5 | `me` | 我的 | `#i-fb-user` | 不变 |
+
+   `data-action="tab"` 委托**不动**（仍是 `ui.on('tab')` → `tg:tab` → `go()`）。`saved` 的 `#screen-saved` 与 `views.js` 的 `mounted.saved` **原样保留**，不需要再「收进我的页」；`profile.js:672` 的 `site-saved` 入口继续可用（多一个入口，不冲突）。
+   > 底栏**不得出现** `compose` 格（`#i-fb-compose` symbol 仍要进 sprite，供顶栏发帖按钮用）。
 3. `.tg-tab .icon`（**styles.css:1620**）22→26px、`fill:none;stroke-width:1.9`；`.tg-tab__label` 字号与字重、`.tg-tab.is-active .icon` 由 `fill:currentColor` 改为 `stroke:var(--accent)`（**1625**）。
    > ⚠ **实测陷阱（必读）**：`.tg-tab__label` 在 styles.css 里定义了**两次** —— 1621 是 `10px/600`，**2878 又覆盖成 `11px/400`**（后出现者胜）。也就是说当前线上标签实际是 **11px/400**，不是 1621 写的 10px/600。若只改 1621，视觉**零变化**（看起来「改了没生效」）。本轮要求标签 11px、选中 600：必须**两处同步改**（1621 与 2878 都写 `11px`，选中态 1624 与 2882 都写 `600`），否则两处打架。同理 `.tg-tab.is-active .tg-tab__label` 也在 1624 与 2882 各出现一次。
-4. 路由别名：`app.js` 增 `const TABBAR_ALIAS = { saved: 'me' }`，`go()` 里 `TG.ui.tabbar(TABBAR_ALIAS[next] || next)`。收藏页被从「我的 → 站点收藏」推入时（`profile.js:672 site-saved` → `tg:tab saved`），底栏高亮停在「我的」，不会出现全灭。
-5. 收藏页返回：`TOPBAR.saved` 加 `back:{ icon:'i-back', action:'tab-me', label:'返回我的' }`，`app.js` 增 `TG.ui.on('tab-me', () => go('me'))`（2 行）。
-6. **不改名** `me` / `saved` / `circle`，只新增 `compose`。
+4. **不需要** `TABBAR_ALIAS` 别名（第 4 格就是 `saved` 本身，直接高亮）。**不需要** `TOPBAR.saved` 的返回按钮。前两轮为「收藏收进我的页」设计的 `TABBAR_ALIAS` + `tab-me` 两条改动**全部撤销**。
+5. **不改名** `me` / `saved` / `circle`。`compose` 是**新增的屏幕**，但**不是 Tab 键**（见 §1.3-C）。
 
 #### B. 灵异圈（`js/circle.js`）
 
@@ -126,8 +141,96 @@ WebView (http://127.0.0.1:18099/)         ← MainActivity.kt:122-124 注入 ser
 
 #### C. 发帖页（新增 `js/compose.js` + `#screen-compose`）
 
+**入口与路由（客户定稿：顶栏动作，不是底栏格）**
+
+| 项 | 决定 |
+| --- | --- |
+| 入口 | **顶栏动作按钮**（`TOPBAR.*.actions` 里的发帖按钮），**底栏无发帖格** |
+| 屏幕 | `#screen-compose`，与 Tab 平级、占满 `#mainScroll`，**不是弹窗不是层** |
+| 路由键 | `compose` **不进 `TABS` 数组、不进底栏高亮逻辑**、**不写入 `state.tab`** |
+| 返回 | 返回键 / 顶栏返回 → 回到进入前的 Tab（记住 `prevTab`） |
+| 底栏高亮 | 进入 compose 时**不调用** `ui.tabbar()` → 高亮**停在进入前的 Tab**，不会全灭也不会错位 |
+
+> ⚠️ **两个必踩的坑（都已实测确认）**
+> 1. **不能复用 `data-action="post-open"`**：`js/post.js:353` 已绑定 `ui.on('post-open')` 打开**旧弹层编辑器**。顶栏发帖按钮必须用**新 action `compose-open`**，否则一次点击会触发两条链路（弹层 + 整页）。`post-open` 绑定保留不动（P2-2 草稿/定时能力留存）。
+> 2. **`TG.onBackRequest()` 当前只处理 `overlay` 栈**（`js/core.js:879-890`），compose 是屏幕不是层 → 不加处理的话，在 compose 页按返回键会**直接走原生退出**。必须扩展（见下）。
+
+**落地实现（最小改动）**
+
+```js
+// app.js —— 新增 3 个函数 + 2 个委托，不动 TABS
+const TABS = ['discover', 'library', 'saved', 'me', 'circle'];   // compose 不在其中
+let prevTab = 'discover';
+let composeOpen = false;
+
+function openCompose() {
+  if (composeOpen) return;
+  prevTab = TG.state.get('tab') || 'discover';
+  composeOpen = true;
+  TG.views.showScreen('compose');        // 只切 is-active，不改 state.tab
+  TG.ui.topbar(TOPBAR.compose);          // 顶栏换成「发布故事 + 发布按钮」
+  TG.ui.tabbar(prevTab);                 // 高亮停在原 Tab（不改也能保持，显式写更稳）
+}
+function closeCompose() {
+  if (!composeOpen) return;
+  composeOpen = false;
+  TG.views.showScreen(prevTab);
+  TG.ui.topbar(TOPBAR[prevTab]);
+  TG.ui.tabbar(prevTab);
+}
+TG.ui.on('compose-open', openCompose);
+TG.ui.on('compose-close', closeCompose);
+TG.app = { go, boot, openCompose, closeCompose, isComposeOpen: () => composeOpen };
+```
+
+```js
+// views.js —— 新增一个「只切屏幕、不动路由」的入口
+function showScreen(name) {
+  Object.keys(mounted).forEach(function (k) {
+    const el = screen(k);
+    if (el) el.classList.toggle('is-active', k === name);
+  });
+  if (name === 'compose' && mounted.compose === false) {
+    mounted.compose = true;
+    if (TG.compose) TG.compose.mount(screen('compose'));
+  }
+  const main = document.getElementById('mainScroll');
+  if (main) main.scrollTop = 0;
+}
+TG.views.showScreen = showScreen;
+```
+
+```js
+// core.js:879 onBackRequest —— 加 5 行，compose 优先于层栈
+TG.onBackRequest = function () {
+  try {
+    if (TG.app && typeof TG.app.isComposeOpen === 'function' && TG.app.isComposeOpen()) {
+      TG.app.closeCompose();
+      return 'true';
+    }
+  } catch (err) { /* 交回原生退出逻辑 */ }
+  try {
+    var overlays = TG.state.get('overlay');
+    if (overlays && overlays.length > 0 && TG.ui && TG.ui.stack) {
+      TG.ui.stack.pop();
+      return 'true';
+    }
+  } catch (err) { /* 同上 */ }
+  return 'false';
+};
+```
+
+**为什么用 `showScreen` 而不是 `activate(tab)` 或 `ui.stack.push('compose')`**
+
+| 方案 | 否决理由 |
+| --- | --- |
+| `activate('compose')` | `activate()` 原本只在 `go()` 里调用，直接复用会让 `state.tab` 与 DOM 不一致；且 `saved`/`circle` 的 `update()` 订阅仍按 `state.tab` 判断，容易被误触发 |
+| `ui.stack.push('compose')` | 需要把 `compose` 加进 `LAYER_NAMES`（`ui.js:400`）并新增 `#layer-compose` —— 但 PRD 明确「独立整页，非弹窗」，加进层栈会让 `lockScroll()` 冻结 `#mainScroll`，整页滚动失效；同时 `closeTop()` 会 `unlockScroll()` 把滚动位还原成进入前的值，与整页语义冲突（风险 R2） |
+| **`views.showScreen(name)`** | ✅ 复用 `mounted` 做屏幕清单（不会漏），不改 `state.tab`（不影响 Tab 相关订阅），不动层栈（不冻结滚动） |
+
+**屏幕容器与脚本**
 - `index.html` 在 `#mainScroll` 内新增 `<section class="tg-screen" data-screen="compose" id="screen-compose">`（紧跟 `screen-circle`）；底部 `<script src="js/compose.js?v=<build>">` 插在 `js/circle.js` 之后、`js/splash.js` 之前（compose 依赖 circle 的 `prependTopic`，不依赖 splash）。
-- `views.js`：`mounted` 增 `compose:false`（17 行）；`mount()` 增分支 `if (tab === 'compose' && TG.compose) { TG.compose.mount(root); mounted.compose = true; activate(tab); return; }`。`activate()` 已遍历 `Object.keys(mounted)`（488–498），**无需改动即自动覆盖新屏幕**——这是 v3.0.14「circle 拿不到 is-active」事故的根因，此处不可退回写死数组。
+- `views.js`：`mounted` 增 `compose:false`（17 行）——**这个键必须加**，否则 `activate()` 遍历不到它，`#screen-compose` 永远拿不到 `is-active`（v3.0.14 同型事故，风险 R1）。但 `compose` **不进 `TABS`**，两者互不矛盾：`mounted` 是「屏幕清单」，`TABS` 是「底栏 Tab 清单」。
 - 页面结构严格按 `ui-v4.html:960-976`：`.cp-canvas > .cp-sheet > (.cp-field 主题/.cp-input + .cp-rule + .cp-body + .cp-rule + .cp-tools) + .cp-cats/.cp-chips + .cp-note`。顶栏 `TOPBAR.compose = { mode:'title', title:'发布故事', actions:[{ icon:'i-check', action:'compose-publish' }] }` —— 但原型是蓝色文字按钮，故用 `ui.iconBtn` 的 `variant:'primary'` 扩展（新增 `ui.publishBtn()`，只产出 `.cp-publish`）。
 - 分类 chip **不得硬编码原型那 4 个中文名**（`灵异事件/民间奇谈/亲身经历/未解之谜`）—— 实测站点 25 个圈子里**一个都不存在**。chip 数据源 = `getCircleTopCats`（实测返回 **8 个**热门圈：`53 网站事务`、`54 作者认证`、`64 民俗文化`、`91 诡事档案馆`、`92 恐怖映相馆`、`440 灵异求助`、`93 解梦`、`354 闲聊圈`），**文案与数量一律取站点原值**。全量名单与替代方案见**附件 3 `docs/site-circle-taxonomy.md`**。
   > **站点无 `default:true` 圈子**（25 个全 false）→ App **不得**自造默认分类。`compose` 默认无选中，提交前加第三道校验：「未选分类 → toast『请选择分类』+ 高亮 `.cp-chips`」。
@@ -268,17 +371,17 @@ Object.entries(probe).forEach(([k,[sel,props]])=>{
 
 | 文件 | 类型 | 关键改动点（函数 / 行号） |
 | --- | --- | --- |
-| `index.html` | 改 | · `9-12` meta：`tg-app-version=3.1.0`、`tg-app-version-code=30100`、`tg-asset-build=30100`· `22` 可见构建标记 `30100`· `24-59` sprite：新增 **8 个** symbol —— `#i-fb-home #i-fb-search #i-fb-feed #i-fb-compose #i-fb-user`（取自 ui-v4.html:436-442）、`#i-site-logo`（446）、`#i-cp-image`（443）、`#i-cp-hash`（444）· `86-88` 之后新增 `#screen-compose`· `94-110` tabbar 改 5 格（删 saved、增 compose、改序、换图标）· `136-152` 脚本链：插 `js/badge.js`（`core.js` 后）、`js/compose.js`（`circle.js` 后）、`js/diag.js`（`update.js` 后）；所有 `?v=` 统一 `30100` |
+| `index.html` | 改 | · `9-12` meta：`tg-app-version=3.1.0`、`tg-app-version-code=30100`、`tg-asset-build=30100`· `22` 可见构建标记 `30100`· `24-59` sprite：新增 **8 个** symbol —— `#i-fb-home #i-fb-search #i-fb-feed #i-fb-compose #i-fb-user`（取自 ui-v4.html:436-442）、`#i-site-logo`（446）、`#i-cp-image`（443）、`#i-cp-hash`（444）· `86-88` 之后新增 `#screen-compose`· `94-110` tabbar 改 5 格：**发现/书库/灵异圈/收藏/我的**（`saved` 保留为第 4 格，`circle` 挪到第 3 格；**无 compose 格**），图标 `#i-fb-home / #i-fb-search / #i-fb-feed / #i-fb-bm / #i-fb-user`· `136-152` 脚本链：插 `js/badge.js`（`core.js` 后）、`js/compose.js`（`circle.js` 后）、`js/diag.js`（`update.js` 后）；所有 `?v=` 统一 `30100` |
 | `styles.css` | 改 | · `17` `--tabbar-h:49px`· **底栏四处**：`1620` `.tg-tab .icon` 26px+`fill:none`+`stroke-width:1.9`、`1621` **与** `2878` `.tg-tab__label` 两处同步为 `11px`（后者是生效值，见 §1.3 陷阱）、`1624` **与** `2882` 选中字重 `700→600`、`1625` `.tg-tab.is-active .icon` 改 `stroke:var(--accent)`· 尾部**新增区段**：`--fb-*` 亮暗两套、`.site-mark`、`.tg-topbar__name--fb`、`.fb-search/.fb-tabs/.fb-feed/.fb-card*/.fb-media*/.fb-end`、`.cp-*`、`.diag-*`（诊断页）· **不动** `.tg-topic*`（阅读页/作者页相关故事仍用）、`2463-2537`、`2860-2895` 里除上述四处之外的主题覆盖段 |
-| `js/ui.js` | 改 | · `569-575` `topbar()` brand 分支：前置 `site-mark`、支持 `c.nameClass`· `580-589` `tabbar()` 不变（由 `app.js` 传别名）· 新增 `publishBtn(b)`（只产出 `.cp-publish`，供 compose 顶栏）· `400` `LAYER_NAMES` **不改**（compose 是屏幕不是层；若误加成层会导致 `layer-compose` 取不到元素） |
-| `js/views.js` | 改 | · `17` `mounted` 增 `compose:false`· `507-528` `mount()` 增 compose 分支· `531-544` `update()` 无需改· `488-498` `activate()` **保持遍历 `Object.keys(mounted)`** |
-| `app.js` | 改 | · `14` `TABS` → `['discover','library','saved','me','circle','compose']`（`saved` 必须留，否则 `go('saved')` 被兜成 discover，收藏页断链）· `23-30` 删 `POST_ACTION` 注入、加 `TOPBAR.compose`、`TOPBAR.circle` 改 brand· `59-67` `go()` 增 `TABBAR_ALIAS`· `81-96` `bind()` 增 `ui.on('tab-me')`、`ui.on('compose-publish')` |
+| `js/ui.js` | 改 | · `569-575` `topbar()` brand 分支：前置 `site-mark`、支持 `c.nameClass`· `580-589` `tabbar()` **不变**（不再需要别名，`saved` 就是底栏格本身）· 新增 `publishBtn(b)`（只产出 `.cp-publish`，供 compose 顶栏）· `400` `LAYER_NAMES` **不改**（compose 是屏幕不是层；若误加成层会导致 `layer-compose` 取不到元素） |
+| `js/views.js` | 改 | · `17` `mounted` 增 `compose:false`· **新增 `showScreen(name)`**（只切 `is-active` + 首次挂载 compose，**不改 `state.tab`、不动层栈**，见 §1.3-C）· `531-544` `update()` 无需改· `488-498` `activate()` **保持遍历 `Object.keys(mounted)`**（`compose` 键必须加，否则 R1 事故复发） |
+| `app.js` | 改 | · `14` `TABS` **保持 `['discover','library','saved','me','circle']`，不加 `compose`**（加了 `go('compose')` 会改 `state.tab` 并让底栏去找 compose 格）· `23-30` **保留 `POST_ACTION`**（顶栏发帖按钮仍需要它），但 `action` 改为 **`compose-open`**（**不能用 `post-open`**，post.js:353 已占用）· `TOPBAR.compose = { mode:'title', title:'发布故事', actions:[{icon:'i-check', action:'compose-publish'}] }`· `TOPBAR.circle` 改 brand· `59-67` `go()` **不加 `TABBAR_ALIAS`**（已撤销）· `81-96` `bind()` 增 `ui.on('compose-open')` / `ui.on('compose-close')` / `ui.on('compose-publish')`，**不增 `tab-me`** |
 | `js/circle.js` | 改 | · `361-395` `topicHTML` → `fbCardHtml`（保留 `data-action` 全量）· `398-418` `feedHTML` 改 `.fb-feed` + `.fb-end`· `425-452` `mount()` 改三段 + 搜药丸 DOM· `471-474` `renderBody()` 走 `visibleFeed()`· `504-507` `loadMore()` 增去重· 新增 `coverSeen` / `resetDedupe()` / `visibleFeed()` / `loadSegment()` / `switchSegment()` / `prependTopic()` / `patchVoteCard()`· `696-752` `renderTopicLayer()` **只改作者区与互动区 HTML**（保留正文三态与评论容器 `#cComments`）· `996-1018` `commentHTML` 作者名后插 `TG.badge.html()` 挂点· `1204-1244` `bind()` 增 `circle-bookmark` / `circle-seg`· **禁止改动**：`856-918 loadComments`、`947-965 normalizeComment`、`640-665 applyDetail`、`675-693 loadTopicDetail`、`759-762 safeOrderBy`、`926-935 handleCommentsFailure`、`1055-1096 submitReply`、`1099-1123 voteDetail` 的**数据语义** |
 | `js/profile.js` | 改 | · `393-415` `badgesHTML()` 改为委托 `TG.badge.html(p,{site:'me'})`（签名不变）· `370-386` `verifyText()` 保留（badge 内部复用）· `501-530` `fetchRebirthCode()`：手动点击必带 `force=true`，取不到写「未获取」不写 `—`· `672` `site-saved` 入口不动（`tg:tab saved`） |
 | `js/overlays.js` | 改 | · `119-168` `openAuthor(key)` 增第二形态 `openAuthorById(userId, payload)`；同一 `#layer-author`，按 `mode:'local'|'user'` 分支· 容器行为（右侧压栈、关闭留在原滚动位）复用现有 `ui.stack` |
 | `js/post.js` | 仅同步 | 不改逻辑；`post-open` 入口从顶栏移除后编辑器仍可被 `TG.post.open()` 调起（P2-2 不接 UI） |
 | `js/api.js` | 改 | · `24-34` `READ_ONLY_ENDPOINTS` **不动**（401 语义修复载体）· `350-368` `rebirthCode(force)` 不动· 新增 `diagReport(payload)`（`POST /api/diag`，`timeout:20000`）· 新增 `userPublic(id)`（他人资料补齐，失败**不**触发 `noteAuthLost`） |
-| `js/badge.js` | **新增** | `TG.badge = { resolve(fields), html(fields, opts), COLORS }`。单点解析 `verify / verify_icon / user_title / lv / ip_area / desc / b2zy_badges`，五处共用。≈180 行 |
+| `js/badge.js` | **新增** | `TG.badge = { resolve(fields), html(fields, opts), COLORS }`。单点解析 `verify / verify_icon / user_title / lv / ip_area / desc / b2zy_badges`，五处共用。≈180 行。<br>⚠️ **等级 chip 必须显示「名称 + 编号」**（站点实测 `<span class="lv-icon user-lv b2-lv2"><b>通灵学士</b><i>lv2</i></span>`），即 `通灵学士 lv2`，**不能只显示 `LV.2`**；名称取 `author.lv.lv.name`，18 档色见附件 1 §3 |
 | `js/compose.js` | **新增** | `TG.compose = { mount(root), update(), submit(), reset(), isDirty() }`。≈260 行 |
 | `js/diag.js` | **新增** | `TG.diag = { init(), traceId, log(event), ring(), report(), preview(), clear(), crashGuard() }`。≈420 行 |
 | `sw.js` | 仅同步 | 资源清单若含 `js/circle.js` 需同步新增三个 js；`?v=30100` 已可破缓存 |
@@ -323,16 +426,19 @@ Object.entries(probe).forEach(([k,[sel,props]])=>{
 > 客户要求「功能都在对应位置、无遗漏」。下表是**逐项穷举**：原型 `ui-v4.html` 里所有 `data-tab` / `data-e` / `data-act` / `data-open` / `data-cat` / 交互 `id` 共 6 类，全部落到 App 现有 `ui.on(data-action)` 委托或既有入口上，每项标注 **复用 / 新增 / 废弃**。
 > 铁律：**原型的事件绑定代码一律不抄**（原型是 `el.onclick=…` 直绑内存数组，App 必须走 `ui.on` 委托 + 真实 API）。
 
-#### 2.4.1 `data-tab`（底栏 5 格）
+#### 2.4.1 `data-tab`（底栏 5 格 · 位置已按客户定稿调整）
 
-| 原型（ui-v4:481-487） | 原型值 | App 值 | 处置 | 落点 |
-| --- | --- | --- | --- | --- |
-| 发现 | `discover` | `discover` | **复用** | 键名不变 |
-| 书库 | `library` | `library` | **复用** | 键名不变 |
-| 灵异圈 | `circle` | `circle` | **复用** | 键名不变 |
-| 发帖 | `compose` | `compose` | **新增** | 唯一新键；`views.js` `mounted` 增键 |
-| 我的 | **`profile`** | **`me`** | **复用（键名不改）** | ⚠️ **原型叫 `profile`，App 内部叫 `me`**。按「不改内部路由键」约束，**保留 `me`**，仅 UI 文案「我的」 |
-| （原型无） | — | `saved` | **废弃底栏格，保留屏幕** | 入口收进「我的 → 站点收藏」（`profile.js:672` → `tg:tab saved`）；`#screen-saved` 与 `mounted.saved` 保留 |
+| 位次 | 原型（ui-v4:481-487） | 原型值 | App 值 | 处置 | 落点 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 发现 | `discover` | `discover` | **复用** | 键名不变 |
+| 2 | 书库 | `library` | `library` | **复用** | 键名不变 |
+| 3 | 灵异圈 | `circle` | `circle` | **复用（位次前移）** | 原型在第 3 位，App 原来在第 5 位 → **本轮挪到第 3 位** |
+| 4 | ~~发帖~~ | ~~`compose`~~ | **`saved`** | **① 收藏格保留 ② compose 不作 Tab** | `saved` 沿用既有 `#screen-saved` + `mounted.saved`，图标 `#i-fb-bm`；**底栏不出现 compose** |
+| 5 | 我的 | **`profile`** | **`me`** | **复用（键名不改）** | ⚠️ **原型叫 `profile`，App 内部叫 `me`**。按「不改内部路由键」约束，**保留 `me`**，仅 UI 文案「我的」 |
+
+| 非 Tab 屏幕 | 入口 | 处置 | 落点 |
+| --- | --- | --- | --- |
+| `compose` 发帖页 | **顶栏动作**（`data-action="compose-open"`） | **新增（非 Tab）** | 见 §2.4.2 与 §1.3-C：不进 `TABS`、不进底栏高亮、不写入 `state.tab` |
 
 **底栏点击链路（端到端，确认无断点）**
 
@@ -343,11 +449,24 @@ tap .tg-tab[data-tab=X]
   → TG.bus.emit('tg:tab', X)
   → app.js go(X)
       ├ TG.state.set({tab:X})
-      ├ TABS 校验（含 saved 与 compose，否则被兜成 discover）
+      ├ TABS 校验（discover/library/saved/me/circle —— compose 不在此列）
       ├ TG.views.mount(X) → activate(X) 遍历 Object.keys(mounted)
-      ├ TG.ui.tabbar(TABBAR_ALIAS[X] || X)   ← saved→me
+      ├ TG.ui.tabbar(X)                      ← 无别名，X 就是格子本身
       ├ TG.ui.topbar(TOPBAR[X])
       └ mainScroll.scrollTop = 0
+```
+
+**顶栏发帖链路（端到端，确认无断点）**
+
+```
+tap 顶栏发帖按钮 [data-action="compose-open"]
+  → ui.on('compose-open')（app.js）
+  → app.openCompose()
+      ├ prevTab = TG.state.get('tab')          ← state.tab 不变
+      ├ TG.views.showScreen('compose')         ← 只切 is-active + 首次 mount
+      ├ TG.ui.topbar(TOPBAR.compose)           ← 「发布故事」+ .cp-publish
+      └ TG.ui.tabbar(prevTab)                  ← 高亮停在原 Tab
+返回 → TG.onBackRequest() 先判 compose → app.closeCompose() → showScreen(prevTab)
 ```
 
 #### 2.4.2 `data-e`（灵异圈三段）
@@ -404,10 +523,11 @@ tap .tg-tab[data-tab=X]
 
 | 能力 | 原入口 | 改版后入口 | 处置 | 验证 |
 | --- | --- | --- | --- | --- |
-| 发帖（旧编辑器 `TG.post.open()`） | 顶栏 `POST_ACTION`（除 circle 外 4 个 Tab） | 顶栏全部移除 | **入口废弃，能力保留** | `grep -c "post-open" app.js` = 0，`js/post.js` 内绑定仍在 |
-| 发动态（圈子面板） | `TOPBAR.circle` 的 `i-send / circle-post` | 移除（由底栏发帖页替代） | **入口废弃，面板保留** | `TG.circle.openPost()` 仍可调，`layer-sheet` 代码不删 |
+| 发帖 → 整页 compose | 顶栏 `POST_ACTION`（除 circle 外 4 个 Tab） | **顶栏 `POST_ACTION` 保留，action 改 `compose-open`** → 打开 `#screen-compose` | **入口保留、指向改整页** | 点顶栏进整页；**`post-open` 不得被顶栏使用**（`js/post.js:353` 已占用，用了会同时开旧弹层） |
+| 发帖（旧弹层编辑器 `TG.post.open()`） | `data-action="post-open"` | 无按钮触发（顶栏改用 `compose-open`） | **入口废弃，能力保留** | `TG.post.open()` 仍可调；`js/post.js` 的 `ui.on('post-open')` 绑定**不删** |
+| 发动态（圈子面板） | `TOPBAR.circle` 的 `i-send / circle-post` | 移除（由顶栏 compose 替代） | **入口废弃，面板保留** | `TG.circle.openPost()` 仍可调，`layer-sheet` 代码不删 |
 | 搜索 | 顶栏 `i-search / open-search` | 发现/书库保留 + 灵异圈新增 `.fb-search` | **复用** | 三处都能开 `openSearch` |
-| 收藏页 | 底栏第 3 格 | 我的 → 站点收藏 | **迁移** | 底栏高亮停「我的」；列表同源 |
+| 收藏页 | 底栏第 3 格 | **底栏第 4 格（`saved`）** | **保留，位次后移一位** | 点第 4 格直接进收藏，高亮正确；「我的 → 站点收藏」入口仍可用 |
 | 灵异圈圈子切换 | `tg-circle__bar` 横条 | 三段中的「灵异圈」段 | **改造** | 段内按 4 分类拼接，等效原圈子切换 |
 | 灵异圈登录门槛 | `renderBodyLogin()` | 不变 | **复用** | 未登录仍不空跑请求 |
 | 阅读页 / 播放器 / 评论 / 签到 / 主题 / 节日 | — | 不变 | **不动** | 按 §8 回归清单验 |
@@ -416,6 +536,8 @@ tap .tg-tab[data-tab=X]
 
 | 原型行为 | 为什么不做 |
 | --- | --- |
+| **原型底栏第 4 格放「发帖」（`data-tab="compose"`）** | **客户已定稿：底栏第 4 格是「收藏」**。发帖走顶栏动作。`compose` 不进 `TABS`、不被 `ui.tabbar()` 高亮、不写入 `state.tab` |
+| 原型 `compose` 作为 `switchTab()` 的 Tab 分支（`ui-v4:1005`） | App 用 `views.showScreen('compose')` 切换，**不走 `go()`**（走 `go()` 会改 `state.tab` 并让底栏去找一个不存在的格子） |
 | `S.liked / S.bookmarks / S.posts` 内存态（`fbCardHtml` 917 行） | App 有真实后端 + `TG.social.vote` 缓存 + `TG.data` 收藏存储；改用内存态会丢持久化与跨页同步 |
 | `publishPost()` 只 unshift 内存（984-997） | 违反 Q1「必须真实落库」；App 走 `insertCircleTopic` |
 | `toast('原型阶段：更多入口仅示意')`（952） | 文案必须改成正式中文，不能出现「原型阶段」 |
@@ -926,9 +1048,9 @@ sequenceDiagram
 
 | Task ID | 任务名 | 涉及文件 | 依赖 | 优先级 |
 | --- | --- | --- | --- | --- |
-| **T01** | 底座：底栏 5 格 + 品牌标 + FB/CP 令牌 + compose 屏幕骨架 | `index.html`、`styles.css`、`js/ui.js`、`app.js`、`js/views.js` | — | P0 |
+| **T01** | 底座：底栏 5 格（**发现/书库/灵异圈/收藏/我的**）+ 品牌标 + FB/CP 令牌 + `#screen-compose` 骨架与顶栏入口 | `index.html`、`styles.css`、`js/ui.js`、`app.js`、`js/views.js`、`js/core.js`（`onBackRequest` 加 compose 分支） | — | P0 |
 | **T02** | 灵异圈 FB 信息流：单列卡 + 三段 + 封面全局去重 + 局部重绘 | `js/circle.js`、`styles.css`（新增段）、`tests/v310_feed_dedupe_check.js`、`tests/v310_tabbar_check.js` | T01 | P0 |
-| **T03** | 发帖整页：`js/compose.js` + 真实落库 + 乐观置顶/失败撤回 | `js/compose.js`（新增）、`js/circle.js`（仅 `prependTopic`/`replaceLocal`/`removeTopic`）、`index.html`（script 标签）、`tests/v310_compose_check.js` | T01, T02 | P0 |
+| **T03** | 发帖整页（**顶栏入口**）：`js/compose.js` + 真实落库 + 乐观置顶/失败撤回 | `js/compose.js`（新增）、`js/circle.js`（仅 `prependTopic`/`replaceLocal`/`removeTopic`）、`index.html`（script 标签）、`tests/v310_compose_check.js` | T01, T02 | P0 |
 | **T04** | 资料一致性：`js/badge.js` 单点解析（**18 档色，见附件 1**）+ 作者层他人公开资料 + 转生码去猜测/stale 结构 | `js/badge.js`（新增）、`js/profile.js`、`js/overlays.js`、`js/api.js`、`android/.../Router.kt`、`tests/v310_badge_parity_check.js` | T01（+ T02 的挂点契约）· **前置物：附件 1 已就绪** | P0 |
 | **T05** | 诊断日志 + COS 回传 + 发布前验证闭环 | `js/diag.js`（新增）、`android/.../DiagStore.kt`（新增）、`android/.../DiagUploader.kt`（新增）、`android/.../Router.kt`（`/api/diag`）、`index.html`、`js/api.js`、`android/app/build.gradle`、`update/version.json`、`update/diag.json`(gitignore)+`update/diag.example.json`、`scripts/diag-fetch.py`（新增）、`scripts/preflight.sh`（新增）、`tests/v310_diag_check.js` | T01 · **前置物：附件 2 已就绪 + 受限子账号密钥就位** | P0 |
 
@@ -953,7 +1075,7 @@ TG.circle.removeTopic(id)             // → 删除并重绘
 
 | 批次 | 交付物（可演示） | 结束点可跑的测试 / 观察 |
 | --- | --- | --- |
-| **T01** | 底栏变 5 格 FB 样式（49px/26px/11px/`#1877F2`）、第 4 格「发帖」能切到一个空的 `#screen-compose`（页面可进可出，不白屏）、发现页与灵异圈顶栏出现红色图形标（飞行模式仍在）、暗色切换无白块 | · `node tests/circle_tab_visibility_check.js`（5 Tab 都能 `is-active`）· `node tests/v310_tabbar_check.js`· 量取 375×812 截图：栏高/图标/标签三项· `?tab=compose` 深链直达不报错 |
+| **T01** | 底栏变 5 格 FB 样式（49px/26px/11px/`#1877F2`），顺序 **发现/书库/灵异圈/收藏/我的**（第 4 格收藏、无发帖格）；顶栏发帖按钮能进一个空的 `#screen-compose`（可进可出、返回键能回原 Tab、不白屏）；发现页与灵异圈顶栏出现红色图形标（飞行模式仍在）；暗色切换无白块 | · `node tests/circle_tab_visibility_check.js`（5 Tab 都能 `is-active`）· `node tests/v310_tabbar_check.js`（断言 `saved` 是第 4 格、**无 `compose` 格**）· `node tests/bug8_back_nav_check.js`（compose 页返回键回原 Tab，不是退出 App）· 量取 375×812 截图：栏高/图标/标签三项 |
 | **T02** | 灵异圈：药丸搜索 + 三段蓝下划线 + 单列 8px 圆角白卡 + 3:2 单图 + 三栏互动 + `共 N 张不同封面`；封面 URL 无重复 | · `node tests/v310_feed_dedupe_check.js`（去重断言）· `node tests/circle_feed_parse_check.js`· `node tests/circle_detail_load_check.js`（详情不被破坏）· `node tests/circle_comments_check.js` + `circle_comment_check.js`（401/字段/二级回复三项不回归）· 网络面板：同详情 5s 内重复进入请求数 = 0 |
 | **T03** | 发帖页五态截图（空/有内容/分类选中/两条空提示/发布成功）；发布后 300ms 内信息流置顶；断网发布 → 撤卡 + 明示未发布 | · `node tests/v310_compose_check.js`· `node tests/bugfix_3018_check.js`（乐观/回滚相关断言）· 录屏帧差 ≤300ms· 断网场景截图 |
 | **T04** | 五处徽章同值同色（双端截图比对）；作者层从右侧压栈、关闭留原滚动位、缺字段显示降级态；转生码点刷新 = 站点当次值 | · `node tests/v310_badge_parity_check.js`· `node tests/bugfix_3018_check.js`（G 转生码 force 断言）· `cd android && gradlew :app:testDebugUnitTest`（Router 转生码改动）· 站点 `circle-people?id=<自己>` 与 App 双端截图 |
@@ -1005,6 +1127,9 @@ graph LR
 | **R17** | COS 主账号密钥被打进 APK → 泄露即可读写删整个桶（含 APK 分发目录与 `version.json`） | 附件 2 §5.2 已判定；内置密钥是唯一可行通道（预签名服务需改站点，被约束禁止） | ① **只允许受限子账号**（`PutObject diag/*`，无 List/Get/Delete）；② `update/diag.json` 进 `.gitignore`，仓库只留 `diag.example.json`；③ §7.1 加一条「解包后 `assets/public/update/diag.json` 的 sid 不得等于 CI 主账号 SID」断言；④ 日志本身不含正文/凭证（附件 2 §3.2）作为兜底 |
 | **R18** | **卡片大图会整批消失**：照原型写 `a.img`、照 PRD 写 `t.images[0]` —— 但真实 payload 里这两个字段都不存在（图片只在 `attachment.image[]`，且首屏 11 条全空） | 原型跑的是内存假数据 `D.arts[]`，每篇都带 `img`；真实站点 `type:"say"` 动态无配图。设计与实现双方都容易默认「反正有图」 | ① `coverOf()` 从 `attachment.image[0]` 取，**禁止**用 `author.cover` / `circle.icon` 顶替；② 无封面走 `.fb-media.noimg` 首字块；③ 去重器仅对非空 URL 生效，空封面按 `topic_id` 去重；④ T02 验收必须先跑一次**真实取数**，把「有图/无图条数」写进报告，不能只验本地 mock |
 | **R19** | **内容覆盖度下降**：为凑大图而用 `author.cover` 当封面 → 去重器把同一作者的多条动态全去掉，用户感觉「内容变少了」 | 若实现方为过 P0-3「去重证明」而抓 `author.cover`，能同时满足「无重复」却牺牲内容量，验收看不出、用户会报 | ① 封面只认 `attachment.image[0]`；② 去重单元是**封面 URL**，不是作者 id；③ `v310_feed_dedupe_check.js` 加反向用例：喂 3 条同作者不同封面的数据，断言 **3 条都在**（证明确实按 URL 而非按作者去重） |
+| **R20** | **顶栏发帖按钮用了 `post-open` → 一次点击同时开「旧弹层」+「整页」** | `js/post.js:353` 已绑定 `ui.on('post-open')` 打开旧编辑器；顶栏若沿用 `POST_ACTION` 原来的 action 名，两条链路都会触发，用户看到一个整页 + 一个盖在上面的弹层 | ① 顶栏发帖按钮一律用 **`compose-open`**；② `post-open` 绑定**保留但不被任何按钮触发**（P2-2 能力留存）；③ T01 验收断言 `grep -c 'action="compose-open"' index.html` = 1 且顶栏无 `post-open`；④ 点击探针：点一次只出现 `#screen-compose`，`#layer-sheet` 不出现 |
+| **R21** | **compose 按返回键直接退出 App**：`TG.onBackRequest()`（`js/core.js:879-890`）只处理 `overlay` 栈，compose 是屏幕不是层 → 返回键走到原生退出逻辑 | 这是「屏幕 vs 层」的语义差；v3.1 新增屏幕时最容易漏 | ① `onBackRequest` 最前面加 compose 分支（§1.3-C 已给 5 行代码），**先判 compose 再判层栈**；② `tests/bug8_back_nav_check.js` 加用例：打开 compose → 按返回 → 回原 Tab 且**不退出**；③ 若 compose 内部还有未提交内容，返回时给一次「放弃编辑？」确认（可选，P1） |
+| **R22** | **底栏第 4 格改回收藏后，旧设计残留**：`TABBAR_ALIAS`、`TOPBAR.saved` 的返回按钮、`ui.on('tab-me')` 都是为「收藏收进我的页」写的，若一并实现会造成双入口/高亮错乱 | 方案在 3 天内改过两次（compose 格 → 收藏格），实现者可能按上一版动工 | ① 这三处**全部不实现**（§1.3-A 第 4 条已撤销）；② T01 验收断言 `grep -c TABBAR_ALIAS app.js` = 0、`grep -c "tab-me" app.js` = 0；③ 底栏第 4 格点进去是收藏列表，不是「我的」 |
 
 ---
 
@@ -1069,9 +1194,9 @@ graph LR
 
 | # | 操作 | 通过标准 |
 | --- | --- | --- |
-| 5.1 | 5 个 Tab 依次切换 | 发现/书库/灵异圈/发帖/我的 全部有内容，`is-active` 正确，无空白屏 |
+| 5.1 | 5 个 Tab 依次切换 | **发现/书库/灵异圈/收藏/我的** 全部有内容，`is-active` 正确，无空白屏；**底栏无「发帖」格** |
 | 5.2 | 底栏量取 | 栏高 49px、图标 26px、标签 11px、选中 `#1877F2` 描边无填充、未选中 `#65676B`、第 4 格「发帖」 |
-| 5.3 | 灵异圈信息流 | 单列白卡 8px 圆角零阴影、3:2 单图、三段蓝字蓝下划线、`共 N 张不同封面`；`img src` 列表无重复（导出一份 URL 清单） |
+| 5.3 | 灵异圈信息流 | 单列白卡 8px 圆角零阴影、三段蓝字蓝下划线、`共 N 张不同封面`；`img src` 列表无重复（导出 URL 清单）。<br>⚠️ **首屏出现 11 张「首字占位」卡是合法结果**（站点真实数据 `attachment.image=[]`）——**不得据此判失败**；有 `attachment.image[0]` 的条目才需渲染 3:2 大图 |
 | 5.4 | 灵异圈详情 | 标题/正文/作者/时间齐全，评论列表可见（非骨架屏、非「匿名」），二级回复展开 |
 | 5.5 | 点赞 | 点击 ≤100ms 图标+计数变化；断网点赞 → 复原 + 1 次提示（计数不串） |
 | 5.6 | 提交评论 | 300ms 内自己评论出现；断网提交 → 失败提示 + 计数不变 |
@@ -1111,14 +1236,14 @@ echo "PREFLIGHT OK"
 > 主理人按批验收的口径。**每批必须自己跑绿了再交**；任一项红 → 本批不通过，不进下一批。
 > 「必绿」= 硬门槛；「截图」= 必须交的图；「禁红」= 允许有已知问题但不得新增红。
 
-#### T01 · 底座（底栏 5 格 / 品牌标 / 令牌 / compose 骨架）
+#### T01 · 底座（底栏 5 格 / 品牌标 / 令牌 / compose 骨架 + 顶栏入口）
 
 | 类别 | 内容 |
 |---|---|
-| **必跑测试** | `node tests/circle_tab_visibility_check.js`（5 个 Tab + **compose** 都要能 `is-active`）· `node tests/v310_tabbar_check.js` · `node tests/bugfix_3018_check.js`（**基线守卫，必绿**） |
-| **必绿断言** | ① `--tabbar-h === 49px`（`getComputedStyle`，不是看源码）② `.tg-tab .icon` = `26×26`、`stroke-width:1.9`、`fill:none` ③ `.tg-tab__label` = `11px`（**1621 与 2878 两处都改，用计算值验证**）④ 选中态 `color === rgb(24,119,242)` 且 `.icon` 的 `fill` 仍为 `none`（**证明无填充切换**）⑤ `mounted.compose === true` ⑥ `LAYER_NAMES.indexOf('compose') === -1` ⑦ `index.html` 里 `tg-asset-build`/`tg-app-version-code`/`?v=` **三处全为 30100**，`tg-app-version` = `3.1.0` |
-| **必交截图** | ① 底栏 375×812 特写（5 格，第 4 格「发帖」）② 发现页顶栏品牌标（亮色）③ 灵异圈顶栏品牌标（亮色）④ **飞行模式下的品牌标**（证明零外部引用）⑤ 暗色首页（**无白块**）⑥ 空 `#screen-compose`（可进可出，不白屏） |
-| **禁红** | 阅读页 / 播放器 / 书库 / 收藏 / 我的 —— 5 页各截一张，与 30018 对比**不得新增视觉差异** |
+| **必跑测试** | `node tests/circle_tab_visibility_check.js`（5 个 Tab 都能 `is-active`）· `node tests/v310_tabbar_check.js`（**断言第 4 格是 `saved`、底栏无 `compose`**）· `node tests/bug8_back_nav_check.js`（**compose 页返回键回原 Tab**）· `node tests/bugfix_3018_check.js` + `circle_vote_check.js`（**基线守卫，必绿**） |
+| **必绿断言** | ① `--tabbar-h === 49px`（`getComputedStyle`，不是看源码）② `.tg-tab .icon` = `26×26`、`stroke-width:1.9`、`fill:none` ③ `.tg-tab__label` = `11px`（**1621 与 2878 两处都改，用计算值验证**）④ 选中态 `color === rgb(24,119,242)` 且 `.icon` 的 `fill` 仍为 `none`（**证明无填充切换**）⑤ `mounted.compose === true`（屏幕清单要有）**且** `TABS.indexOf('compose') === -1`（Tab 清单不得有）⑥ `LAYER_NAMES.indexOf('compose') === -1` ⑦ 进入 compose 后 `TG.state.get('tab')` **仍是进入前的 Tab**（未被改成 `compose`）⑧ 底栏第 4 格 `data-tab === 'saved'`、图标 `<use href="#i-fb-bm">`、页面里**不存在** `data-tab="compose"` 的按钮 ⑨ `index.html` 里 `tg-asset-build`/`tg-app-version-code`/`?v=` **三处全为 30100**，`tg-app-version` = `3.1.0` |
+| **必交截图** | ① 底栏 375×812 特写（5 格，第 4 格「收藏」）② 发现页顶栏品牌标（亮色）③ 灵异圈顶栏品牌标（亮色）④ **飞行模式下的品牌标**（证明零外部引用）⑤ 暗色首页（**无白块**）⑥ 空 `#screen-compose`（顶栏进入，可进可出、不白屏、**底栏高亮仍停在原 Tab**） |
+| **禁红** | 阅读页 / 播放器 / 书库 / 收藏 / 我的 —— 5 页各截一张，与 **3.0.19** 对比**不得新增视觉差异** |
 | **失败即回退** | 底栏高度 / 标签字号 / 图标尺寸任一不符 → 回查 §1.3-A 陷阱（双定义），不要改设计值 |
 
 #### T02 · 灵异圈 FB 信息流
@@ -1263,12 +1388,13 @@ cd android && gradlew :app:testDebugUnitTest   # Kotlin：JsonUtil / PageParser 
 | D-4 | 原型图标 | `#i-cp-image` / `#i-cp-hash` **逐字复制**，不用现有图标顶替 | 主理人 |
 | D-5 | 排期基线 | **T01 起基于 30018 tag**（不是 3.0.17），先发 30018 再发 3.1.0 | 主理人；本文 §0 |
 | D-6 | `fetchedAt` 格式 | **epoch 毫秒（13 位 `Long`）**；展示 `HH:mm` 补零、本地时区 | 本文 §3.2.2 |
+| A-3 | **封面缺失的验收口径** | **按原型自身降级规则执行，不新增口径**：有 `attachment.image[0]` → 3:2 大图；无图 → 首字占位块（**不跳卡、不占图位**）；P0-3 去重只对真实存在的封面 URL 生效。<br>**首屏 0 张图时验收改为**：①「11 张首字块」为**合法结果**（不得判失败）② 相邻两卡按 `topic_id` **必不同** ③ 全流无重复封面 URL（当前为空集，**允许**）。<br>**绝不用 `author.cover` 凑大图**（会把去重器变成按作者去重，内容变少且验收看不出） | 主理人定稿；§7.5-5.3 已写入「首字块合法」；护栏见 R18/R19 |
+| D-7a | COS 密钥到位前的跑通方式 | 用**测试桶** + `scripts/cos-upload.py` 同一套签名把链路跑通（本地能出回执）；密钥到位只换配置。**不得**用主账号密钥打进包 | 主理人；附件 2 §5.2 |
 
-### 9.2 仍未闭环（5 条，全部需要外部输入；其中只有 1 条会影响收工）
+### 9.2 仍未闭环（4 条，全部需要外部输入；**均不阻塞开工**）
 
 | # | 事项 | 需要谁 | 影响 | 临时处置 |
 | --- | --- | --- | --- | --- |
-| **A-3** | **P0-2 / P0-3 验收前提**：真实首页 11 条全 `type:"say"`、`attachment.image=[]` → **零封面**，无法截「N 张不同封面」的图 | 产品侧定口径（三选一：①改用有图动态 ②改为「无图回落 + 相邻按 topic_id 必不同」 ③P0-3 降 P1） | P0-2/P0-3 截图取证 | 实现按「有图才渲染大图，无图走首字块」照做**不受影响**；只卡验收取证方式 |
 | **O-1** | 等级 chip 是否显示**名称**（站点 `通灵学士 lv2` vs App `LV.2`） | 产品侧一句话 | P0-9「等级逐字一致」 | 字段现成（`author.lv.lv.name`），默认**显示名称**（成本零）；若要改只删一个字符串 |
 | **O-2** | 认证角标在**小头像**（评论行 32px）放不下时的降级 | 产品侧一句话 | 评论行认证展示 | 默认方案：≥40px 显示角标，<40px 只保留认证文案、不显示角标 |
 | **D-7** | **CAM 子账号 `SecretId/SecretKey`** 需客户提供（PRD §7.1 D1 交付依赖） | 客户 / 主理人 | P0-8 第 ④ 条（COS 目录截图） | T05 可先完成「本地落盘 + 回执」全部逻辑，COS 分支返回 `5030`；**出包前必须补上** |
