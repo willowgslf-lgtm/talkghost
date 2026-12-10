@@ -1,11 +1,12 @@
 {
-  "version": "3.0.14",
-  "versionCode": 30014,
+  "version": "3.0.15",
+  "versionCode": 30015,
   "releasedAt": "2026-12-10",
   "size": 201797894,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
+    "3.0.15：修复v3.0.14崩溃(profile.js资源缺失)",
     "3.0.14：修复灵异圈抓不到(order_by参数)、相关故事排版错乱(行宽塌陷)",
     "3.0.13：修复前端资源缓存导致更新不生效的问题（含构建标记便于验证）",
     "3.0.12：修复灵异圈动态流抓不到、相关故事照片模式下布局错乱",
@@ -24,9 +25,8 @@
     "修复「点照片没反应」：修复选照片后状态未复位导致后续无法再次选择的问题",
     "音色面板改为只显示真实可用的音色：离线引擎只显示「小雅（离线）」，不再显示无法使用的假选项，联网后可用更多音色",
     "开屏动画去掉「能听、能点赞、能签到」等宣传文案，只保留应用名与进度条",
-    "修复点赞、评论、我的评论：本地代理按站点约定归一化返回数据，未登录也能读取匿名接口",
-    "补上发评论的备用通道（WP REST 评论通道），评论提交多一层兜底"
+    "修复点赞、评论、我的评论：本地代理按站点约定归一化返回数据，未登录也能读取匿名接口"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.0.14.bin",
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.0.15.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json"
 }
