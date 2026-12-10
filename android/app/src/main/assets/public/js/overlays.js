@@ -300,7 +300,7 @@
         '</div>' +
       '</div>' +
       '<div class="tg-sheet__group">' +
-        '<div class="tg-sheet__label">正文字号（仅影响阅读页正文）</div>' +
+        '<div class="tg-sheet__label">界面字号（正文与全局 UI）</div>' +
         fontRow(p.fontScale) +
       '</div>' +
       '<div class="tg-sheet__group">' +
@@ -550,9 +550,9 @@
     font: function () {
       const p = TG.state.get('prefs');
       return {
-        title: '正文字号',
+        title: '界面字号',
         body: '<div class="tg-sheet__group">' + fontRow(p.fontScale) +
-          '<div class="tg-sheet__hint">拖动无效时可点 A− / A+，字号范围 85%–130%</div></div>',
+          '<div class="tg-sheet__hint">点 A− / A+ 可同步缩放正文与界面文字，范围 85%–130%</div></div>',
         after: null
       };
     },
