@@ -95,13 +95,47 @@
    * 圈子列表
    * ========================================================================== */
 
+  /**
+   * 把站点 getAllCircleData 的分组结构摊平成圈子数组。
+   * 站点真实返回：{tags:[...], list:[{tag_name:'≡网站事务≡', list:[{id:219,name:'人文艺术',...}]}]}。
+   * 旧实现把「分组」直接当成圈子，导致每个 chip 都是 name='未命名圈子'、id=0，
+   * 用户体感就是「灵异圈加载不出来」——这是除 GET/POST 之外的第二个真实根因。
+   * @param {*} data
+   * @returns {Array<Object>}
+   */
+  function flattenCircleGroups(data) {
+    if (!data || typeof data !== 'object') return [];
+    const groups = data.list;
+    if (!Array.isArray(groups)) {
+      const flat = data.circles || (Array.isArray(data) ? data : []);
+      return Array.isArray(flat)
+        ? flat.map(function (c) { return normalizeCircle(c); }).filter(Boolean)
+        : [];
+    }
+    const out = [];
+    for (let i = 0; i < groups.length; i += 1) {
+      const g = groups[i];
+      if (!g || typeof g !== 'object') continue;
+      if (Array.isArray(g.list)) {
+        for (let j = 0; j < g.list.length; j += 1) {
+          const c = normalizeCircle(g.list[j]);
+          if (!c) continue;
+          c.tag = String(g.tag_name || '');
+          out.push(c);
+        }
+      } else {
+        const c = normalizeCircle(g);
+        if (c) out.push(c);
+      }
+    }
+    return out;
+  }
+
   /** 拉取圈子列表（getAllCircleData）。 */
   function loadCircles() {
     return call('getAllCircleData', { tag: '', paged: 1 }).then(function (res) {
       if (!res || !res.ok) return [];
-      const data = res.data || {};
-      const list = data.list || data.circles || data || [];
-      circles = (Array.isArray(list) ? list : []).map(normalizeCircle);
+      circles = flattenCircleGroups(res.data);
       return circles;
     }).catch(function () {
       return [];

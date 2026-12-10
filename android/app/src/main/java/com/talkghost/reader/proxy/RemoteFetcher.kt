@@ -16,6 +16,17 @@ interface RemoteFetcher {
     /** 转发到站点 REST API，返回 (status, 解析后的 JSON)。无请求体时用 GET，否则 POST（对齐 server.py request_remote）。 */
     fun requestRemote(path: String, data: Map<String, String>?, token: String?): Pair<Int, Any>
 
+    /**
+     * 以 POST + JSON body 转发到站点 b2/v1 接口，返回 (status, 解析后的 JSON)。
+     *
+     * 站点 b2/v1 端点只接受 POST：GET 会被 WP 兜底路由成 404 HTML 页面，
+     * 前端拿到 HTML 必然解析失败（表现为灵异圈/评论/点赞全挂）。
+     * 该入口与 [requestRemote] 的 "data == null → GET" 隐式分支解耦，保证 b2/v1 恒为 POST。
+     * 默认实现仅为兼容测试用 fake；真实实现 [HttpRemoteClient] 覆盖为标准 JSON POST。
+     */
+    fun requestRemoteJson(path: String, body: JSONObject, token: String?): Pair<Int, Any> =
+        requestRemote(path, JsonUtil.jsonObjectToMap(body), token)
+
     /** GET 一个页面，返回 (status, text)。 */
     fun httpGet(url: String): Pair<Int, String>
 
@@ -74,6 +85,9 @@ class HttpRemoteClient : RemoteFetcher {
             conn.readTimeout = 25000
             conn.setRequestProperty("User-Agent", SiteConfig.UA)
             conn.setRequestProperty("Accept", "application/json")
+            // 与 requestRemoteJson 同理：Authorization 必须在写请求体之前设置，
+            // 否则登录态带参数请求会抛 IllegalStateException("Already connected")。
+            if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
             if (data != null) {
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
@@ -81,7 +95,37 @@ class HttpRemoteClient : RemoteFetcher {
                     conn.outputStream.use { it.write(formEncode(data).toByteArray(Charsets.UTF_8)) }
                 }
             }
-            if (token != null) conn.setRequestProperty("Authorization", "Bearer $token")
+            val code = conn.responseCode
+            val raw = readBody(conn, code)
+            return code to JsonUtil.parseJson(raw)
+        } catch (e: IOException) {
+            return 502 to JSONObject().put("code", "local_proxy_error").put("message", e.message ?: e.toString())
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * b2/v1 专用：强制 POST + application/json 请求体，保留 JWT Bearer 透传。
+     * 空参数也要发 "{}"，与站点实测可用的 curl -X POST -d '{}' 完全一致。
+     */
+    override fun requestRemoteJson(path: String, body: JSONObject, token: String?): Pair<Int, Any> {
+        val url = if (path.startsWith("http")) path else SiteConfig.REST + path.trimStart('/')
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 25000
+            conn.readTimeout = 25000
+            conn.setRequestProperty("User-Agent", SiteConfig.UA)
+            conn.setRequestProperty("Accept", "application/json")
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            // 必须在 getOutputStream() 之前设置 Authorization：一旦写出请求体连接即建立，
+            // 之后再 setRequestProperty 会抛 IllegalStateException("Already connected")，
+            // 导致登录态下所有带参数的 b2/v1 调用（postVote/commentSubmit/getCommentList）直接失败。
+            if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.doOutput = true
+            val payload = body.toString().ifEmpty { "{}" }
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val raw = readBody(conn, code)
             return code to JsonUtil.parseJson(raw)
@@ -121,6 +165,7 @@ class HttpRemoteClient : RemoteFetcher {
             conn.readTimeout = 25000
             conn.setRequestProperty("User-Agent", SiteConfig.UA)
             conn.setRequestProperty("Accept", "*/*")
+            if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
             if (data != null) {
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
@@ -128,7 +173,6 @@ class HttpRemoteClient : RemoteFetcher {
                     conn.outputStream.use { it.write(formEncode(data).toByteArray(Charsets.UTF_8)) }
                 }
             }
-            if (token != null) conn.setRequestProperty("Authorization", "Bearer $token")
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             // 同样受 8MB 上限约束：虽然当前路由已改用 openBinaryStream，
@@ -157,6 +201,7 @@ class HttpRemoteClient : RemoteFetcher {
             conn.readTimeout = 60000
             conn.setRequestProperty("User-Agent", SiteConfig.UA)
             conn.setRequestProperty("Accept", "*/*")
+            if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
             if (data != null) {
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
@@ -164,7 +209,6 @@ class HttpRemoteClient : RemoteFetcher {
                     conn.outputStream.use { it.write(formEncode(data).toByteArray(Charsets.UTF_8)) }
                 }
             }
-            if (token != null) conn.setRequestProperty("Authorization", "Bearer $token")
             val code = conn.responseCode
             if (code !in 200..299) {
                 // 非 2xx：读尽并关闭错误体（通常为小 JSON），返回 null 流让路由层转 502

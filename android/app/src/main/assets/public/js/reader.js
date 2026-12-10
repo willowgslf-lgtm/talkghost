@@ -503,26 +503,44 @@
    * 事件
    * ========================================================================== */
 
+  /**
+   * 全站同步收藏按钮态：阅读页图标按钮、文末社交按钮、信息流卡片按钮。
+   * @param {string} id 变更的文章 id；空串表示全部按当前数据重算
+   * @param {boolean|null} saved 目标态；null 时按 TG.data.isSaved 判定
+   */
+  function syncBookmarkButtons(id, saved) {
+    const buttons = document.querySelectorAll('[data-action="bookmark"]');
+    for (let i = 0; i < buttons.length; i += 1) {
+      const btn = buttons[i];
+      const bid = btn.getAttribute('data-id') || '';
+      if (id && bid !== String(id)) continue;
+      // id 为空（清空收藏）或事件没带 saved 时，一律按真实数据重算
+      const state = id && saved !== null ? saved : TG.data.isSaved(bid);
+      const isBar = btn.classList.contains('tg-iconbtn');
+      // 图标按钮用 is-saved；文字按钮 / 信息流卡片用 is-active
+      btn.classList.toggle(isBar ? 'is-saved' : 'is-active', state);
+      btn.setAttribute('aria-pressed', state ? 'true' : 'false');
+      if (!isBar) {
+        const label = btn.querySelector('span');
+        if (label) label.textContent = state ? '已收藏' : '收藏';
+      }
+    }
+  }
+
   ui.on('bookmark', function (el) {
     const id = el.getAttribute('data-id') || currentId;
     if (!id) return;
     const saved = TG.data.toggleSaved(id);
     TG.toast(saved ? '已收藏' : '已取消收藏');
-    // 其它视图（收藏页 / 信息流）据此刷新自身按钮态
+    // 收藏页 / 全站按钮态统一由该事件驱动，立即刷新，不等下一次重渲染
     TG.bus.emit('tg:bookmarks', { id: id, saved: saved });
-    const reader = ui.layer('reader');
-    if (reader) {
-      const buttons = reader.querySelectorAll('[data-action="bookmark"]');
-      for (let i = 0; i < buttons.length; i += 1) {
-        const isBar = buttons[i].classList.contains('tg-iconbtn');
-        buttons[i].classList.toggle(isBar ? 'is-saved' : 'is-active', saved);
-        if (!isBar) {
-          const label = buttons[i].querySelector('span');
-          if (label) label.textContent = saved ? '已收藏' : '收藏';
-        }
-      }
-    }
-    // 收藏页监听 tg:bookmarks 自行刷新；这里只同步阅读页内的按钮
+  });
+
+  // 点击收藏、收藏页移除、清空收藏都会发此事件：统一同步所有收藏按钮。
+  TG.bus.on('tg:bookmarks', function (payload) {
+    const id = payload && payload.id ? String(payload.id) : '';
+    const saved = payload && typeof payload.saved === 'boolean' ? payload.saved : null;
+    syncBookmarkButtons(id, saved);
   });
 
   ui.on('read-listen', function () {

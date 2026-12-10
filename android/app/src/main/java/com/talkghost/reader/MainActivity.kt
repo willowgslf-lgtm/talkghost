@@ -2,8 +2,10 @@ package com.talkghost.reader
 
 import android.app.AlertDialog
 import android.os.Bundle
+import android.os.SystemClock
 import android.webkit.ValueCallback
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -36,9 +38,12 @@ import com.talkghost.reader.proxy.TalkGhostProxy
  *   避免多处叠加造成留白过大或顶栏被压。注入的 JS 自带 DOMContentLoaded / load
  *   事件兜底，无论 insets 在页面加载前还是后到达都能生效。
  *
- * 退出逻辑（全面屏返回手势）：
- *   返回键不直接清后台，改为：先让前端关闭最上层覆盖层（阅读页/面板等），
- *   若无可关闭的层，再弹出「是否退出 App」确认对话框，确认后才结束。
+ * 退出逻辑（全面屏返回手势 / 物理返回键，二者都走 onBackPressedDispatcher）：
+ *   1. 返回键不直接清后台：先让前端逐层关闭覆盖层（阅读页 / 评论 / 面板等），
+ *      前端关层后返回 "true" → 本次返回被消费，不退出；
+ *   2. 前端已到根（无层可关，返回非 "true"）时不立即退出：2 秒内连续第二次
+ *      返回才弹「是否退出 App」确认框；首次或间隔超时只 Toast「再按一次退出」。
+ *      这样全面屏左右滑误触只会回退一层 / 轻提示，不会直接清后台。
  */
 class MainActivity : BridgeActivity() {
 
@@ -52,29 +57,59 @@ class MainActivity : BridgeActivity() {
          * 直接注入 CSS 会把顶栏顶下去一大截，故在这里夹到正常系统栏范围。
          */
         private const val MAX_BAR_INSET_DP = 48f
+
+        /**
+         * 根页面「连续两次返回」的最大间隔（ms）。小于该值才认为用户确实想退出，
+         * 避免全面屏手势误触直接清后台。
+         */
+        private const val BACK_PRESS_INTERVAL_MS = 2000L
     }
 
-    /** 退出确认回调：前端 onBackRequest() 返回 "true" 表示已关闭某层，无需退出。 */
+    /** 上一次「在根页面收到返回」的时间戳（单调时钟，毫秒）；0 表示尚未记录。 */
+    private var lastBackPressTime: Long = 0L
+
+    /** 返回键回调：先让前端逐层回退，到根后再走「两次短间隔」退出确认。 */
     private val exitCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
             val webView = bridge?.webView
             if (webView == null) {
-                showExitDialog()
+                // WebView 尚未就绪，无法询问前端层栈，按「已在根」处理。
+                handleRootBackPress()
                 return
             }
-            // 先请求前端关闭最上层覆盖层；前端未实现或无层可关时返回非 "true"，弹退出确认。
+            // 先请求前端关闭最上层覆盖层：已关层返回 "true"，无层可关返回非 "true"。
             webView.evaluateJavascript(
                 "(window.TG && typeof TG.onBackRequest === 'function') ? String(TG.onBackRequest()) : 'false'",
                 object : ValueCallback<String?> {
                     override fun onReceiveValue(value: String?) {
                         if (value == "true") {
-                            // 前端已处理（关闭了某层），不退出
-                        } else {
-                            showExitDialog()
+                            // 前端已处理（关闭了某层）：不更新退出计时、不弹框。
+                            return
                         }
+                        // 前端无可返回的层（已在根）：进入「两次短间隔」退出确认。
+                        handleRootBackPress()
                     }
                 }
             )
+        }
+    }
+
+    /**
+     * 已在根页面时处理返回键。
+     *
+     * 用单调时钟 [SystemClock.elapsedRealtime] 计时，不受系统时间 / NTP 调整影响。
+     * 距上次根返回不足 [BACK_PRESS_INTERVAL_MS] 视为用户确实想退出，弹框让用户最终确认；
+     * 首次或间隔已超时只记录时间并轻提示，绝不直接清后台。
+     */
+    private fun handleRootBackPress() {
+        val now = SystemClock.elapsedRealtime()
+        if (lastBackPressTime > 0L && now - lastBackPressTime < BACK_PRESS_INTERVAL_MS) {
+            // 命中双击窗口：重置计时，避免弹框后短时间内再次返回重复弹框。
+            lastBackPressTime = 0L
+            showExitDialog()
+        } else {
+            lastBackPressTime = now
+            Toast.makeText(this, "再按一次退出", Toast.LENGTH_SHORT).show()
         }
     }
 

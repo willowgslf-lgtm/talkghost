@@ -612,6 +612,8 @@
     if (!id) return;
     const saved = TG.data.toggleSaved(id);
     update('saved');
+    // 同步信息流 / 阅读页的同 id 收藏按钮，避免移除后其它页面仍是红色
+    TG.bus.emit('tg:bookmarks', { id: id, saved: saved });
     TG.toast(saved ? '已收藏' : '已取消收藏');
   });
 

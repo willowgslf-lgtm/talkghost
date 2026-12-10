@@ -860,4 +860,32 @@
       });
     }
   };
+
+  /* ==========================================================================
+   * 10. 原生返回键 / 全面屏手势入口（bug8 修复）
+   *
+   * MainActivity 的 OnBackPressedCallback 通过 evaluateJavascript 调用本函数，
+   * 按返回的【字符串】决定本次返回是否已被前端消费：
+   *   'true'  —— 已关闭一层覆盖层（阅读页 / 评论 / 面板 / 搜索 / 发帖等），原生不退出；
+   *   'false' —— 已到根（overlay 栈为空），交由原生执行「两次短间隔返回才退出」。
+   *
+   * 覆盖层判定统一以 TG.state.overlay 为准：全站所有页面层（含动态全屏的 post
+   * 编辑器）都经 TG.ui.stack.push 入栈；post 层的 DOM 由 post.js 监听 tg:layer
+   * 事件自行拆除。tab 切换（发现 / 书库 / 我的）不是「层」，不纳入回退。
+   *
+   * 注意：core.js 先于 ui.js 加载，故此处只定义函数、延迟到调用时再访问 TG.ui，
+   * 不在定义阶段引用 TG.ui.stack。
+   * ========================================================================== */
+  TG.onBackRequest = function () {
+    try {
+      var overlays = TG.state.get('overlay');
+      if (overlays && overlays.length > 0 && TG.ui && TG.ui.stack) {
+        TG.ui.stack.pop();
+        return 'true';
+      }
+    } catch (err) {
+      /* 前端异常时交回原生走退出逻辑，避免返回键彻底失效 */
+    }
+    return 'false';
+  };
 })(window.TG = window.TG || {});

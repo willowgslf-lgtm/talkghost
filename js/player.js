@@ -66,6 +66,10 @@
     '云端音色未启用。需在 android/app/src/main/assets/tts-cloud.json 填入可用的云端 TTS 服务地址（必要时含 apiKey）后重新打包；' +
     '开发者也可通过本地代理 POST /api/tts/cloud/config 配置。配置到位前没有可朗读的云端音色。';
 
+  /** 3.0.9：面向用户的朗读提示，只在主动点朗读/播放时出现，不假装系统语音可用。 */
+  const CLOUD_READ_HINT =
+    '朗读需要云端语音服务，当前尚未配置。请联系管理员开通云端语音；配置完成后在播放器「音色」里点「重新探测音色」即可重试。';
+
   /* ==========================================================================
    * 1. 状态
    * ========================================================================== */
@@ -611,19 +615,22 @@
    */
   function playAt(index, offset) {
     if (!P.segs.length) return;
+    // 统一总闸：next/prev/进度跳转/错误重试最终都会走到这里。
+    // 纯云端未配置时绝不启动系统语音，只给一次明确、可操作的提示。
+    if (!canReadAloud()) {
+      TG.toast(cloudReadHint(), 'warn');
+      return;
+    }
     const target = U.clamp(index, 0, P.segs.length - 1);
     P.token += 1;
     const token = P.token;
     const seg = P.segs[target];
 
-    // 探测已明确边缘 TTS 不可用：直接走系统语音，不浪费一次失败重试
+    // 探测已明确云端不可用：保留内部降级路径供桌面 Web Speech 使用，
+    // 但不再弹「已切换系统语音」——那会误导用户以为朗读已经可用。
     const caps = TG.env.ttsCaps;
     if (P.engine === 'edge' && caps && caps.engine !== 'edge') {
       P.engine = 'system';
-      if (!P.systemWarned) {
-        P.systemWarned = true;
-        TG.toast('已切换系统语音（音质受限）');
-      }
     }
 
     const engine = P.engine === 'system' ? loadSystem : loadEdge;
@@ -727,24 +734,17 @@
       return;
     }
     if (count < FAIL_LIMIT) {
-      TG.toast(engineUnavailable ? '语音引擎还在准备，正在重试…' : '本段加载失败，正在重试…', 'warn');
+      TG.toast(engineUnavailable ? '云端语音服务暂不可用，正在重试…' : '本段加载失败，正在重试…', 'warn');
       playAt(P.segIndex, 0);
       return;
     }
     stopSpeaker();
     setState('error');
-    const speechUnsupported = P.engine === 'system' && !!err &&
-      (err.reason === 'speech_unsupported' ||
-        /speech_unsupported|language-unavailable|voice-unavailable|synthesis-unavailable/i.test(String(err.message || '')));
-    // 3.0.6：区分「本地引擎没起来」和「系统真的没中文语音包」——
-    // 前者让用户点重新探测（有救），后者才是去系统设置装语音包。
+    // 3.0.9 纯云端：任何合成失败都指向云端服务配置 / 可用性，
+    // 不再出现「本机没有可用语音引擎」「去系统设置装语音包」这类错误引导。
     const hint = (err && err.reason === 'busy')
       ? '语音合成排队中，请稍后重试'
-      : (speechUnsupported
-        ? (P.engineUnavailable
-          ? '本地语音引擎没起来，本机也没有中文语音包；点「音色 → 重新探测音色」再试一次'
-          : '本机没有可用语音引擎，请在系统设置里安装中文语音包')
-        : '这段音频加载失败，请点重试');
+      : cloudReadHint();
     TG.toast(hint, 'warn');
   }
 
@@ -760,7 +760,7 @@
     stopSpeaker();
     if (!P.systemWarned) {
       P.systemWarned = true;
-      TG.toast('已切换系统语音（音质受限）');
+      TG.toast(cloudReadHint(), 'warn');
     }
     playAt(P.segIndex, 0);
   }
@@ -771,6 +771,12 @@
 
   function play() {
     if (!P.segs.length) return;
+    // 只有主动点播放/朗读才会走到这里；云端未配置时给出可操作提示，
+    // 不启动系统语音、不制造「正在朗读」的假状态。
+    if (!canReadAloud()) {
+      TG.toast(cloudReadHint(), 'warn');
+      return;
+    }
     if (P.state === 'playing') return;
     if (P.state === 'ended') {
       P.segIndex = 0;
@@ -1094,7 +1100,7 @@
     for (let i = 0; i < list.length; i += 1) {
       if (list[i].id === id) return list[i].name || id;
     }
-    return '系统语音（云端音色未配置）';
+    return '云端音色未配置';
   }
 
   function timerLabel() {
@@ -1289,6 +1295,27 @@
   }
 
   /**
+   * 当前是否具备真实可用的云端朗读能力。
+   * 纯云端版不再把 Web Speech 当兜底：没探到云端就绪就不启动任何合成。
+   * @returns {boolean}
+   */
+  function canReadAloud() {
+    return isCloudVoiceCaps(TG.env.ttsCaps || {});
+  }
+
+  /**
+   * 未就绪时的用户提示：区分「未配置」和「配置了但暂不可用」两种情况。
+   * @returns {string}
+   */
+  function cloudReadHint() {
+    const caps = TG.env.ttsCaps || {};
+    const reason = String(caps.reason || '');
+    if (!isCloudConfigured(caps) || reason === 'tts_not_configured') return CLOUD_READ_HINT;
+    return '云端语音服务暂不可用（' + (reason || '未就绪') +
+      '），请稍后重试；若持续不可用，请联系管理员检查云端 TTS 配置。';
+  }
+
+  /**
    * 当前真实可选的云端音色（3.0.9：不再有离线音色）。
    * 原生 /api/tts/status 报告列表时优先使用真实列表；仅确认云端可用时才用内置兜底。
    */
@@ -1456,10 +1483,8 @@
     }
     if (P.engine !== 'system') {
       P.engine = 'system';
-      if (P.state !== 'closed' && !P.systemWarned) {
-        P.systemWarned = true;
-        TG.toast('已切换系统语音（音质受限）');
-      }
+      // 纯云端版：引擎降级只是内部状态，不在这里弹提示。
+      // 启动探测（tg:env）也会走这里，弹窗会在用户只是打开文章时误打扰。
     }
   }
 
@@ -1507,6 +1532,14 @@
     if (o.panel !== false) openPanel();
 
     const start = function () {
+      // 主动点朗读：云端未配置 / 未就绪时明确提示，不进入 preparing、不假播。
+      // 这里只在 autoplay（read-listen 入口）拦截，单纯打开文章不会触发。
+      if (o.autoplay && !canReadAloud()) {
+        TG.toast(cloudReadHint(), 'warn');
+        setIdle();
+        syncPanel();
+        return;
+      }
       if (o.autoplay) {
         const para = U.num(o.paraIndex);
         if (para !== null && para >= 0) {

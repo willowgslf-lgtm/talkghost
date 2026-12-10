@@ -208,8 +208,9 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 }
 .tg-iconbtn:active { background: var(--surface-2); }
 .tg-iconbtn.is-placeholder { pointer-events: none; }
-.tg-iconbtn.is-saved { color: var(--accent-ink); }
-.tg-iconbtn.is-saved .icon { fill: currentColor; }
+/* 收藏激活态：主题红 + 填充书签，真机上一眼可见 */
+.tg-iconbtn.is-saved { color: var(--danger); }
+.tg-iconbtn.is-saved .icon { fill: currentColor; stroke: currentColor; }
 /* ---------- 5. 降级细条 ---------- */
 .tg-notice {
   flex: 0 0 auto;
@@ -518,12 +519,19 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
 }
-/* ---------- 10. 书库 ---------- */
+/* ---------- 10. 书库 ----------
+   与「我的」页同一套通栏盒模型：Android WebView 对 grid/flex 的 auto 宽计算
+   不稳定，出现过分类只占半屏、月份分隔线与行分隔线不等宽的问题。
+   这里所有书库块级容器都显式声明「父内容宽 + 左右 gutter」，再用负边距
+   抵消 .tg-screen 的 padding，保证每一行/每条分隔线都是整屏同宽。 */
+.tg-sec--cats { display: block; width: 100%; }
 /* 分类：两列平铺网格 + 1px 分隔线，不再是一个个独立卡片 */
 .tg-cats {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 0;
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
   margin: 0 calc(var(--gutter) * -1);
   border-top: 1px solid var(--line);
 }
@@ -533,6 +541,8 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   flex-direction: column;
   justify-content: center;
   gap: 2px;
+  box-sizing: border-box;
+  min-width: 0;
   height: 76px;
   padding: 12px var(--gutter);
   background: transparent;
@@ -566,8 +576,11 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
   height: var(--sp-6);
-  margin-bottom: var(--sp-2);
+  margin: 0 calc(var(--gutter) * -1) var(--sp-2);
+  padding: 0 var(--gutter);
   font-size: 11px;
   color: var(--text-2);
 }
@@ -584,7 +597,8 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   cursor: pointer;
 }
 .tg-filterbar__clear::after { content: ''; position: absolute; inset: -14px -8px; }
-.tg-archive { padding-bottom: var(--sp-4); }
+.tg-archive { display: block; width: 100%; padding-bottom: var(--sp-4); }
+/* 月份头与下面的列表行必须同宽：否则 sticky 分隔线只画到内容区，看起来像半截线 */
 .tg-month {
   position: sticky;
   top: 0;
@@ -592,7 +606,11 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
   height: 36px;
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 0 var(--gutter);
   background: var(--bg);
   border-bottom: 1px solid var(--line);
   font-size: 11px;
@@ -601,7 +619,13 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   font-variant-numeric: tabular-nums;
 }
 .tg-month__count { font-weight: 400; color: var(--text-3); }
-.tg-archive .tg-row { scroll-margin-top: 36px; }
+/* 显式宽度：不依赖 WebView 对 auto 宽 + 负边距的推断，避免只占半屏 */
+.tg-archive .tg-list { display: block; width: 100%; }
+.tg-archive .tg-row {
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  scroll-margin-top: 36px;
+}
 /* ---------- 11. 收藏 ---------- */
 /* 分段控件：等分 + 1px 边框 + 选中黑白反转（Twitter 式） */
 .tg-seg {
@@ -1175,7 +1199,7 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out), opacity var(--dur-1) var(--ease-out);
 }
 .tg-social__btn:active { opacity: .72; }
-.tg-social__btn.is-active { background: var(--accent); color: var(--accent-text); }
+.tg-social__btn.is-active { background: var(--danger); border-color: var(--danger); color: var(--accent-text); }
 .tg-social__btn.is-active .icon { fill: currentColor; stroke: currentColor; }
 /* ---------- 文末：作者落款（平铺 + 1px 分隔，不用卡片） ---------- */
 .tg-authorcard {
@@ -2065,7 +2089,10 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   transition: color var(--dur-1) var(--ease-out);
 }
 .tg-post__act .icon { width: 16px; height: 16px; }
-.tg-post__act.is-active { color: var(--accent-ink); }
+.tg-post__act.is-active { color: var(--danger); }
+/* 信息流收藏：红色文字 + 实心书签，与默认灰态形成明显对比 */
+.tg-post__act[data-action="bookmark"].is-active { color: var(--danger); }
+.tg-post__act[data-action="bookmark"].is-active .icon { fill: currentColor; stroke: currentColor; }
 .tg-post__act:active { opacity: .72; }
 /* 今夜热评：平铺区块 + 1px 分隔线 */
 .tg-hotcmt {

@@ -264,6 +264,57 @@
   }
 
   /**
+   * 把 wp/v2/comments 的结构化 JSON 归一成与 parseItem 相同的 Comment 形状。
+   * 仅在 getCommentList 的 HTML 解析失败时兜底，避免站点改 HTML 结构后评论区空白。
+   * @param {*} raw
+   * @returns {Object|null}
+   */
+  function fromWpComment(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const avatars = raw.author_avatar_urls || {};
+    const avatar = avatars[96] || avatars[48] || avatars[24] || '';
+    const rendered = raw.content && typeof raw.content.rendered === 'string' ? raw.content.rendered : '';
+    let holder = null;
+    try {
+      holder = document.createElement('div');
+      holder.innerHTML = rendered;
+    } catch (err) {
+      holder = null;
+    }
+    return {
+      id: String(raw.id || ''),
+      userId: String(raw.author || ''),
+      name: String(raw.author_name || '匿名'),
+      avatar: String(avatar),
+      content: holder ? contentText(holder) : String(rendered).replace(/<[^>]+>/g, ' ').trim(),
+      timeText: String(raw.date || ''),
+      timeISO: String(raw.date_gmt || ''),
+      floor: null,
+      replies: []
+    };
+  }
+
+  /**
+   * 结构化兜底：wp/v2/comments 返回真实 JSON（含 author_avatar_urls）。
+   * 走 /api/wp 的 GET 分支，path 必须是正则允许的 'wp/v2/comments'（查询放 body）。
+   * @param {string} id
+   * @param {number} page
+   */
+  function fetchCommentsStructured(id, page) {
+    return TG.api.wp({
+      path: 'wp/v2/comments',
+      method: 'GET',
+      body: { post: Number(id) || id, per_page: 20, page: page }
+    }).then(function (env) {
+      if (!env.ok || !Array.isArray(env.data)) return null;
+      const list = env.data.map(fromWpComment).filter(Boolean);
+      return list.length ? { list: list, hasMore: list.length >= 10, total: null, error: '' } : null;
+    }).catch(function () {
+      return null;
+    });
+  }
+
+  /**
    * 取一页评论。
    * @param {string} id
    * @param {number} [paged]
@@ -285,13 +336,14 @@
       const parsed = parseList(html);
       if (!parsed.parsed) {
         const isEnd = /没有更多|no more/i.test(String(html));
-        return {
-          list: [],
-          hasMore: false,
-          total: null,
-          error: isEnd ? '' : '评论加载异常，可在浏览器查看',
-          ended: isEnd
-        };
+        if (isEnd) {
+          return { list: [], hasMore: false, total: null, error: '', ended: true };
+        }
+        // HTML 结构可能被站点改动：改用 wp/v2/comments 的结构化 JSON 兜底。
+        return fetchCommentsStructured(id, page).then(function (fallback) {
+          if (fallback) return fallback;
+          return { list: [], hasMore: false, total: null, error: '评论加载异常，可在浏览器查看' };
+        });
       }
       const total = U.num(payload && payload.pages);
       return {

@@ -288,7 +288,7 @@ class Router(
                 })
             }
 
-            val (_, info) = remote.requestRemote("b2/v1/getUserInfo", emptyMap(), entry.token)
+            val (_, info) = remote.requestRemoteJson("b2/v1/getUserInfo", JSONObject(), entry.token)
             var code = findRebirthCodeInInfo(info)
             if (code.isEmpty()) {
                 // 去重保序：优先站点明确给出的链接，其次按用户标识拼出的主页。
@@ -307,7 +307,7 @@ class Router(
             }
             // 最后一跳：站点邀请/转生列表接口（若登录账号有权限）。
             if (code.isEmpty()) {
-                val (_, inv) = remote.requestRemote("b2/v1/getUserInvList", emptyMap(), entry.token)
+                val (_, inv) = remote.requestRemoteJson("b2/v1/getUserInvList", JSONObject(), entry.token)
                 code = findRebirthCodeInInfo(inv)
             }
 
@@ -531,7 +531,12 @@ class Router(
                         posts.add(SiteSync.normalizeWpPost(raw, users, cats))
                     }
                 }
-                // WP REST 拿不到 B2 自定义头像：用其最新文章的详情页补真实头像
+                // WP REST 拿不到 B2 自定义头像：先用 App 首页索引（命中缓存不发请求），
+                // 再退回最新文章详情页解析，避免为了一个头像抓整页。
+                if (author.optString("author_avatar").isEmpty()) {
+                    val indexed = SiteSync.findAppAuthorAvatar(remote, key)
+                    if (indexed.isNotEmpty()) author.put("author_avatar", indexed)
+                }
                 if (author.optString("author_avatar").isEmpty() && posts.isNotEmpty()) {
                     val (st, html) = remote.httpGet(posts[0].optString("url"))
                     if (st == 200 && html.isNotEmpty()) {
@@ -568,7 +573,8 @@ class Router(
             author = JSONObject()
             author.put("author", name.ifEmpty { key })
             author.put("author_id", key)
-            author.put("author_avatar", "")
+            // 用户页是 Vue SPA，静态 HTML 里没有真实头像；用 App 首页接口的作者索引补齐。
+            author.put("author_avatar", SiteSync.findAppAuthorAvatar(remote, key))
             author.put("author_url", SiteConfig.SITE + "/users/" + urlEncodeComponent(key))
             author.put("author_bio", bio)
             author.put("wp_id", "")
@@ -615,7 +621,7 @@ class Router(
                 put("lv", JSONObject.NULL)
             }
             // 登录成功后拉取用户资料以同步头像与资料字段（失败不影响登录）
-            val (_, info) = remote.requestRemote("b2/v1/getUserInfo", emptyMap(), token)
+            val (_, info) = remote.requestRemoteJson("b2/v1/getUserInfo", JSONObject(), token)
             if (info is JSONObject) {
                 val data = info.opt("data")
                 val avatar = JsonUtil.findAvatar(info).ifEmpty { JsonUtil.findAvatar(data) }
@@ -709,7 +715,7 @@ class Router(
     private fun handleAvatar(sid: String?): Response {
         val entry = sessions.get(sid)
             ?: return Response.errorJson("请先登录", 401)
-        val (_, info) = remote.requestRemote("b2/v1/getUserInfo", emptyMap(), entry.token)
+        val (_, info) = remote.requestRemoteJson("b2/v1/getUserInfo", JSONObject(), entry.token)
         var avatar = ""
         if (info is JSONObject) {
             val data = info.opt("data")
@@ -758,8 +764,15 @@ class Router(
         }
         // wp/ 端点直连站点 WP REST（wp/v2/posts 发帖、wp/v2/comments 评论等写操作透传，
         // 鉴权沿用登录态 JWT Bearer，与 server.py /api/wp 的转发方式一致）
-        val path = if (endpoint.startsWith("wp/")) endpoint else "b2/v1/" + endpoint
-        val (status, res) = remote.requestRemote(path, JsonUtil.jsonObjectToMap(body), entry?.token ?: "")
+        val isWp = endpoint.startsWith("wp/")
+        val path = if (isWp) endpoint else "b2/v1/" + endpoint
+        // 站点 b2/v1 接口必须 POST：GET 会被兜底成 404 HTML 页面，前端解析必然失败。
+        // 匿名接口（getPostVote/getCommentList 等）同样走这条 POST 通道，仅跳过会话校验。
+        val (status, res) = if (isWp) {
+            remote.requestRemote(path, JsonUtil.jsonObjectToMap(body), entry?.token ?: "")
+        } else {
+            remote.requestRemoteJson(path, body, entry?.token ?: "")
+        }
         val out = normalizeCallResult(status, res)
         // 除登录失效外，HTTP 始终回 200，避免前端 request() 把业务失败误当成传输错误。
         return Response.json(out, if (!out.optBoolean("ok") && out.optString("reason") == "auth") 401 else 200)
@@ -1444,8 +1457,16 @@ class Router(
         private val OG_TITLE_RE = Regex("""<meta property="og:title" content="([^"]+)"""")
         private val USER_BIO_RE = Regex("""<p class="user-bio"[^>]*>([\s\S]{0,2000}?)</p>""")
 
-        /** server.py ANON_ENDPOINTS：未登录也可读取的站点接口。 */
-        private val ANON_ENDPOINTS = setOf("getPostVote", "getCommentList", "getNewComments", "getStreamList")
+        /**
+         * 未登录也可读取的站点接口（对齐 server.py ANON_ENDPOINTS）。
+         * getAllCircleData / getCircleTopCats 经 curl 实测匿名 POST 返回 200 JSON，
+         * 加白名单后未登录也能浏览灵异圈，避免开屏同步阶段误报 401 "请先登录"。
+         * 注意：getTopicList 匿名实测 403，不可加入。
+         */
+        private val ANON_ENDPOINTS = setOf(
+            "getPostVote", "getCommentList", "getNewComments", "getStreamList",
+            "getAllCircleData", "getCircleTopCats", "getDataByTopicId",
+        )
         private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
         private val AUTH_PAT = Regex("请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")
         private val WP_COMMENT_PATH_RE = Regex("^wp/v2/comments(/[\\w-]+)?$")
