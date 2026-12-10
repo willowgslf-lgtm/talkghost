@@ -29,6 +29,12 @@
   const icon = U.icon;
   const ui = TG.ui;
 
+  /** 前端构建标记（index.html 硬编码 meta），用于在「我的」页确认加载的是新版资源。 */
+  function assetBuild() {
+    const el = document.querySelector('meta[name="tg-asset-build"]');
+    return el ? String(el.getAttribute('content') || '').trim() : '';
+  }
+
   const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
   let root = null;
   /** 同一登录会话内只自动拉一次转生码；手动点击不受限。 */
@@ -683,7 +689,8 @@
       ui.row.t('清空收藏', '清除', { action: 'clear-bookmarks', danger: true }) +
       '<a class="tg-row tg-row--t" href="https://www.talkghost.com" target="_blank" rel="noopener noreferrer">' +
       '<span class="tg-row__label">访问原网站</span><span class="tg-row__value">↗</span></a>' +
-      ui.row.t('关于 · v' + ((TG.update && TG.update.localVersion && TG.update.localVersion()) || '3.0.1'), '', { action: 'about', chevron: true }) +
+      ui.row.t('关于 · v' + ((TG.update && TG.update.localVersion && TG.update.localVersion()) || '3.0.1') +
+        (assetBuild() ? ' · 前端 ' + assetBuild() : ''), '', { action: 'about', chevron: true }) +
       '</div>';
   }
 

@@ -1,11 +1,11 @@
-/* TalkGhost 离线缓存 v7
+/* TalkGhost 离线缓存 v12
  * 变化点：
- *   1. 缓存桶版本 v7（3.0.9 修复：确保旧的 v6 缓存不会继续投放旧 JS）
+ *   1. 缓存桶版本 v12（3.0.12：强制失效旧 v7 缓存，确保灵异圈/相关故事修复的 JS/CSS 投放生效）
  *   2. ASSETS 补齐 js/circle.js、js/splash.js、js/post.js、js/festival.js
  *   3. activate 时保留 tg-tts-* 音频桶（播放器三层缓存的第二层）
  *   4. 静态资源网络优先，保证代码更新立即生效；离线回退缓存
  */
-const CACHE = 'talkghost-reader-v7';
+const CACHE = 'talkghost-reader-v12';
 const TTS_PREFIX = 'tg-tts-';
 const ASSETS = [
   './',

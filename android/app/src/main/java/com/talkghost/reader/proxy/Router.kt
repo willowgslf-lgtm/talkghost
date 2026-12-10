@@ -203,7 +203,19 @@ class Router(
     private fun serveStatic(path: String): Response {
         val f = staticProvider.serve(path)
             ?: return Response.plain("Not found", 404)
-        return Response(200, mutableListOf("Content-Type" to f.contentType), f.body)
+        // 静态资源禁止 WebView 缓存：本地代理 origin 固定为 127.0.0.1:18099，
+        // 跨 App 版本不变；若不带 no-store，旧版 JS/CSS 会被 WebView HTTP 缓存
+        // 复用，导致装上新版 APK 却仍执行旧前端（灵异圈 / 相关故事修复不生效）。
+        // index.html 里的资源 URL 同时带 ?v= 版本号，双重保险破除既有缓存条目。
+        return Response(
+            200,
+            mutableListOf(
+                "Content-Type" to f.contentType,
+                "Cache-Control" to "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma" to "no-cache",
+            ),
+            f.body,
+        )
     }
 
     /** 对齐 server.py 的 read_body：JSON 优先，其余按 form 解析（丢弃空值、重复键取首个）。 */
