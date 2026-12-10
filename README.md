@@ -3,7 +3,7 @@
 一个 Capacitor + Android WebView 阅读类 App。前端是网页（HTML/CSS/JS），跑在 Android WebView 里；原生 Kotlin 层在本地起一个 HTTP 代理，前端所有网络请求都走这个代理去站点取数据。
 
 - **包名**：`com.talkghost.reader`
-- **当前版本**：3.0.8（versionCode 11）
+- **当前版本**：3.0.9（versionCode 30009）
 - **数据源**：https://www.talkghost.com （WordPress + b2 主题，提供 wp-json REST 接口）
 - **功能**：文章阅读、朗读（TTS）、点赞、评论、签到、用户中心、应用内更新（OTA）
 

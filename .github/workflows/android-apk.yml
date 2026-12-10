@@ -139,7 +139,8 @@ jobs:
             "force": false,
             "minVersion": "1.0.0",
             "changelog": ["${{ github.event.inputs.changelog || '新版本已发布，建议更新以获得完整体验' }}"],
-            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/app-release.apk"
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/app-release.apk",
+            "remoteUrl": "https://github.com/${{ github.repository }}/releases/latest/download/version.json"
           }
           EOF
           cat dist/version.json

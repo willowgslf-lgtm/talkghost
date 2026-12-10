@@ -4,6 +4,9 @@
 android/keystore.properties
 android/*.jks
 
+# ===== 出包密钥清单（含明文密码与 keystore base64，仅本地保留）=====
+docs/RELEASE-CHECK.md
+
 # ===== 大体积二进制依赖（CI 环境无法提供，改用纯云端音色后不再需要）=====
 *.aar
 android/app/libs/
@@ -44,3 +47,5 @@ Thumbs.db
 
 # 一次性推送脚本
 push_to_github.py
+
+tts-model-mirror/
