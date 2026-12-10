@@ -2433,27 +2433,7 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   font-weight: 600;
 }
 
-/* 发动态按钮 */
-.tg-circle__post {
-  display: flex;
-  justify-content: flex-end;
-  padding: var(--sp-2) var(--gutter);
-}
-.tg-circle__post-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 16px;
-  border-radius: var(--r-pill);
-  background: var(--accent);
-  color: var(--accent-text);
-  font-size: calc(14px * var(--ui-scale, 1));
-  font-weight: 600;
-  font-family: inherit;
-  border: 0;
-  cursor: pointer;
-}
-.tg-circle__post-btn .icon { width: 16px; height: 16px; fill: currentColor; }
+/* 发帖入口已统一到底栏第 4 格（js/compose.js）；圈内不再保留发动态按钮 */
 
 /* 动态流 */
 .tg-circle__body { padding: 0 0 var(--sp-5); }
@@ -2511,6 +2491,31 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   object-fit: cover;
   border-radius: var(--r-2);
   background: var(--surface-3);
+}
+/* 文件 / 视频附件：站点 attachment.file / attachment.video 的真实字段，绝不伪造下载直链 */
+.tg-topic__files { display: flex; flex-direction: column; gap: 6px; margin-top: var(--sp-2); }
+.tg-topic__file {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 40px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: var(--r-2);
+  background: var(--surface-2); color: var(--text-2);
+  font-size: calc(13px * var(--ui-scale, 1)); line-height: 1.35;
+}
+.tg-topic__file .icon { flex: 0 0 auto; width: 16px; height: 16px; fill: none; stroke: currentColor; }
+.tg-topic__file span { min-width: 0; overflow-wrap: anywhere; }
+.tg-topic__videos { display: flex; flex-wrap: wrap; gap: 8px; margin-top: var(--sp-2); }
+.tg-topic__video {
+  position: relative; display: block; width: 160px; max-width: 100%;
+  aspect-ratio: 16 / 9; overflow: hidden; border-radius: var(--r-2);
+  background: var(--surface-3);
+}
+.tg-topic__video img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tg-topic__video-ph { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; }
+.tg-topic__video-ph .icon { width: 28px; height: 28px; fill: currentColor; }
+.tg-topic__video-badge {
+  position: absolute; left: 6px; bottom: 6px; padding: 2px 6px;
+  border-radius: var(--r-pill); background: rgba(0, 0, 0, .6);
+  color: #fff; font-size: 11px; font-weight: 600;
 }
 .tg-topic__foot {
   display: flex;
@@ -2658,57 +2663,8 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 .tg-ctopic__send .icon { width: 18px; height: 18px; fill: currentColor; }
 .tg-ctopic__send.is-loading { opacity: .6; }
 
-/* 发布面板：全部规则收敛到覆盖层内，避免与信息流的 .tg-post__title 撞名 */
-.tg-layer__body .tg-post__circle {
-  padding: var(--sp-3) var(--gutter);
-  font-size: calc(13px * var(--ui-scale, 1));
-  color: var(--text-3);
-  background: var(--surface-2);
-  border-radius: var(--r-2);
-  margin: 0 var(--gutter) var(--sp-3);
-}
-.tg-layer__body .tg-post__title,
-.tg-layer__body .tg-post__content {
-  display: block;
-  width: auto;
-  margin: 0 var(--gutter) var(--sp-2);
-  padding: 10px 14px;
-  border-radius: var(--r-2);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  color: var(--text-1);
-  font-size: calc(15px * var(--ui-scale, 1));
-  font-family: inherit;
-  line-height: 1.6;
-  resize: none;
-  min-height: 44px;
-}
-.tg-layer__body .tg-post__content { min-height: 120px; }
-.tg-layer__body .tg-post__title:focus,
-.tg-layer__body .tg-post__content:focus { outline: none; border-color: var(--accent); }
-.tg-post__foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--sp-2) var(--gutter) var(--sp-4);
-}
-.tg-post__count { font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); }
-.tg-post__send {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 20px;
-  border-radius: var(--r-pill);
-  background: var(--accent);
-  color: var(--accent-text);
-  border: 0;
-  font-size: calc(14px * var(--ui-scale, 1));
-  font-weight: 600;
-  font-family: inherit;
-  cursor: pointer;
-}
-.tg-post__send .icon { width: 16px; height: 16px; fill: currentColor; }
-.tg-post__send.is-loading { opacity: .6; }
+/* 旧「发布动态」底部面板样式已移除：发帖统一走 js/compose.js 的邮件式整页 */
+
 
 /* ==========================================================================
  * 开屏 splash：纯黑底 + 站名 + 一行加载文案 + 2px 进度条
@@ -3137,3 +3093,175 @@ body.splash-active .tg-main {
 .tg-topic__vote.is-on .icon { fill: var(--accent); }
 .tg-ctopic__vote.is-on { background: var(--accent); color: var(--accent-text); }
 .tg-ctopic__vote.is-on .icon { fill: var(--accent-text); }
+
+/* =============================================================================
+ * v4 / v4.2 增量：FB 底栏 + 官网图形标 + 邮件式发帖页
+ * 布局真源：design/preview/ui-v4.html（对齐到类名与像素，不引入框架）
+ * 本块置底覆盖 v3 的同名选择器；只改这两处视觉语言，其余沿用 v2/v3。
+ * ========================================================================== */
+:root { --tabbar-h: 49px; }
+.tg-app {
+  --fb-blue: #1877F2;
+  --fb-blue-dark: #0A5FC8;
+  --fb-blue-weak: #263F5C;
+  --fb-canvas: #18191A;
+  --fb-card: #242526;
+  --fb-surface: #3A3B3C;
+  --fb-divider: #3E4042;
+  --fb-divider-strong: #5B5D60;
+  --fb-text: #E4E6EB;
+  --fb-text-2: #B0B3B8;
+}
+.tg-app.light {
+  --fb-blue: #1877F2;
+  --fb-blue-dark: #0A5FC8;
+  --fb-blue-weak: #E7F3FF;
+  --fb-canvas: #F0F2F5;
+  --fb-card: #FFFFFF;
+  --fb-surface: #F7F8FA;
+  --fb-divider: #E4E6EB;
+  --fb-divider-strong: #CED0D4;
+  --fb-text: #050505;
+  --fb-text-2: #65676B;
+}
+/* ---- 底栏：49px / 26px 线性图标 / 11px 常显标签 / 选中 FB 蓝 ---- */
+.tg-tabbar { background: var(--fb-card); border-top: 1px solid var(--fb-divider); }
+.tg-tab { gap: 3px; color: var(--fb-text-2); }
+.tg-tab .icon { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 1.9; }
+.tg-tab .icon * { fill: none; stroke: currentColor; }
+.tg-tab__label { font-size: calc(11px * var(--ui-scale, 1)); font-weight: 400; line-height: 1.1; }
+.tg-tab.is-active { color: var(--fb-blue); }
+.tg-tab.is-active .tg-tab__label { color: var(--fb-blue); font-weight: 600; }
+.tg-tab.is-active .icon { fill: none; stroke: var(--fb-blue); }
+/* ---- 顶栏：官网红色图形标 + 发布按钮 ---- */
+.tg-topbar .site-mark {
+  flex: 0 0 auto; width: 26px; height: 26px; display: block;
+  color: #E71F19; fill: #E71F19;
+}
+.tg-topbar .cp-publish {
+  margin-left: auto; min-height: 44px; padding: 0 16px;
+  border: 0; border-radius: 6px; background: var(--fb-blue); color: #FFFFFF;
+  font-size: 14px; font-weight: 600; font-family: inherit; cursor: pointer;
+  flex: 0 0 auto; transition: background-color .15s;
+}
+.tg-topbar .cp-publish:active { background: var(--fb-blue-dark); }
+/* ---- 发帖整页：容器不吃 v2 的 gutter / 上边距，交给 .cp-canvas ---- */
+.tg-app.is-compose .tg-main { padding-bottom: 0; background: var(--fb-canvas); }
+#screen-compose { padding: 0; background: var(--fb-canvas); min-height: 100%; }
+#screen-compose.is-active > *:first-child { margin-top: 0; }
+.cp-canvas { background: var(--fb-canvas); min-height: 100vh; min-height: calc(100dvh - var(--topbar-h) - var(--tabbar-h) - var(--safe-top) - var(--safe-bottom)); padding: 16px 16px 32px; color: var(--fb-text); }
+.cp-sheet { background: var(--fb-card); border: 1px solid var(--fb-divider); border-radius: 8px; overflow: hidden; }
+.cp-field { display: flex; align-items: center; min-height: 52px; padding: 0 14px; gap: 12px; }
+.cp-k { flex: 0 0 40px; font-size: 14px; font-weight: 600; color: var(--fb-text-2); }
+.cp-input { flex: 1; min-width: 0; height: 44px; border: 0; outline: 0; background: transparent; color: var(--fb-text); font-size: 15px; font-family: inherit; }
+.cp-input::placeholder, .cp-body::placeholder { color: var(--fb-text-2); opacity: 1; }
+.cp-rule { height: 1px; background: var(--fb-divider); }
+.cp-body { display: block; width: 100%; min-height: 220px; resize: none; border: 0; outline: 0; background: transparent; color: var(--fb-text); font-size: 15px; line-height: 1.7; padding: 16px 14px; font-family: inherit; }
+.cp-tools { display: flex; align-items: center; gap: 4px; min-height: 52px; padding: 4px 10px; border-top: 1px solid var(--fb-divider); }
+.cp-tool { width: 44px; height: 44px; border: 0; background: transparent; border-radius: 9999px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: background-color .15s; }
+.cp-tool:active { background: var(--fb-surface); }
+.cp-tool .icon { width: 20px; height: 20px; stroke: var(--fb-text-2); fill: none; }
+.cp-tool .icon * { fill: none; stroke: currentColor; }
+.cp-hint { margin-left: auto; font-size: 12px; color: var(--fb-text-2); }
+.cp-cats { padding: 16px 0 0; }
+.cp-cats-t { font-size: 13px; font-weight: 600; color: var(--fb-text-2); padding: 0 2px 10px; }
+.cp-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.cp-chip { min-height: 44px; padding: 0 16px; border: 1px solid var(--fb-divider-strong); border-radius: 9999px; background: var(--fb-card); color: var(--fb-text-2); font-size: 14px; font-family: inherit; cursor: pointer; transition: background-color .15s, color .15s, border-color .15s; }
+.cp-chip.on { border-color: var(--fb-blue); color: var(--fb-blue); background: var(--fb-blue-weak); }
+.cp-chip:disabled { opacity: .5; cursor: default; }
+.cp-chip__lock { margin-left: 6px; font-size: 11px; font-weight: 400; color: var(--fb-text-2); }
+.cp-note { padding: 14px 2px 0; font-size: 12px; line-height: 1.6; color: var(--fb-text-2); }
+.cp-cats.is-error .cp-chips { outline: 1px solid var(--danger); outline-offset: 4px; border-radius: 8px; }
+.cp-cats[hidden] { display: none; }
+/* 发布类型二选一：FB 分段控件（蓝字 + 2px 蓝下划线，不用药丸/阴影） */
+.cp-kind { display: flex; align-items: stretch; margin: 0 0 12px; border-bottom: 1px solid var(--fb-divider); }
+.cp-kind__btn {
+  flex: 1 1 0; min-height: 44px; border: 0; background: transparent;
+  color: var(--fb-text-2); font-size: 14px; font-weight: 600; font-family: inherit;
+  cursor: pointer; position: relative; transition: color .15s;
+}
+.cp-kind__btn.is-on { color: var(--fb-blue); }
+.cp-kind__btn.is-on::after {
+  content: ''; position: absolute; left: 24%; right: 24%; bottom: -1px;
+  height: 2px; border-radius: 2px; background: var(--fb-blue);
+}
+/* ---- 灵异圈 FB 信息流：灰底画布 + 单列 8px 白卡 + 3:2 媒体 ---- */
+.tg-app.is-circle .tg-main { padding-bottom: 0; background: var(--fb-canvas); }
+#screen-circle { padding: 0; background: var(--fb-canvas); }
+#screen-circle.is-active > *:first-child { margin-top: 0; }
+.tg-circle__body { padding: 0 0 16px; }
+.tg-topbar__brand .tg-topbar__name { font-size: 20px; font-weight: 600; }
+.fb-search {
+  display: flex; align-items: center; gap: 8px;
+  width: calc(100% - 32px); height: 36px; margin: 8px 16px; padding: 0 14px;
+  border: 0; border-radius: 9999px; background: var(--fb-surface);
+  color: var(--fb-text-2); font-size: 14px; font-family: inherit; text-align: left; cursor: pointer;
+}
+.fb-search .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; }
+.fb-tabs { display: flex; height: 44px; border-bottom: 1px solid var(--fb-divider); background: var(--fb-card); }
+.fb-tabs button {
+  flex: 1; border: 0; background: transparent; position: relative;
+  font-size: 14px; font-weight: 500; color: var(--fb-text-2); font-family: inherit; cursor: pointer;
+}
+.fb-tabs button.on { color: var(--fb-blue); font-weight: 600; }
+.fb-tabs button.on::after {
+  content: ''; position: absolute; left: 12px; right: 12px; bottom: -1px;
+  height: 2px; border-radius: 2px 2px 0 0; background: var(--fb-blue);
+}
+.fb-feed { background: var(--fb-canvas); padding: 8px 0 16px; }
+.fb-card {
+  background: var(--fb-card); border: 1px solid var(--fb-divider); border-radius: 8px;
+  margin: 0 8px 8px; padding: 12px; box-shadow: none;
+}
+.fb-card-head { display: flex; align-items: center; gap: 8px; }
+.fb-ava {
+  width: 40px; height: 40px; border-radius: 9999px; background: var(--fb-surface);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 15px; font-weight: 700; color: var(--fb-text); flex: 0 0 auto;
+}
+.fb-meta { min-width: 0; }
+.fb-meta b { display: block; font-size: 14px; font-weight: 600; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fb-meta span { display: block; font-size: 12px; color: var(--fb-text-2); margin-top: 2px; }
+.fb-card-head .iconbtn { margin-left: auto; width: 32px; height: 32px; color: var(--fb-text-2); }
+.fb-card-title {
+  display: block; width: 100%; padding: 0; margin: 10px 0 8px;
+  border: 0; background: transparent; text-align: left; cursor: pointer;
+  font-size: 15px; font-weight: 600; line-height: 1.35; color: var(--fb-text); font-family: inherit;
+}
+.fb-card-title:active { color: var(--fb-blue); }
+.fb-card-excerpt { font-size: 14px; line-height: 1.5; color: var(--fb-text-2); margin: 0 0 8px; }
+.fb-media { border-radius: 4px; overflow: hidden; background: var(--fb-surface); cursor: pointer; }
+.fb-media.noimg {
+  aspect-ratio: 3 / 2; display: flex; align-items: center; justify-content: center;
+  font-size: 44px; font-weight: 700; color: var(--fb-text-2);
+}
+.fb-card-img { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; display: block; border-radius: 4px; }
+.fb-card-actions { display: flex; border-top: 1px solid var(--fb-divider); margin-top: 10px; padding-top: 4px; }
+.fb-card-actions button {
+  flex: 1; min-height: 36px; border: 0; background: transparent; color: var(--fb-text-2);
+  font-size: 13px; font-weight: 600; font-family: inherit;
+  display: flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; border-radius: 4px;
+}
+.fb-card-actions button.on { color: var(--fb-blue); }
+.fb-card-actions .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; }
+.fb-end { padding: 16px; font-size: 12px; color: var(--fb-text-2); text-align: center; }
+/* ---- splash-v1 开屏：水墨粒子太极图 + 官网红色字标（原型逐字移植） ---- */
+.tg-splash__ink { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.tg-splash__wm {
+  position: absolute; left: 24px; right: 24px; top: 78%; transform: translateY(-50%);
+  display: flex; align-items: center; justify-content: center;
+  opacity: 0; pointer-events: none; will-change: opacity, filter;
+}
+.tg-splash__wm svg { width: 100%; height: auto; display: block; }
+/* 进度与注意事项收到底部，避免遮挡中央太极图 */
+.tg-splash .tg-splash__content {
+  position: absolute; left: 16px; right: 16px; bottom: calc(10px + var(--safe-bottom));
+  top: auto; width: auto; max-width: none; gap: 6px;
+}
+.tg-splash__title { display: none; }
+.tg-splash__notes { margin-top: 4px; opacity: .72; }
+.tg-splash__notes ul { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.tg-splash__notes li { font-size: calc(10px * var(--ui-scale, 1)); line-height: 1.3; }
+@media (prefers-reduced-motion: reduce) {
+  .tg-topbar .cp-publish, .cp-tool, .cp-chip, .cp-kind__btn, .fb-tabs button, .fb-card-title { transition: none; }
+}

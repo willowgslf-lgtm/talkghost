@@ -886,6 +886,15 @@
     } catch (err) {
       /* 前端异常时交回原生走退出逻辑，避免返回键彻底失效 */
     }
+    // v4.2：compose 是屏幕不是层，返回键先退回进入前的 Tab，绝不直接退出 App
+    try {
+      if (TG.state.get('tab') === 'compose' && TG.app && typeof TG.app.go === 'function') {
+        TG.app.go(TG.state.get('composeReturn') || 'circle');
+        return 'true';
+      }
+    } catch (err) {
+      /* 同上：异常时交回原生 */
+    }
     return 'false';
   };
 })(window.TG = window.TG || {});

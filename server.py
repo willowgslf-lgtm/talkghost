@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import hmac
+import importlib.util
 import json
 import mimetypes
 import os
@@ -50,6 +52,12 @@ ANON_ENDPOINTS = frozenset({
     "getCommentList",
     "getNewComments",
     "getStreamList",
+    # 站点实测匿名可读（2026-12-10），与 Router.kt ANON_ENDPOINTS 对齐
+    "getTopicCommentList",
+    "getTopicList",
+    "getDataByTopicId",
+    "getAllCircleData",
+    "getCircleTopCats",
 })
 
 # 站点用这些文案表达「未登录」，统一归一成 401 auth
@@ -70,7 +78,10 @@ _AUTH_CODES = frozenset({"need_login", "not_logged_in", "login_required", "sessi
 # 这些是业务提示（审核/频率），不能误判成登录问题
 _MODERATED_PAT = re.compile(r"审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
 
-WP_COMMENT_PATH_RE = re.compile(r"^wp/v2/comments(/[\w-]+)?$")
+WP_COMMENT_PATH_RE = re.compile(r"^wp/v2/(comments(/[\w-]+)?|categories)$")
+# 文章分类是公开只读数据，未登录也能取；评论等写操作仍需登录
+WP_PUBLIC_GET_PATHS = frozenset({"wp/v2/categories"})
+DIAG_UPLOADS = 0  # 每进程最多 20 次日志上报（防滥用）
 
 UPDATE_DIR = BASE_DIR / "update"
 UPDATE_LOCAL_JSON = UPDATE_DIR / "version.json"
@@ -1293,8 +1304,76 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_file(path)
 
+    def handle_diag(self) -> None:
+        """诊断日志：本地原子落盘 → COS 私有 talkghost/diag/<traceId>.json → 回执短哈希。
+        不要求登录（崩的用户往往登不进），只依赖回环同源 + 512KB 上限 + 20 次/进程。"""
+        global DIAG_UPLOADS
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length > 524288:
+            self.send_json({"ok": False, "status": 413, "message": "日志超过 512KB"}, 413)
+            return
+        if DIAG_UPLOADS >= 20:
+            self.send_json({"ok": False, "status": 429, "message": "本会话上报次数已达上限"}, 429)
+            return
+        DIAG_UPLOADS += 1
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            self.send_json({"ok": False, "status": 400, "message": "日志格式错误"}, 400)
+            return
+        if not isinstance(payload, dict) or payload.get("schema") != 1:
+            self.send_json({"ok": False, "status": 400, "message": "未知日志版本"}, 400)
+            return
+        trace = str(payload.get("traceId") or "")
+        if not re.fullmatch(r"tg31-\d{14}-\d{5}-\w{4,8}", trace):
+            self.send_json({"ok": False, "status": 400, "message": "traceId 不合法"}, 400)
+            return
+        key = f"talkghost/diag/{trace}.json"
+        receipt = hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+        diag_dir = BASE_DIR / "diag"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        target = diag_dir / f"{trace}.json"
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, target)
+
+        sid = os.environ.get("COS_SID", "")
+        skey = os.environ.get("COS_SKEY", "")
+        if not (sid and skey):
+            self.send_json({
+                "ok": False, "status": 503, "message": "日志已本地保存，COS 密钥未配置",
+                "localSaved": True, "traceId": trace
+            }, 503)
+            return
+        try:
+            # 文件名带连字符（cos-upload.py），不能用普通 import，按路径加载
+            spec = importlib.util.spec_from_file_location("cos_upload", BASE_DIR / "scripts" / "cos-upload.py")
+            if spec is None or spec.loader is None:
+                raise RuntimeError("COS 签名脚本不可用")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            info = mod.sign("put", key, "application/json")
+            req = urllib.request.Request(info["url"], method="PUT", data=raw)
+            req.add_header("Authorization", info["authorization"])
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Content-Length", str(len(raw)))
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                if resp.status // 100 != 2:
+                    raise RuntimeError(f"COS HTTP {resp.status}")
+        except Exception as exc:  # noqa: BLE001
+            self.send_json({
+                "ok": False, "status": 502, "message": "日志已本地保存，COS 上传失败：" + str(exc)[:120],
+                "localSaved": True, "traceId": trace
+            }, 502)
+            return
+        self.send_json({"ok": True, "status": 200, "receipt": receipt, "key": key, "traceId": trace})
+
     def do_POST(self) -> None:  # noqa: N802
         path = urllib.parse.urlparse(self.path).path
+        if path == "/api/diag":
+            self.handle_diag()
+            return
         body = self.read_body()
 
         if path == "/api/tts":
@@ -1401,15 +1480,17 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/wp":
+            wp_path = str(body.get("path", "") or "").strip()
+            wp_method = str(body.get("method", "GET") or "GET").upper()
             token = self.token()
-            if not token:
+            # 分类是公开只读接口，未登录也要能列出，供发帖页「发故事」选分类
+            if not token and not (wp_method == "GET" and wp_path in WP_PUBLIC_GET_PATHS):
                 self.send_json({"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}, 401)
                 return
-            wp_path = str(body.get("path", "") or "").strip()
             if not WP_COMMENT_PATH_RE.match(wp_path):
                 self.send_json({"ok": False, "status": 400, "message": "接口路径不合法", "reason": "param"}, 400)
                 return
-            method = str(body.get("method", "GET") or "GET").upper()
+            method = wp_method
             payload = body.get("body") if isinstance(body.get("body"), dict) else None
             if method == "GET":
                 query = urllib.parse.urlencode(payload or {})

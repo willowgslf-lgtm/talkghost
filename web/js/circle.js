@@ -9,7 +9,7 @@
  *   TG.circle.mount(root)              挂载圈子 Tab 屏幕
  *   TG.circle.update()                 刷新当前圈子动态流
  *   TG.circle.openTopic(topicId)      打开动态详情 + 评论（layer-circle）
- *   TG.circle.openPost()              打开发布面板（layer-sheet）
+ *   （发帖已统一到底栏第 4 格邮件式整页 js/compose.js，圈内不再保留发动态入口）
  *   TG.circle.join(circleId)          加入圈子
  *
  * 接口映射（endpoint 即 b2/v1 下的路径）：
@@ -46,6 +46,8 @@
    * 窗口内切 Tab 只重绘不清求，避免每次切 Tab 都打接口。
    */
   const FEED_REFRESH_MS = 60 * 1000;
+  /** 评论一次进入自动拉完所有页（实测某动态 151 页），不留「只显示第一页」的缺口 */
+  const AUTO_COMMENT_PAGES = 200;
 
   /**
    * 站点 getTopicCommentList 的 orderBy 枚举只有 ASC / DESC。
@@ -87,7 +89,7 @@
    * seq 是请求序号：提交评论后强制重拉第一页时用它废弃更早的在途响应，
    * 避免「提交成功但列表不刷新 / 被旧响应覆盖」。
    */
-  const comments = { list: [], paged: 0, pages: 1, locked: false, lockTopic: '', error: '', seq: 0 };
+  const comments = { list: [], paged: 0, pages: 1, locked: false, lockTopic: '', error: '', seq: 0, autoLoading: false };
 
   /* ==========================================================================
    * 工具
@@ -406,6 +408,32 @@
       if (!im || typeof im !== 'object') return '';
       return im.url || im.src || im.big_thumb || im.small_thumb || im.file || '';
     }).filter(Boolean);
+    // 文件附件：站点实测 attachment.file = [{id, name, ext, size, link:false}]。
+    // link 常为 false（没有直链），只展示真实文件名/类型/大小，绝不伪造下载地址。
+    const attach = t.attachment || {};
+    const rawFiles = t.files || attach.file || attach.files || [];
+    const files = (Array.isArray(rawFiles) ? rawFiles : []).map(function (f) {
+      if (!f || typeof f !== 'object') return null;
+      return {
+        id: num(f.id || f.attachment_id),
+        name: String(f.name || f.title || ''),
+        ext: String(f.ext || f.extension || ''),
+        size: String(f.size || f.filesize_human || ''),
+        url: typeof f.link === 'string' ? f.link : (f.url || '')
+      };
+    }).filter(function (f) { return f && (f.name || f.url); });
+    // 视频附件：站点实测 attachment.video = [{link, poster, mime_type, filesize, id}]。
+    const rawVideos = t.videos || attach.video || attach.videos || [];
+    const videos = (Array.isArray(rawVideos) ? rawVideos : []).map(function (v) {
+      if (!v || typeof v !== 'object') return null;
+      return {
+        id: num(v.id || v.attachment_id),
+        url: String(v.link || v.url || ''),
+        poster: String(v.poster || v.thumb || ''),
+        mime: String(v.mime_type || ''),
+        size: num(v.filesize)
+      };
+    }).filter(function (v) { return v && v.url; });
     return {
       // 保留站点原始 ID：纯数字转 number，非数字（如 b2ad129437p1i0）原样保留字符串，
       // 绝不能再经 num() 变成 0 —— 那会让详情页/评论接口串到别的动态上。
@@ -424,20 +452,52 @@
       comment_count: num(t.comment_count || t.comments || meta.comment || 0),
       circle_id: num(circle.id || t.circle_id || 0),
       circle_name: String(t.circle_name || t.circle_title || circle.name || ''),
-      images: images
+      images: images,
+      files: files,
+      videos: videos
     };
+  }
+
+  /** 附件区（图片 / 视频 / 文件）：信息流与详情层共用，保证两处口径一致。 */
+  function attachmentsHTML(t) {
+    const out = [];
+    if (t.images && t.images.length) {
+      const srcs = t.images.slice(0, 3).map(function (s) {
+        return s ? '<img class="tg-topic__img" src="' + esc(s) + '" alt="" loading="lazy">' : '';
+      }).join('');
+      if (srcs) out.push('<div class="tg-topic__imgs">' + srcs + '</div>');
+    }
+    if (t.videos && t.videos.length) {
+      out.push('<div class="tg-topic__videos">' + t.videos.map(function (v) {
+        const cover = v.poster
+          ? '<img src="' + esc(v.poster) + '" alt="" loading="lazy">'
+          : '<span class="tg-topic__video-ph">' + icon('i-play') + '</span>';
+        return '<span class="tg-topic__video" data-action="circle-file" data-name="' + esc('视频附件') + '">' +
+          cover + '<span class="tg-topic__video-badge">视频' + (v.size ? ' · ' + fileSize(v.size) : '') + '</span>' +
+          '</span>';
+      }).join('') + '</div>');
+    }
+    if (t.files && t.files.length) {
+      out.push('<div class="tg-topic__files">' + t.files.map(function (f) {
+        const label = f.name + (f.ext ? ' · ' + f.ext.toUpperCase() : '') + (f.size ? ' · ' + f.size : '');
+        return '<span class="tg-topic__file" data-action="circle-file" data-name="' + esc(f.name) + '">' +
+          icon('i-link') + '<span>' + esc(label) + '</span></span>';
+      }).join('') + '</div>');
+    }
+    return out.join('');
+  }
+
+  function fileSize(bytes) {
+    const n = num(bytes);
+    if (!n) return '';
+    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    if (n >= 1024) return Math.round(n / 1024) + ' KB';
+    return n + ' B';
   }
 
   /** 动态卡片 HTML。 */
   function topicHTML(t, index) {
-    const imgs = [];
-    if (t.images && t.images.length) {
-      const srcs = t.images.slice(0, 3).map(function (im) {
-        const s = typeof im === 'string' ? im : (im.url || im.src || '');
-        return s ? '<img class="tg-topic__img" src="' + esc(s) + '" alt="" loading="lazy">' : '';
-      }).join('');
-      if (srcs) imgs.push('<div class="tg-topic__imgs">' + srcs + '</div>');
-    }
+    const attachments = attachmentsHTML(t);
     const body = t.content
       ? '<p class="tg-topic__content">' + esc(t.content.slice(0, 300)) + (t.content.length > 300 ? '…' : '') + '</p>'
       : '';
@@ -453,7 +513,7 @@
       '</div>' +
       '<span class="tg-topic__type">' + typeLabel(t.type) + '</span>' +
       '</header>' +
-      title + body + imgs.join('') +
+      title + body + attachments +
       '<footer class="tg-topic__foot">' +
       '<button class="tg-topic__vote' + (t.vote_set ? ' is-on' : '') + '" data-action="circle-vote" data-id="' + t.topic_id + '" data-index="' + index + '" type="button">' +
       icon('i-like') + '<span>' + t.vote + '</span>' +
@@ -465,27 +525,113 @@
       '</article>';
   }
 
+  /* ==========================================================================
+   * v4 FB 信息流：灰底画布 + 单列 8px 白卡 + 3:2 媒体 + 全局封面 URL 去重
+   * ========================================================================== */
+
+  /** 三段切换：foryou / circle / hot */
+  let fbSeg = 'foryou';
+  /** 圈子动态收藏是本机状态（站点没有对应写接口），不冒充站点同步 */
+  const topicBookmarks = {};
+  try {
+    (TG.store.get('circle_bookmarks', []) || []).forEach(function (id) { topicBookmarks[String(id)] = true; });
+  } catch (err) { /* noop */ }
+
+  function saveTopicBookmarks() {
+    try {
+      TG.store.set('circle_bookmarks', Object.keys(topicBookmarks));
+    } catch (err) { /* noop */ }
+  }
+
+  /** 三段共用同一去重器：先看 topic_id，再看封面 URL；无图动态按 topic_id 保留。 */
+  function fbPool() {
+    const seenImg = {};
+    const seenTopic = {};
+    let pool = feed.list.map(function (t, i) { return { t: t, i: i }; });
+    if (fbSeg === 'circle') {
+      pool = pool.filter(function (x) { return num(x.t.circle_id) > 0; });
+    } else if (fbSeg === 'hot') {
+      pool = pool.slice().sort(function (a, b) {
+        return (b.t.vote + b.t.comment_count) - (a.t.vote + a.t.comment_count);
+      });
+    }
+    const out = [];
+    pool.forEach(function (x) {
+      const key = String(topicKey(x.t.topic_id));
+      const img = (x.t.images && x.t.images[0]) || '';
+      if (seenTopic[key]) return;
+      if (img && seenImg[img]) return;
+      if (img) seenImg[img] = true;
+      seenTopic[key] = true;
+      out.push(x);
+    });
+    return out;
+  }
+
+  function fbCardHTML(x) {
+    const t = x.t;
+    const id = String(t.topic_id);
+    const idx = String(x.i);
+    const img = (t.images && t.images[0]) || '';
+    const ch = esc(String(t.title || t.content || '?').slice(0, 1));
+    const media = img
+      ? '<div class="fb-media" data-action="circle-open" data-id="' + esc(id) + '" data-index="' + idx + '">' +
+          '<img class="fb-card-img" src="' + esc(img) + '" alt="" loading="lazy"></div>'
+      : '<div class="fb-media noimg" data-action="circle-open" data-id="' + esc(id) + '" data-index="' + idx + '">' + ch + '</div>';
+    const who = (t.author && t.author.name) ? t.author.name : '未知作者';
+    const meta = (t.circle_name ? esc(t.circle_name) + ' · ' : '') + ago(t.time);
+    const bm = !!topicBookmarks[id];
+    return '<article class="fb-card" data-id="' + esc(id) + '">' +
+      '<div class="fb-card-head"><div class="fb-ava">' + esc(who.slice(0, 1)) + '</div>' +
+        '<div class="fb-meta"><b>' + esc(who) + '</b><span>' + meta + '</span></div>' +
+        '<button class="iconbtn" data-action="circle-open" data-id="' + esc(id) + '" data-index="' + idx + '" aria-label="查看详情">' +
+          icon('i-more') + '</button></div>' +
+      '<button class="fb-card-title" data-action="circle-open" data-id="' + esc(id) + '" data-index="' + idx + '">' +
+        esc(t.title || '（无标题）') + '</button>' +
+      (t.content ? '<p class="fb-card-excerpt">' + esc(t.content.slice(0, 80)) + (t.content.length > 80 ? '…' : '') + '</p>' : '') +
+      media +
+      attachmentsHTML(t) +
+      '<div class="fb-card-actions">' +
+        '<button data-action="circle-vote" data-id="' + esc(id) + '" data-index="' + idx + '"' + (t.vote_set ? ' class="on"' : '') + '>' +
+          icon('i-like') + '<span>' + (t.vote ? numText(t.vote) : '赞') + '</span></button>' +
+        '<button data-action="circle-open" data-id="' + esc(id) + '" data-index="' + idx + '">' +
+          icon('i-chat') + '<span>' + (t.comment_count ? numText(t.comment_count) + ' 条评论' : '评论') + '</span></button>' +
+        '<button data-action="circle-bookmark" data-id="' + esc(id) + '"' + (bm ? ' class="on"' : '') + '>' +
+          icon('i-bookmark') + '<span>' + (bm ? '已收藏' : '收藏') + '</span></button>' +
+      '</div></article>';
+  }
+
   /** 动态流区域 HTML。 */
   function feedHTML() {
     if (!feed.loaded && !feed.list.length) {
       return ui.skeleton('topic');
     }
-    if (!feed.list.length) {
-      return ui.empty({
-        icon: 'i-chat',
-        title: '这个圈子还没有动态',
-        desc: '来发第一条，或换个圈子看看'
-      });
+    const pool = fbPool();
+    if (!pool.length) {
+      return '<button class="fb-search" data-action="open-search" type="button">' +
+        icon('i-search') + '<span>搜索故事与话题</span></button>' +
+        fbTabsHTML() +
+        ui.empty({ icon: 'i-chat', title: '这里还没有动态', desc: '换个分段或搜索试试' });
     }
-    const items = feed.list.map(topicHTML).join('');
     let more = '';
     if (feed.paged < feed.pages) {
       more = '<button class="tg-circle-more" data-action="circle-more" type="button">' +
         icon('i-refresh') + '加载更多' + '</button>';
     } else {
-      more = '<div class="tg-circle-end">— 已经到底了 —</div>';
+      more = '<div class="fb-end">共 ' + pool.length + ' 张不同封面 · 内容来自 talkghost.com</div>';
     }
-    return '<div class="tg-circle-feed" id="circleFeed">' + items + more + '</div>';
+    return '<button class="fb-search" data-action="open-search" type="button">' +
+      icon('i-search') + '<span>搜索故事与话题</span></button>' +
+      fbTabsHTML() +
+      '<div class="fb-feed" id="circleFeed">' + pool.map(fbCardHTML).join('') + more + '</div>';
+  }
+
+  function fbTabsHTML() {
+    const tabs = [['foryou', '为你推荐'], ['circle', '灵异圈'], ['hot', '热门']];
+    return '<div class="fb-tabs">' + tabs.map(function (x) {
+      return '<button data-action="circle-seg" data-seg="' + x[0] + '"' +
+        (fbSeg === x[0] ? ' class="on"' : '') + ' type="button">' + x[1] + '</button>';
+    }).join('') + '</div>';
   }
 
   /* ==========================================================================
@@ -497,12 +643,6 @@
     if (!root) return;
     root.innerHTML =
       '<div class="tg-circle">' +
-      '<div class="tg-circle__bar" id="circleBar"></div>' +
-      '<div class="tg-circle__post">' +
-      '<button class="tg-circle__post-btn" data-action="circle-post" type="button">' +
-      icon('i-send') + '<span>发动态</span>' +
-      '</button>' +
-      '</div>' +
       '<div class="tg-circle__body" id="circleBody"></div>' +
       '</div>';
     renderBar();
@@ -534,9 +674,9 @@
     });
   }
 
+  /** v4：旧的圈子切换条已移除，圈子筛选由信息流三段承担。 */
   function renderBar() {
-    const bar = document.getElementById('circleBar');
-    if (bar) bar.innerHTML = circleBarHTML();
+    return;
   }
 
   function renderBody() {
@@ -701,6 +841,10 @@
     t.vote_set = !!card.vote_set;
     t.comment_count = num(card.comment_count);
     t.circle_name = String(card.circle_name || '');
+    // 附件必须随卡片带进详情：详情接口经常不回附件，漏带就会出现「列表有、详情没有」
+    if (card.images && card.images.length) t.images = card.images.slice();
+    if (card.files && card.files.length) t.files = card.files.slice();
+    if (card.videos && card.videos.length) t.videos = card.videos.slice();
     t.detail_loaded = true;
     return t;
   }
@@ -725,12 +869,23 @@
     const idx = U.num(index);
     const card = (idx !== null && idx >= 0 && idx % 1 === 0) ? feed.list[idx] : null;
     // 索引可能指向别的动态（列表已翻页/刷新）：必须比对 ID，绝不盲信下标
-    const same = card && topicKey(card.topic_id) === topicKey(id) ? card : null;
+    let same = card && topicKey(card.topic_id) === topicKey(id) ? card : null;
+    // 没有 index 时仍按 ID 在当前流里找一次（作者页等入口），但只比对 ID，
+    // 绝不按位置盲取，避免串帖；找到后附件才能一起带进详情。
+    if (!same) {
+      for (let i = 0; i < feed.list.length; i += 1) {
+        if (topicKey(feed.list[i].topic_id) === topicKey(id)) {
+          same = feed.list[i];
+          break;
+        }
+      }
+    }
     openTopic = same ? topicFromCard(same, id) : createOpenTopic(id);
     comments.list = [];
     comments.paged = 0;
     comments.pages = 1;
     comments.error = '';
+    comments.autoLoading = false;
     // 废弃上一条动态的在途评论请求，避免它的响应污染这一条
     comments.seq += 1;
     comments.locked = false;
@@ -791,6 +946,10 @@
     }
     if (hasComment) openTopic.comment_count = d.comment_count;
     if (d.circle_name) openTopic.circle_name = d.circle_name;
+    // 附件：详情接口可能带列表页没有的图片/视频/文件，只覆盖「确实有值」的部分
+    if (d.images && d.images.length) openTopic.images = d.images;
+    if (d.files && d.files.length) openTopic.files = d.files;
+    if (d.videos && d.videos.length) openTopic.videos = d.videos;
   }
 
   /**
@@ -860,6 +1019,7 @@
       '</header>' +
       (t.title ? '<h3 class="tg-ctopic__title">' + esc(t.title) + '</h3>' : '') +
       body +
+      attachmentsHTML(t) +
       '<footer class="tg-ctopic__foot">' +
       '<button class="tg-ctopic__vote' + (t.vote_set ? ' is-on' : '') + '" data-action="circle-vote-detail" type="button">' +
       icon('i-like') + '<span>' + numText(t.vote, '0') + '</span>' +
@@ -1022,6 +1182,7 @@
       comments.locked = false;
       if (!res || !res.ok) {
         // 失败必须收敛成可见状态（覆盖骨架屏），否则用户只看到「打不开」。
+        comments.autoLoading = false;
         handleCommentsFailure(commentErrorText(res));
         return;
       }
@@ -1037,11 +1198,19 @@
       comments.list = comments.list.concat(
         (Array.isArray(list) ? list : []).map(normalizeComment).filter(Boolean)
       );
+      // 站点评论可能上百页；自动把剩余页拉完，避免用户只看到第一页以为「评论不全」。
+      comments.autoLoading = comments.pages > paged && paged < AUTO_COMMENT_PAGES;
       renderComments();
+      if (comments.autoLoading) {
+        setTimeout(function () {
+          if (isCurrentTopic(key)) loadComments(false, true);
+        }, 80);
+      }
     }).catch(function () {
       if (seq !== comments.seq) return;
       if (!isCurrentTopic(key)) return;
       comments.locked = false;
+      comments.autoLoading = false;
       handleCommentsFailure('网络不太稳定，请稍后重试');
     });
   }
@@ -1172,8 +1341,10 @@
       return;
     }
     let more = '';
-    // pages 为 0 表示站点明确返回「没有评论」（{list:[],pages:0}），不要显示「加载更多」。
-    if (comments.pages > 0 && comments.paged < comments.pages) {
+    if (comments.autoLoading) {
+      more = '<div class="tg-circle-more">正在加载全部评论 ' + comments.paged + '/' + comments.pages + '…</div>';
+    } else if (comments.pages > 0 && comments.paged < comments.pages) {
+      // 自动拉取中断时仍保留手动入口，用户不会卡在半截列表
       more = '<button class="tg-circle-more" data-action="circle-comments-more" type="button">' +
         icon('i-refresh') + '加载更多评论' + '</button>';
     }
@@ -1261,65 +1432,9 @@
     });
   }
 
-  /** 打开发布面板。 */
-  function openPost() {
-    const el = ui.layer('sheet');
-    if (!el) return;
-    el.innerHTML =
-      '<div class="tg-layer__head">' +
-      '<button class="tg-layer__close" data-action="close" data-layer="sheet" type="button">' + icon('i-close') + '</button>' +
-      '<h2 class="tg-layer__title">发布动态</h2>' +
-      '</div>' +
-      '<div class="tg-layer__body">' +
-      '<div class="tg-post__circle">' +
-      '<span>发布到：' + esc(currentCircle ? (circles.find(function (c) { return c.id === currentCircle; }) || {}).name || '默认圈子' : '默认圈子') + '</span>' +
-      '</div>' +
-      '<textarea class="tg-post__title" id="postTitle" placeholder="标题（可选）" maxlength="80"></textarea>' +
-      '<textarea class="tg-post__content" id="postContent" placeholder="说点什么…" maxlength="' + MAX_CONTENT + '"></textarea>' +
-      '<div class="tg-post__foot">' +
-      '<span class="tg-post__count" id="postCount">0/' + MAX_CONTENT + '</span>' +
-      '<button class="tg-post__send" data-action="circle-submit-post" type="button">' + icon('i-send') + '<span>发布</span></button>' +
-      '</div>' +
-      '</div>';
-    const content = document.getElementById('postContent');
-    if (content) {
-      content.addEventListener('input', function () {
-        const c = document.getElementById('postCount');
-        if (c) c.textContent = content.value.length + '/' + MAX_CONTENT;
-      });
-    }
-    ui.stack.push('sheet');
-  }
-
-  /** 提交发布（insertCircleTopic）。 */
-  function submitPost() {
-    const title = (document.getElementById('postTitle') || {}).value || '';
-    const content = (document.getElementById('postContent') || {}).value || '';
-    if (!content.trim()) {
-      TG.toast('动态内容不能为空', 'warn');
-      return;
-    }
-    const btn = document.querySelector('[data-action="circle-submit-post"]');
-    if (btn) btn.classList.add('is-loading');
-    call('insertCircleTopic', {
-      type: 'say',
-      circle: currentCircle,
-      title: title.trim(),
-      content: content.trim()
-    }).then(function (res) {
-      if (btn) btn.classList.remove('is-loading');
-      if (!res || !res.ok) {
-        TG.toast((res && res.message) || '发布失败，请重试', 'warn');
-        return;
-      }
-      TG.toast('发布成功');
-      ui.stack.pop();
-      loadFeed(true).then(renderBody);
-    }).catch(function () {
-      if (btn) btn.classList.remove('is-loading');
-      TG.toast('发布失败，请重试', 'warn');
-    });
-  }
+  /* 发帖已统一到底栏第 4 格的邮件式整页（js/compose.js）：
+     圈内旧「发动态」按钮与底部 sheet 已删除，写入仍走 insertCircleTopic，
+     但分类/文案/校验由 compose.js 负责，避免两套界面两套口径。 */
 
   /** 加入圈子（joinCircle）。 */
   function join(circleId) {
@@ -1341,14 +1456,35 @@
    * ========================================================================== */
 
   function bind() {
+    ui.on('circle-seg', function (el) {
+      const seg = el.getAttribute('data-seg');
+      if (fbSeg === seg) return;
+      fbSeg = seg;
+      renderBody();
+    });
+    ui.on('circle-bookmark', function (el) {
+      const id = String(el.getAttribute('data-id') || '');
+      if (!id || id === '0') return;
+      if (topicBookmarks[id]) delete topicBookmarks[id];
+      else topicBookmarks[id] = true;
+      saveTopicBookmarks();
+      renderBody();
+      TG.toast(topicBookmarks[id] ? '已收藏' : '已取消收藏');
+    });
     ui.on('circle-pick', function (el) {
       pickCircle(el.getAttribute('data-circle'));
     });
     ui.on('circle-more', function () {
       loadMore();
     });
+    // 兼容任何残留的旧入口：不再弹 sheet，统一进底栏第 4 格的发帖整页
     ui.on('circle-post', function () {
-      openPost();
+      TG.app.go('compose');
+    });
+    // 站点文件附件的 link 常为 false，App 不伪造下载地址，明确提示去站点取
+    ui.on('circle-file', function (el) {
+      const name = el.getAttribute('data-name') || '附件';
+      toast('附件请在站点灵异圈查看：' + name);
     });
     ui.on('circle-open', function (el) {
       // data-id 原样传（可能是非数字 ID）；data-index 可能为空（从作者页等入口进入），
@@ -1372,9 +1508,6 @@
     ui.on('circle-comments-retry', function () {
       loadComments(true, true);
     });
-    ui.on('circle-submit-post', function () {
-      submitPost();
-    });
     ui.on('circle-login', function () {
       if (TG.overlays && TG.overlays.auth && typeof TG.overlays.auth.open === 'function') {
         TG.overlays.auth.open({ reason: '登录后可浏览灵异圈' });
@@ -1382,12 +1515,29 @@
     });
   }
 
+  /**
+   * 发帖成功后把新动态立刻置顶到当前信息流（≤300ms，不等下一次拉取）。
+   * 只接受站点返回或已归一的对象；本地 id 仅在站点未回 id 时兜底，
+   * 避免详情层把它当成别的动态。
+   */
+  function prependTopic(raw) {
+    const t = normalizeTopic(raw);
+    if (!t) return false;
+    if (!t.topic_id) t.topic_id = 'local-' + Date.now();
+    feed.list.unshift(t);
+    feed.loaded = true;
+    // 占住 60 秒静默刷新窗口：切回圈子时不会被第一页回包冲掉新卡
+    feed.at = Date.now();
+    renderBody();
+    return true;
+  }
+
   TG.circle = {
     mount: mount,
     update: update,
     openTopic: openTopicDetail,
-    openPost: openPost,
     join: join,
-    bind: bind
+    bind: bind,
+    prependTopic: prependTopic
   };
 })(window.TG = window.TG || {});

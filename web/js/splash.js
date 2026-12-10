@@ -35,6 +35,8 @@
 
   function html() {
     return [
+      '<canvas class="tg-splash__ink" id="splashInk" aria-label="水墨粒子开屏动画"></canvas>',
+      '<div class="tg-splash__wm" id="splashWm" aria-hidden="true"></div>',
       '<div class="tg-splash__content">',
         '<div class="tg-splash__title">中国灵异网<em>· 夜读</em></div>',
         '<div class="tg-splash__progress">',
@@ -73,6 +75,19 @@
     const el = root();
     if (!el) return;
     el.innerHTML = html();
+    // splash-v1 开屏：粒子螺旋聚合成太极图 → 官网红色字标 → 消散
+    if (TG.splashInk && typeof TG.splashInk.start === 'function') {
+      TG.splashInk.start(el.querySelector('#splashInk'), el.querySelector('#splashWm'));
+      // QA 定帧：?at=1800 或 ?shot=taiji，截图验收用，正常用户不会带这些参数
+      const q = new URLSearchParams(window.location.search);
+      const at = q.get('at');
+      const shot = q.get('shot');
+      if (at !== null || shot !== null) {
+        const preset = { gather: 800, settle: 1800, taiji: 3400, dissolve: 5400, done: 6000 };
+        const ms = at !== null ? Number(at) : (preset[shot] || 3400);
+        TG.splashInk.frame(ms);
+      }
+    }
   }
 
   /** 刷新进度条与百分比数字。 */
@@ -104,7 +119,7 @@
     clearTimeout(forceTimer);
     bump(100);
     status('同步完成，即将进入…');
-    setTimeout(function () {
+    function close() {
       const el = root();
       if (el) {
         el.classList.remove('is-open');
@@ -125,8 +140,15 @@
             console.error('[TG.splash] done', err);
           }
         }
-      }, 420);
-    }, 420);
+      }, 280);
+    }
+
+    // 同步完成后才让粒子进入消散段；动画消失即交棒给主界面
+    if (TG.splashInk && typeof TG.splashInk.stop === 'function') {
+      TG.splashInk.stop(close);
+    } else {
+      setTimeout(close, 420);
+    }
   }
 
   /* ==========================================================================

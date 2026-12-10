@@ -253,7 +253,7 @@
 
   /**
    * 程序化提交（供 TG.post.submit 及外部调用）。
-   * @param {{title:string, content:string, status:'draft'|'publish'|'future', date?:string}} opts
+   * @param {{title:string, content:string, status:'draft'|'publish'|'future', date?:string, category?:number}} opts
    * @returns {Promise<Object>} Envelope（校验失败时同步返回失败信封）
    */
   function submit(opts) {
@@ -265,6 +265,13 @@
 
     const status = (p.status === 'draft' || p.status === 'future') ? p.status : 'publish';
     const payload = { title: title, content: content, status: status };
+    // 网站发故事要选分类：createPost 用 category，WP REST 用 categories[]，两个都带
+    // 以兼容服务端不同版本；未选分类时不发这两个字段。
+    const category = Number(p.category) || 0;
+    if (category > 0) {
+      payload.category = category;
+      payload.categories = [category];
+    }
     if (status === 'future') {
       const raw = String(p.date || '').trim();
       const d = new Date(raw);
@@ -387,7 +394,7 @@
     close: close,
     /**
      * 程序化提交。
-     * @param {{title:string, content:string, status:'draft'|'publish'|'future', date?:string}} opts
+     * @param {{title:string, content:string, status:'draft'|'publish'|'future', date?:string, category?:number}} opts
      * @returns {Promise<Object>} Envelope
      */
     submit: submit,

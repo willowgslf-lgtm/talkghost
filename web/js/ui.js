@@ -548,6 +548,11 @@
 
   function iconBtn(btn) {
     const b = btn || {};
+    // 文案按钮（发帖页右上「发布」）：沿用原型 .cp-publish，不走图标按钮的圆形命中区
+    if (b.text) {
+      return '<button class="cp-publish" type="button" aria-label="' + esc(b.label || b.text) + '"' +
+        ' data-action="' + esc(b.action || 'noop') + '">' + esc(b.text) + '</button>';
+    }
     return '<button class="tg-iconbtn" type="button" aria-label="' + esc(b.label || '') + '"' +
       ' data-action="' + esc(b.action || 'noop') + '"' +
       (b.layer ? ' data-layer="' + esc(b.layer) + '"' : '') +
@@ -567,7 +572,9 @@
     const actions = (c.actions || []).map(iconBtn).join('');
     let left;
     if (c.mode === 'brand') {
+      // v4.1：官网红色图形标内联 SVG，断网也能显示；禁止外部 <img src>
       left = '<div class="tg-topbar__brand">' +
+        '<svg class="site-mark" aria-label="中国灵异网" viewBox="0 0 132 141.73"><use href="#i-site-logo"/></svg>' +
         '<span class="tg-topbar__name">' + esc(c.title || '中国灵异网') + '</span>' +
         '</div>';
     } else {

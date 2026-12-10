@@ -179,7 +179,8 @@ function defaultResponder(topicData) {
 }
 
 function countArticles(html) {
-  return (String(html).match(/class="tg-topic"/g) || []).length;
+  // v4 FB 信息流：卡片类名由 .tg-topic 改为 .fb-card
+  return (String(html).match(/class="fb-card"/g) || []).length;
 }
 
 async function run() {

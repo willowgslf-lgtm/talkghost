@@ -25,6 +25,8 @@
 
   const VOTE_TTL = 10 * 60 * 1000;
   const COMMENT_PAGE_SIZE = 20;
+  // 一次进入把站点评论全部拉完（子回复随 HTML 一起解析），不要求用户上滑多次
+  const AUTO_COMMENT_PAGES = 200;
   const DRAFT_DEBOUNCE = 600;
   const SUBMIT_TIMEOUT = 12000;
   const MAX_COMMENT = 500;
@@ -219,9 +221,18 @@
       floor: floorOf(article),
       replies: []
     };
-    const children = article.querySelectorAll('ul.children > li');
-    for (let i = 0; i < children.length; i += 1) {
-      out.replies.push(parseItem(children[i]));
+    // 站点把子回复放在顶层 <li> 的直接子节点 <ul class="children">，
+    // 它是 <article> 的兄弟节点。旧代码只在 article 内 query，子回复一条都拿不到。
+    const nodes = [];
+    [li, article].forEach(function (host) {
+      if (!host || !host.querySelectorAll) return;
+      const found = host.querySelectorAll('ul.children > li');
+      for (let j = 0; j < found.length; j += 1) {
+        if (nodes.indexOf(found[j]) < 0) nodes.push(found[j]);
+      }
+    });
+    for (let i = 0; i < nodes.length; i += 1) {
+      out.replies.push(parseItem(nodes[i]));
     }
     return out;
   }
@@ -600,6 +611,7 @@
 
   function loadMore() {
     if (!C.articleId || C.loading || !C.hasMore) return Promise.resolve();
+    const articleIdAtStart = C.articleId;
     C.loading = true;
     const nextPage = C.paged + 1;
     renderComments(false);
@@ -611,14 +623,30 @@
         C.hasMore = false;
       } else {
         C.error = '';
-        C.list = C.list.concat(res.list);
-        C.hasMore = !!res.hasMore && res.list.length > 0;
+        // 站点 getCommentList 会忽略 paged、每次返回同一批；必须按 id 去重，
+        // 否则「加载更多」会把同一页重复塞进列表，看起来像评论不全/重复。
+        const seen = {};
+        C.list.forEach(function (c) { seen[String(c.id)] = true; });
+        const fresh = res.list.filter(function (c) {
+          const id = String(c.id);
+          if (seen[id]) return false;
+          seen[id] = true;
+          return true;
+        });
+        C.list = C.list.concat(fresh);
+        C.hasMore = !!res.hasMore && fresh.length > 0;
         // 站点给的 pages 是分页数不是条数；列表拉完就用以真实渲染条数为准，
         // 还有下一页时保留入口处的站点计数（articles[].comments）
         if (!C.hasMore) C.total = C.list.length;
         else if (res.total !== null && res.total !== undefined) C.total = res.total;
       }
       renderComments(false);
+      // 自动续拉直到站点没有新评论（或到达安全上限），用户不需要上滑翻页
+      if (C.hasMore && !C.error && C.paged < AUTO_COMMENT_PAGES) {
+        setTimeout(function () {
+          if (C.articleId === articleIdAtStart) loadMore();
+        }, 80);
+      }
       return res;
     });
   }

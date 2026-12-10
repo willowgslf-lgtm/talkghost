@@ -227,7 +227,8 @@ function feedVoteCount(html) {
 
 /** 从动态流 HTML 里判断第 1 张卡片是否已赞。 */
 function feedVoteOn(html) {
-  return /class="tg-topic__vote is-on"/.test(String(html));
+  // v4 FB 卡片：选中态是 .fb-card-actions button.on
+  return /data-action="circle-vote"[^>]*class="on"/.test(String(html));
 }
 
 async function run() {

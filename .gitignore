@@ -49,3 +49,7 @@ Thumbs.db
 push_to_github.py
 
 tts-model-mirror/
+
+# 诊断日志本地落盘（含用户设备信息，绝不入库）
+diag/
+__pycache__/

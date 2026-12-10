@@ -11,8 +11,12 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLDecoder
 import java.security.MessageDigest
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -192,6 +196,7 @@ class Router(
                 "/api/logout" -> handleLogout(sid)
                 "/api/call" -> handleCall(req, sid)
                 "/api/wp" -> handleWp(req, sid)
+                "/api/diag" -> handleDiag(req)
                 else -> Response.errorJson("不支持的接口", 404)
             }
             else -> Response.errorJson("不支持的请求方法", 501)
@@ -810,17 +815,126 @@ class Router(
         return Response.json(out, if (!out.optBoolean("ok") && out.optString("reason") == "auth") 401 else 200)
     }
 
+    private var diagUploads = 0
+
+    private fun sha1Hex(s: String): String =
+        MessageDigest.getInstance("SHA-1").digest(s.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun sha256Hex(s: String): String =
+        MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun hmacSha1(key: String, data: String): String {
+        val mac = Mac.getInstance("HmacSHA1")
+        mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA1"))
+        return mac.doFinal(data.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * POST /api/diag：先原子落 filesDir/diag/<traceId>.json，再 PUT 到 COS 私有目录。
+     * 不要求登录（崩溃场景用户往往登不进），靠回环同源 + 512KB 上限 + 20 次/进程防滥用。
+     * COS 密钥不进包：从 assets/diag-config.json 读（构建时由 CI 注入），缺配置就明确报错，绝不静默当成功。
+     */
+    private fun handleDiag(req: Request): Response {
+        if (req.body.size > 524288) return Response.errorJson("日志超过 512KB", 413)
+        if (diagUploads >= 20) return Response.errorJson("本会话上报次数已达上限", 429)
+        diagUploads += 1
+        val payload = try {
+            JSONObject(String(req.body, Charsets.UTF_8))
+        } catch (e: Exception) {
+            return Response.errorJson("日志格式错误", 400)
+        }
+        if (payload.optInt("schema", 0) != 1) return Response.errorJson("未知日志版本", 400)
+        val trace = payload.optString("traceId", "")
+        if (!Regex("tg31-\\d{14}-\\d{5}-\\w{4,8}").matches(trace)) {
+            return Response.errorJson("traceId 不合法", 400)
+        }
+        val key = "talkghost/diag/$trace.json"
+        val receipt = sha256Hex(key).take(10)
+        val ctx = context ?: return Response.errorJson("原生上下文不可用", 500)
+        val dir = File(ctx.filesDir, "diag")
+        dir.mkdirs()
+        val tmp = File(dir, "$trace.json.tmp")
+        val target = File(dir, "$trace.json")
+        try {
+            FileOutputStream(tmp).use { it.write(req.body) }
+            if (!tmp.renameTo(target)) return Response.errorJson("日志本地落盘失败", 500)
+        } catch (e: Exception) {
+            return Response.errorJson("日志本地落盘失败", 500)
+        }
+
+        val cfg = try {
+            JSONObject(String(ctx.assets.open("diag-config.json").readBytes(), Charsets.UTF_8))
+        } catch (e: Exception) {
+            null
+        }
+        val sid = cfg?.optString("secretId", "") ?: ""
+        val skey = cfg?.optString("secretKey", "") ?: ""
+        if (sid.isEmpty() || skey.isEmpty()) {
+            return Response.json(obj {
+                put("ok", false); put("status", 503)
+                put("message", "日志已本地保存，COS 密钥未配置")
+                put("localSaved", true); put("traceId", trace)
+            }, 503)
+        }
+        return try {
+            val bucket = cfg?.optString("bucket", "willow-1540374946") ?: "willow-1540374946"
+            val region = cfg?.optString("region", "ap-nanjing") ?: "ap-nanjing"
+            val host = "$bucket.cos.$region.myqcloud.com"
+            val path = "/" + key.split("/").joinToString("/") {
+                java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+            }
+            val start = System.currentTimeMillis() / 1000 - 60
+            val end = start + 3600
+            val kt = "$start;$end"
+            val signKey = hmacSha1(skey, kt)
+            val headerList = "host"
+            val headerStr = "host=${java.net.URLEncoder.encode(host, "UTF-8").replace("+", "%20")}"
+            val httpString = "put\n$path\n\n$headerStr\n"
+            val sts = "sha1\n$kt\n${sha1Hex(httpString)}\n"
+            val sig = hmacSha1(signKey, sts)
+            val auth = "q-sign-algorithm=sha1&q-ak=$sid&q-sign-time=$kt&q-key-time=$kt" +
+                "&q-header-list=$headerList&q-url-param-list=&q-signature=$sig"
+            val conn = URL("https://$host$path").openConnection() as HttpURLConnection
+            conn.requestMethod = "PUT"
+            conn.doOutput = true
+            conn.connectTimeout = 20000
+            conn.readTimeout = 20000
+            conn.setRequestProperty("Authorization", auth)
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write(req.body) }
+            val code = conn.responseCode
+            conn.disconnect()
+            if (code !in 200..299) throw IOException("COS HTTP $code")
+            Response.json(obj {
+                put("ok", true); put("status", 200)
+                put("receipt", receipt); put("key", key); put("traceId", trace)
+            })
+        } catch (e: Exception) {
+            Response.json(obj {
+                put("ok", false); put("status", 502)
+                put("message", "日志已本地保存，COS 上传失败：${e.message}".take(160))
+                put("localSaved", true); put("traceId", trace)
+            }, 502)
+        }
+    }
+
     /** POST /api/wp：WP REST 评论通道，GET 仅传查询参数，POST 传表单负载。 */
     private fun handleWp(req: Request, sid: String?): Response {
+        val body = parseBody(req)
+        val path = body.optString("path").trim()
+        val method = body.optString("method", "GET").trim().uppercase(Locale.US)
         val entry = sessions.get(sid)
-            ?: return Response.json(obj {
+        // 分类是公开只读数据，未登录也能列出；其余 WP 通道仍需登录
+        if (entry == null && !(method == "GET" && path in WP_PUBLIC_GET_PATHS)) {
+            return Response.json(obj {
                 put("ok", false)
                 put("status", 401)
                 put("message", "请先登录")
                 put("reason", "auth")
             }, 401)
-        val body = parseBody(req)
-        val path = body.optString("path").trim()
+        }
         if (!WP_COMMENT_PATH_RE.matches(path)) {
             return Response.json(obj {
                 put("ok", false)
@@ -829,16 +943,16 @@ class Router(
                 put("reason", "param")
             }, 400)
         }
-        val method = body.optString("method", "GET").trim().uppercase(Locale.US)
         val payload = body.optJSONObject("body")
+        val token = entry?.token.orEmpty()
         val (status, res) = if (method == "GET") {
             val query = if (payload == null) "" else formEncode(JsonUtil.jsonObjectToMap(payload))
             // requestRemote 仅以 data == null 判定 GET，空 Map 会被错误地转为 POST。
             val target = if (query.isEmpty()) path else "$path?$query"
-            remote.requestRemote(target, null, entry.token)
+            remote.requestRemote(target, null, token)
         } else {
             val data = if (payload == null) emptyMap() else JsonUtil.jsonObjectToMap(payload)
-            remote.requestRemote(path, data, entry.token)
+            remote.requestRemote(path, data, token)
         }
         if (status == 502) {
             return Response.json(obj {
@@ -847,7 +961,7 @@ class Router(
                 put("message", "转发失败")
             }, 502)
         }
-        val reason = classifySiteError(status, res, !entry.token.isNullOrEmpty())
+        val reason = classifySiteError(status, res, token.isNotEmpty())
         if (reason == "auth") {
             return Response.json(obj {
                 put("ok", false)
@@ -1559,7 +1673,9 @@ class Router(
          * 无权访问某条动态时也会返回它们，据此登出会把已登录用户踢下线。
          */
         private val AUTH_CODES = setOf("need_login", "not_logged_in", "login_required", "session_expired")
-        private val WP_COMMENT_PATH_RE = Regex("^wp/v2/comments(/[\\w-]+)?$")
+        private val WP_COMMENT_PATH_RE = Regex("^wp/v2/(comments(/[\\w-]+)?|categories)$")
+        /** 公开只读：未登录也要能列出文章分类，供发帖页「发故事」选择 */
+        private val WP_PUBLIC_GET_PATHS = setOf("wp/v2/categories")
 
         /** 转生码本地缓存字段名（与前端无耦合）。 */
         private const val REBIRTH_PREFS = "tg_rebirth"

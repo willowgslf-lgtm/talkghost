@@ -1,6 +1,6 @@
 {
-  "version": "3.0.19",
-  "versionCode": 30019,
+  "version": "3.1.0",
+  "versionCode": 30100,
   "releasedAt": "2026-12-10",
   "size": 3906937,
   "force": false,
@@ -30,6 +30,6 @@
     "音色面板改为只显示真实可用的音色：离线引擎只显示「小雅（离线）」，不再显示无法使用的假选项，联网后可用更多音色",
     "开屏动画去掉「能听、能点赞、能签到」等宣传文案，只保留应用名与进度条"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.0.19.bin",
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.1.0.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json"
 }

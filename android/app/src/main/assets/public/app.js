@@ -11,22 +11,17 @@
 (function (TG) {
   'use strict';
 
-  const TABS = ['discover', 'library', 'saved', 'me', 'circle'];
-
-  /**
-   * 发帖入口从右下角悬浮按钮改为顶栏动作（三个理由）：
-   *   1. 悬浮按钮在小屏上压住设置项 / 列表行 / 右侧 tab 标签，用户反馈遮挡；
-   *   2. 顶栏 44px 的 tg-iconbtn 已有触控尺寸与统一视觉，不需要额外浮层；
-   *   3. 各 Tab 结构一致，"发帖"始终在右上角同一位置，查找成本更低。
-   * data-action="post-open" 由 js/post.js 的全局委托处理，无需新增绑定。
-   */
-  const POST_ACTION = { icon: 'i-text', action: 'post-open', label: '发帖' };
+  // v4.2：底栏五格 = 发现 / 书库 / 灵异圈 / 发帖 / 我的。
+  // compose 是独立整页，收藏页保留但入口收进「我的 → 站点收藏」。
+  const TABS = ['discover', 'library', 'circle', 'compose', 'me'];
   const TOPBAR = {
-    discover: { mode: 'brand', title: '中国灵异网', actions: [{ icon: 'i-search', action: 'open-search', label: '搜索' }, POST_ACTION] },
-    library: { mode: 'title', title: '书库', actions: [{ icon: 'i-search', action: 'open-search', label: '搜索' }, POST_ACTION] },
-    saved: { mode: 'title', title: '收藏', actions: [POST_ACTION] },
-    me: { mode: 'title', title: '我的', actions: [{ icon: 'i-more', action: 'about', label: '更多' }, POST_ACTION] },
-    circle: { mode: 'title', title: '灵异圈', actions: [{ icon: 'i-send', action: 'circle-post', label: '发动态' }, POST_ACTION] }
+    discover: { mode: 'brand', title: '中国灵异网', actions: [{ icon: 'i-search', action: 'open-search', label: '搜索' }] },
+    library: { mode: 'title', title: '书库', actions: [{ icon: 'i-search', action: 'open-search', label: '搜索' }] },
+    saved: { mode: 'title', title: '收藏', actions: [] },
+    me: { mode: 'title', title: '我的', actions: [{ icon: 'i-more', action: 'about', label: '更多' }] },
+    circle: { mode: 'brand', title: '灵异圈', actions: [{ icon: 'i-search', action: 'open-search', label: '搜索' }] },
+    // 全站唯一的发帖入口的顶栏标题 + 蓝色发布按钮（文案按钮，非图标）
+    compose: { mode: 'title', title: '发帖', actions: [{ text: '发布', action: 'compose-publish', label: '发布' }] }
   };
 
   /** @returns {URLSearchParams|null} */
@@ -56,12 +51,26 @@
    * 切换 Tab（平级，不保留返回栈）。
    * @param {string} tab
    */
+  // saved 不是底栏格，但仍是合法路由（「我的 → 站点收藏」跳进来）。
+  const ROUTES = TABS.concat(['saved']);
+
   function go(tab) {
-    const next = TABS.indexOf(tab) >= 0 ? tab : 'discover';
+    const next = ROUTES.indexOf(tab) >= 0 ? tab : 'discover';
+    const prev = TG.state.get('tab');
+    if (next === 'compose' && prev !== 'compose') TG.state.set({ composeReturn: prev || 'circle' });
     TG.state.set({ tab: next });
     TG.views.mount(next);
+    // 切回灵异圈必须走 update() 的 60 秒静默回源；mount() 只负责首屏/登录引导。
+    // 发帖成功置顶时 prependTopic 会占住节流窗口，不会被这次回源冲掉。
+    if (next === 'circle') TG.views.update('circle');
     TG.ui.tabbar(next);
     TG.ui.topbar(TOPBAR[next]);
+    // 发帖页画布要铺满主滚动区（其余 Tab 沿用 v2 的 16px 底部留白）
+    const appEl = document.getElementById('app');
+    if (appEl) {
+      appEl.classList.toggle('is-compose', next === 'compose');
+      appEl.classList.toggle('is-circle', next === 'circle');
+    }
     const main = document.getElementById('mainScroll');
     if (main) main.scrollTop = 0;
   }
@@ -164,6 +173,7 @@
 
   function boot() {
     TG.ui.init();
+    if (TG.diag && typeof TG.diag.init === 'function') TG.diag.init();
     const missing = TG.boot.missing();
     if (missing.length) {
       fatal(missing);
@@ -183,7 +193,7 @@
     // 能力探测不阻塞首屏，但要尽早发起：播放器等它决定 edge / system
     const probing = TG.env.probe();
     const wantTab = q && q.get('tab');
-    go(TABS.indexOf(wantTab || '') >= 0 ? wantTab : 'discover');
+    go(ROUTES.indexOf(wantTab || '') >= 0 ? wantTab : 'discover');
     syncNotice();
 
     // 开屏：首 Tab 渲染完成后显示日漫风格开屏，进度条进行中自动同步网站信息

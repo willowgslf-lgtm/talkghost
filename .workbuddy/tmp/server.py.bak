@@ -1,0 +1,1542 @@
+"""本机代理服务：静态 App + talkghost.com REST 转发。
+
+用法：
+    python server.py --port 8124
+    python server.py --host 0.0.0.0 --port 8124   # 手机同 Wi-Fi 访问
+
+安全说明：
+- 账号密码只在本次请求中转发给站点，不写入日志、不落盘。
+- 登录成功后 JWT 只保存在本进程内存，服务重启即失效。
+- 会话 ID 通过 HttpOnly Cookie 返回给浏览器。
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from html.parser import HTMLParser
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+try:  # 可选依赖：未安装时服务照常启动，TTS 接口返回 ok:false
+    import edge_tts  # type: ignore
+except Exception:  # noqa: BLE001  # ImportError 及包内导入错误都视为不可用
+    edge_tts = None  # type: ignore
+
+BASE_DIR = Path(__file__).resolve().parent
+SITE = "https://www.talkghost.com"
+REST = SITE + "/wp-json/"
+UA = "Mozilla/5.0 (compatible; TalkGhostLocalClient/1.0)"
+
+# 增量同步回退 HTML 列表页时抓取的分类（与 scripts/fetch_data.py 保持一致）
+SYNC_CATEGORIES = ("lingyishijian", "minjianqitan", "qinshenjingli", "weijiezhimi")
+
+# 无 token 也允许透传的只读接口（设计 §4.7 匿名白名单）
+ANON_ENDPOINTS = frozenset({
+    "getPostVote",
+    "getCommentList",
+    "getNewComments",
+    "getStreamList",
+    # 站点实测匿名可读（2026-12-10），与 Router.kt ANON_ENDPOINTS 对齐
+    "getTopicCommentList",
+    "getTopicList",
+    "getDataByTopicId",
+    "getAllCircleData",
+    "getCircleTopCats",
+})
+
+# 站点用这些文案表达「未登录」，统一归一成 401 auth
+_AUTH_PAT = re.compile(r"请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")
+# 「会话已过期」类文案：站点在 token 过期时回 comment_error +「登录已过期，请重新登录」，
+# 该句不含「请先登录/未登录」，旧 _AUTH_PAT 匹配不到 → 真过期会被误判成 forbidden。
+# 与 _AUTH_PAT 同等参与 auth 文案判定，但**仍只在本次带了 token 时才判 auth**
+# （匿名请求拿到这句话只是站点通用提示，绝不能触发登出）。
+_EXPIRED_PAT = re.compile(
+    r"登录已过期|登录过期|会话已过期|请重新登录|重新登录|登录失效|登录状态.{0,4}失效"
+    r"|token.{0,6}(?:失效|过期|无效)",
+    re.IGNORECASE,
+)
+# 「明确表示会话失效」的站点 code 白名单：只有这些 code 可单独判 auth。
+# 刻意不含 user_error / circle_error / rest_forbidden —— 站点在参数丢失、
+# 无权访问某条动态时也会返回它们，据此登出会把已登录用户踢下线。
+_AUTH_CODES = frozenset({"need_login", "not_logged_in", "login_required", "session_expired"})
+# 这些是业务提示（审核/频率），不能误判成登录问题
+_MODERATED_PAT = re.compile(r"审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
+
+WP_COMMENT_PATH_RE = re.compile(r"^wp/v2/(comments(/[\w-]+)?|categories)$")
+# 文章分类是公开只读数据，未登录也能取；评论等写操作仍需登录
+WP_PUBLIC_GET_PATHS = frozenset({"wp/v2/categories"})
+DIAG_UPLOADS = 0  # 每进程最多 20 次日志上报（防滥用）
+
+UPDATE_DIR = BASE_DIR / "update"
+UPDATE_LOCAL_JSON = UPDATE_DIR / "version.json"
+APK_MIME = "application/vnd.android.package-archive"
+
+# ---- 登录记忆：会话 30 天有效，并落盘到 .cache/sessions.json ----
+SESSION_TTL = 30 * 86400                     # 30 天（秒）
+SESSION_COOKIE_MAX_AGE = 2592000             # 30 天（Cookie Max-Age，与 SESSION_TTL 对齐）
+SESSIONS_FILE = BASE_DIR / ".cache" / "sessions.json"
+
+sessions: dict[str, dict] = {}
+_sessions_lock = threading.Lock()
+
+
+def _session_expires_at(ts: float) -> str:
+    """本地时区的 ISO8601（不带时区后缀），前端直接显示。"""
+    return datetime.fromtimestamp(ts + SESSION_TTL).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def save_sessions() -> None:
+    """原子落盘（写 .tmp 再 os.replace）；任何 IO 异常静默忽略，绝不影响请求。"""
+    tmp = SESSIONS_FILE.with_suffix(".json.tmp")
+    try:
+        SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(sessions, ensure_ascii=False)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp, SESSIONS_FILE)
+    except Exception as exc:  # noqa: BLE001  只读目录 / 隐私模式 / 磁盘满
+        sys.stderr.write(f"[session] 落盘失败（忽略）：{exc}\n")
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def load_sessions() -> int:
+    """启动时装载并丢弃过期项，返回有效条数。"""
+    try:
+        with open(SESSIONS_FILE, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"[session] 读取失败（按空处理）：{exc}\n")
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+    now = time.time()
+    with _sessions_lock:
+        sessions.clear()
+        for sid, item in raw.items():
+            if not isinstance(item, dict) or not item.get("token"):
+                continue
+            ts = item.get("ts")
+            if not isinstance(ts, (int, float)) or now - ts > SESSION_TTL:
+                continue
+            sessions[sid] = {"token": item.get("token"), "user": item.get("user") or {}, "ts": float(ts)}
+        count = len(sessions)
+    if count != len(raw):
+        save_sessions()
+    return count
+
+
+def cleanup_sessions() -> None:
+    """清掉超过 SESSION_TTL 的会话；有变化才落盘。"""
+    now = time.time()
+    with _sessions_lock:
+        expired = [k for k, v in sessions.items() if now - v.get("ts", 0) > SESSION_TTL]
+        for sid in expired:
+            sessions.pop(sid, None)
+    if expired:
+        save_sessions()
+
+
+# ============ TTS（edge-tts 可选依赖，缺失即降级） ============
+
+TTS_MAX_CHARS = 600
+TTS_PRUNE_KEEP = 500
+TTS_SYNTH_TIMEOUT = 15.0      # 单次合成上限（秒）
+TTS_SLOT_TIMEOUT = 5.0        # 拿并发槽位的上限（秒）
+TTS_RATE_MIN = 0.5
+TTS_RATE_MAX = 2.0
+TTS_CACHE_DIR = BASE_DIR / ".cache" / "tts"
+
+# 12 个中文音色（均已实测存在于 edge-tts 7.4.2）
+TTS_VOICES: tuple[dict, ...] = (
+    {"id": "zh-CN-XiaoxiaoNeural", "name": "晓晓", "gender": "女", "tags": ["女声"]},
+    {"id": "zh-CN-XiaoyiNeural", "name": "晓伊", "gender": "女", "tags": ["女声"]},
+    {"id": "zh-CN-YunxiNeural", "name": "云希", "gender": "男", "tags": ["男声"]},
+    {"id": "zh-CN-YunjianNeural", "name": "云间", "gender": "男", "tags": ["男声"]},
+    {"id": "zh-CN-YunxiaNeural", "name": "云夏", "gender": "男", "tags": ["男声"]},
+    {"id": "zh-CN-YunyangNeural", "name": "云扬", "gender": "男", "tags": ["男声"]},
+    {"id": "zh-CN-liaoning-XiaobeiNeural", "name": "小北", "gender": "女", "tags": ["女声", "方言"]},
+    {"id": "zh-CN-shaanxi-XiaoniNeural", "name": "小妮", "gender": "女", "tags": ["女声", "方言"]},
+    {"id": "zh-HK-HiuMaanNeural", "name": "晓曼", "gender": "女", "tags": ["女声", "粤语"]},
+    {"id": "zh-HK-WanLungNeural", "name": "云龙", "gender": "男", "tags": ["男声", "粤语"]},
+    {"id": "zh-TW-HsiaoChenNeural", "name": "晓臻", "gender": "女", "tags": ["女声", "台湾"]},
+    {"id": "zh-TW-YunJheNeural", "name": "云哲", "gender": "男", "tags": ["男声", "台湾"]},
+)
+_TTS_VOICE_IDS = {v["id"] for v in TTS_VOICES}
+_TTS_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+_tts_slots = threading.BoundedSemaphore(2)
+_tts_locks_guard = threading.Lock()
+_tts_key_locks: dict[str, threading.Lock] = {}
+
+
+def tts_available() -> bool:
+    """edge-tts 是否可用（TG_NO_TTS=1 强制视为缺失，供降级验收）。"""
+    if os.environ.get("TG_NO_TTS", "") not in ("", "0"):
+        return False
+    return edge_tts is not None
+
+
+def tts_engine_version() -> str:
+    return str(getattr(edge_tts, "__version__", "") or "")
+
+
+def tts_prune(keep: int = TTS_PRUNE_KEEP) -> int:
+    """按 mtime 保留最新 keep 个缓存文件，返回删除数量。"""
+    try:
+        TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        files = [p for p in TTS_CACHE_DIR.glob("*.mp3") if p.is_file()]
+    except OSError:
+        return 0
+    if len(files) <= keep:
+        return 0
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    removed = 0
+    for old in files[keep:]:
+        try:
+            old.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def tts_cache_count() -> int:
+    try:
+        return sum(1 for _ in TTS_CACHE_DIR.glob("*.mp3"))
+    except OSError:
+        return 0
+
+
+def tts_cache_key(text: str, voice: str, rate: float) -> str:
+    raw = f"{voice}|{rate:.2f}|{text}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()
+
+
+def tts_pct(rate: float) -> str:
+    """语速倍率 → edge-tts 的百分比串（"-25%" / "+0%" / "+50%"）。"""
+    pct = int(round((rate - 1.0) * 100))
+    return f"{pct:+d}%"
+
+
+def _tts_key_lock(key: str) -> threading.Lock:
+    with _tts_locks_guard:
+        lock = _tts_key_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _tts_key_locks[key] = lock
+        return lock
+
+
+async def _tts_synth(text: str, voice: str, pct: str) -> bytes:
+    """调用 edge-tts 合成，返回 mp3 字节；engine 异常向上抛。"""
+    communicate = edge_tts.Communicate(text, voice, rate=pct)
+    buf = bytearray()
+    async for chunk in communicate.stream():
+        if chunk.get("type") == "audio" and chunk.get("data"):
+            buf.extend(chunk["data"])
+    return bytes(buf)
+
+
+def tts_validate(payload: dict) -> tuple[str, str, float] | tuple[None, str, str]:
+    """校验参数。成功返回 (text, voice, rate)，失败返回 (None, reason, message)。"""
+    text = str(payload.get("text", "") if payload else "").strip()
+    voice = str(payload.get("voice", "") if payload else "").strip()
+    raw_rate = payload.get("rate", 1) if payload else 1
+    if not text:
+        return None, "text_empty", "文本不能为空"
+    if len(text) > TTS_MAX_CHARS:
+        return None, "text_too_long", f"文本超过 {TTS_MAX_CHARS} 字上限"
+    if _TTS_CTRL_RE.search(text):
+        return None, "text_control", "文本包含不可见控制字符"
+    if not voice:
+        return None, "voice_missing", "缺少 voice 参数"
+    if voice not in _TTS_VOICE_IDS:
+        return None, "voice_invalid", f"voice 不在白名单（共 {len(TTS_VOICES)} 个）"
+    try:
+        rate = float(raw_rate)
+    except (TypeError, ValueError):
+        return None, "rate_invalid", "rate 必须是数字"
+    if not (TTS_RATE_MIN <= rate <= TTS_RATE_MAX):
+        return None, "rate_range", f"rate 必须在 {TTS_RATE_MIN}–{TTS_RATE_MAX} 之间"
+    return text, voice, rate
+
+
+# 头像字段候选（B2 主题 / WordPress 常见命名，按优先级）
+_AVATAR_KEYS = (
+    "avatar", "avatar_url", "user_avatar", "userAvatar", "avator",
+    "headimg", "head_img", "headimgurl", "face", "face_url", "photo",
+    "user_img", "thumb", "profile_image", "custom_avatar", "b2_avatar",
+    "avatar_small", "avatar_medium", "avatar_full",
+)
+
+
+def _looks_like_url(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    v = value.strip()
+    return v.startswith(("http://", "https://", "//", "/wp-content/", "data:image/"))
+
+
+def find_avatar(node: object, depth: int = 0) -> str:
+    """在 getUserInfo 返回结构中递归探测头像 URL，找不到返回空串。"""
+    if depth > 4:
+        return ""
+    if isinstance(node, dict):
+        # 先按优先级精确匹配
+        for key in _AVATAR_KEYS:
+            if key in node:
+                val = node[key]
+                if _looks_like_url(val):
+                    return str(val).strip()
+                # 值可能是嵌套对象 {'url': ...} / {'src': ...}
+                if isinstance(val, dict):
+                    for sub in ("url", "src", "srcset", "original", "full"):
+                        if _looks_like_url(val.get(sub)):
+                            return str(val[sub]).strip()
+        # 再递归一层子结构
+        for val in node.values():
+            found = find_avatar(val, depth + 1)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for item in node[:10]:
+            found = find_avatar(item, depth + 1)
+            if found:
+                return found
+    return ""
+
+
+# 登录同步的用户资料字段：字符串类（缺失/为 null 时给空串）
+# 每个目标字段支持多组候选键名，覆盖 B2 主题（WordPress）不同版本的字段命名差异。
+# signature（签名）与 desc（简介）分开提取、分开展示。
+_PROFILE_FIELD_CANDIDATES = {
+    # 背景图
+    "cover": ("cover", "cover_image", "user_cover", "background", "bg_image", "user_bg"),
+    # 签名
+    "signature": ("signature", "user_signature", "sign_text"),
+    # 简介
+    "desc": ("desc", "description", "bio", "intro", "user_desc", "user_description",
+             "user_bio", "user_intro"),
+    # 头衔
+    "user_title": ("user_title", "title", "rank_title", "user_rank_title", "group_title"),
+}
+
+
+def _first_str(merged: dict, candidates: tuple) -> str:
+    """从 merged 中按候选键顺序取第一个非空字符串值。"""
+    for key in candidates:
+        val = merged.get(key)
+        if val is not None:
+            s = str(val).strip()
+            if s:
+                return s
+    return ""
+
+
+def _pick_profile_fields(info: object) -> dict:
+    """从 getUserInfo 响应中提取登录展示用资料字段。
+
+    提取 cover（背景图）、desc（简介/签名）、user_title（头衔）、verify（认证状态）、
+    b2zy_badges（认证徽章数组）、lv（等级）。字段可能缺失或为 null/空数组，
+    做空值兼容：字符串给空串，徽章给空数组，verify/lv 原样透传（缺失为 None）。
+
+    结构按 data.user_data 优先、data 层回退的合并方式探测，保证不同 B2 版本的
+    字段位置差异下都能取到值。每个字段支持多组候选键名（见 _PROFILE_FIELD_CANDIDATES），
+    覆盖 B2 主题常见的字段命名变体（signature/description/cover_image 等）。
+    """
+    if not isinstance(info, dict):
+        return {"cover": "", "signature": "", "desc": "", "user_title": "", "verify": None, "b2zy_badges": [], "lv": None}
+    data = info.get("data")
+    merged: dict = {}
+    if isinstance(data, dict):
+        merged.update(data)
+    user_data = merged.get("user_data")
+    if isinstance(user_data, dict):
+        merged.update(user_data)
+    fields: dict = {"cover": "", "signature": "", "desc": "", "user_title": "", "verify": None, "b2zy_badges": [], "lv": None}
+    # 字符串类字段：多候选键
+    for target, candidates in _PROFILE_FIELD_CANDIDATES.items():
+        fields[target] = _first_str(merged, candidates)
+    # 认证状态：多候选键，取第一个非 None
+    for key in ("verify", "verified", "is_verify", "is_verified", "auth_status"):
+        if merged.get(key) is not None:
+            fields["verify"] = merged.get(key)
+            break
+    # 徽章：多候选键
+    for key in ("b2zy_badges", "badges", "user_badges", "user_b2zy_badges"):
+        badges = merged.get(key)
+        if isinstance(badges, list) and badges:
+            fields["b2zy_badges"] = list(badges)
+            break
+    # 等级：多候选键
+    for key in ("lv", "level", "user_level", "user_lv"):
+        if merged.get(key) is not None:
+            fields["lv"] = merged.get(key)
+            break
+    return fields
+
+
+def request_remote(path: str, data: dict | None = None, token: str | None = None, method: str | None = None):
+    """转发到站点 REST API，返回 (status, parsed_body)。无请求体时用 GET，否则 POST。"""
+    url = path if path.startswith("http") else REST + path.lstrip("/")
+    body = None
+    headers = {"User-Agent": UA, "Accept": "application/json"}
+    if data is not None:
+        body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+        method = method or "POST"
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, data=body, headers=headers, method=method or "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, parse_json(raw)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        return e.code, parse_json(raw)
+    except Exception as e:  # noqa: BLE001
+        return 502, {"code": "local_proxy_error", "message": str(e)}
+
+
+def parse_json(raw: str):
+    try:
+        return json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return {"raw": raw[:200000]}
+
+
+def classify_site_error(status: int, payload: object, has_token: bool = True) -> str:
+    """把站点错误归一成 auth / moderated / param / forbidden / ''（唯一判定点）。
+
+    与 `Router.classifySiteError`（Android 本地代理）保持同一套判定，否则桌面/PWA
+    调试通道与 App 的登录语义会不一致。
+
+    auth（会话过期）判定被**刻意收窄**（真机反馈「点个赞就被踢下线」）：
+      - HTTP 401 → 一定是会话失效，判 auth；
+      - 站点 403 / 文案含「请先登录 / 登录已过期 / 请重新登录」→ **只有本次带了 token**
+        才判 auth；匿名请求被要求登录属于正常业务失败，判 forbidden，绝不触发登出；
+      - user_error / circle_error / rest_forbidden 不单独作为 auth 依据。
+    """
+    msg = ""
+    code = ""
+    if isinstance(payload, dict):
+        msg = str(payload.get("message") or payload.get("error") or "")
+        code = str(payload.get("code") or "")
+        inner = payload.get("data")
+        if isinstance(inner, dict):
+            msg = msg or str(inner.get("message") or inner.get("error") or "")
+    text = msg + " " + code
+    authish = bool(_AUTH_PAT.search(msg) or _EXPIRED_PAT.search(msg) or code in _AUTH_CODES)
+    if _MODERATED_PAT.search(text):
+        return "moderated"
+    # comment_error / invitation_error 常带 403，实际是参数/频率问题；
+    # 但文案明确要求（重新）登录时仍走 auth 分支（token 过期就是这个 code）。
+    if code == "comment_error" and not authish:
+        return "param"
+    if code == "invitation_error" and not authish:
+        return "param"
+    if status == 401:
+        return "auth"
+    if authish:
+        return "auth" if has_token else "forbidden"
+    if status == 403:
+        return "forbidden"
+    if status in (400, 422):
+        return "param"
+    return ""
+
+
+def normalize_call_result(status: int, payload: object, has_token: bool = True) -> dict:
+    """`/api/call` 响应归一：站点 b2/v1 正常时直接返回业务体，错误时返回 {code,message}。
+
+    登录类错误统一成 401 + 「请先登录」；业务体原样放进 data（前端只关心 data）。
+    has_token 决定「站点要求登录」是否算会话过期（匿名请求不得触发前端登出）。
+    """
+    body = payload
+    reason = classify_site_error(status, body, has_token)
+    if reason == "auth":
+        return {"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}
+
+    ok = status == 200 and reason != "moderated"
+    if ok and isinstance(body, dict) and body.get("status") not in (None, 0, 200):
+        # 站点用 body.status 表达失败（HTTP 仍是 200）
+        ok = False
+    if ok and isinstance(body, dict) and body.get("errors"):
+        ok = False
+
+    if isinstance(body, dict) and "data" in body:
+        data = body.get("data")
+    else:
+        data = body
+
+    out = {
+        "ok": bool(ok),
+        "status": int(status),
+        "data": data,
+    }
+    if not ok:
+        msg = ""
+        if isinstance(body, dict):
+            msg = str(body.get("message") or body.get("error") or "")
+            inner = body.get("data")
+            if not msg and isinstance(inner, dict):
+                msg = str(inner.get("message") or inner.get("error") or "")
+        # 匿名请求被站点要求登录（reason=forbidden）时，原文「请先登录 / 登录已过期」
+        # 会让已登录用户以为账号掉了；换成中性文案（status / reason 语义不变）。
+        if reason == "forbidden" and msg and (_AUTH_PAT.search(msg) or _EXPIRED_PAT.search(msg)):
+            msg = "操作没有成功，请稍后重试"
+        out["message"] = msg or "请求失败"
+        if reason:
+            out["reason"] = reason
+    return out
+
+
+def load_update_meta() -> dict:
+    """读更新元数据：TG_UPDATE_URL 远端优先，失败回落工程内 update/version.json。"""
+    remote = os.environ.get("TG_UPDATE_URL", "").strip()
+    if remote:
+        try:
+            req = urllib.request.Request(remote, headers={"User-Agent": UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                return data
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"[update] 远端读取失败，回落本地：{exc}\n")
+    try:
+        with open(UPDATE_LOCAL_JSON, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def app_version_payload() -> dict:
+    meta = load_update_meta()
+    apk = UPDATE_DIR / "app.apk"
+    has_apk = apk.is_file()
+    size = int(meta.get("size") or 0)
+    if not size and has_apk:
+        try:
+            size = apk.stat().st_size
+        except OSError:
+            size = 0
+    apk_url = str(meta.get("apkUrl") or "")
+    if not apk_url and has_apk:
+        apk_url = "/update/app.apk"
+    if meta.get("apkUrl") and not has_apk and str(meta.get("apkUrl")).startswith("/"):
+        # 声明的本地相对路径但文件不存在 → 不给 404 链接
+        apk_url = ""
+    changelog = meta.get("changelog")
+    return {
+        "ok": True,
+        "version": str(meta.get("version") or ""),
+        "versionCode": int(meta.get("versionCode") or 0),
+        "releasedAt": str(meta.get("releasedAt") or ""),
+        "size": size,
+        "changelog": changelog if isinstance(changelog, list) else [],
+        "apkUrl": apk_url,
+        "force": bool(meta.get("force")),
+        "minVersion": str(meta.get("minVersion") or ""),
+    }
+
+
+# ============ 在线增量同步（公开接口，无需登录） ============
+
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def strip_tags(s: object) -> str:
+    return re.sub(r"\s+", " ", _TAG_RE.sub(" ", str(s or ""))).strip()
+
+
+def http_get(url: str, timeout: int = 25) -> tuple[int, str]:
+    """GET 一个页面，返回 (status, text)。"""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="replace")
+    except Exception as e:  # noqa: BLE001
+        return 502, str(e)
+
+
+def _classes(attrs) -> set:
+    return set(dict(attrs).get("class", "").split())
+
+
+class _ListPageParser(HTMLParser):
+    """解析 B2 主题列表页（li.post-list-item），HTML 回退路径使用（stdlib 无 bs4）。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.items: list[dict] = []
+        self._cur: dict | None = None
+        self._li_depth = 0
+        self._target: str | None = None
+        self._region_depth = 0
+        self._buf: list[str] = []
+        self._skip = 0
+        self._in_h2 = False
+
+    def _flush(self, field: str) -> None:
+        text = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+        cur = self._cur
+        if cur is None:
+            self._target = None
+            self._buf = []
+            return
+        if field == "title":
+            cur["title"] = text
+        elif field == "excerpt":
+            cur["excerpt"] = text
+        elif field == "comments":
+            cur["comments"] = text
+        elif field == "cat":
+            if text and text not in cur["cats"]:
+                cur["cats"].append(text)
+        self._target = None
+        self._buf = []
+
+    def handle_starttag(self, tag, attrs):
+        if self._skip:
+            if tag in ("script", "style"):
+                self._skip += 1
+            return
+        if self._target and tag not in ("img", "br", "input", "meta", "hr", "source", "link", "wbr"):
+            self._region_depth += 1
+        if tag == "li" and "post-list-item" in _classes(attrs):
+            self._cur = {"id": "", "title": "", "url": "", "date": "", "image": "", "comments": "", "excerpt": "", "cats": []}
+            self._li_depth = 1
+            return
+        if self._cur is None:
+            return
+        if tag == "li":
+            self._li_depth += 1
+            return
+        if tag in ("script", "style"):
+            self._skip = 1
+            return
+        d = dict(attrs)
+        if tag == "img":
+            src = d.get("data-srcset") or d.get("data-src") or ""
+            if src and not self._cur["image"]:
+                src = src.split(" ")[0]
+                if "default-img" not in src:
+                    self._cur["image"] = src
+            return
+        if tag == "time" and d.get("datetime"):
+            if not self._cur["date"]:
+                self._cur["date"] = d["datetime"]
+            return
+        if tag == "h2":
+            self._in_h2 = True
+            return
+        if tag == "a":
+            href = d.get("href", "")
+            if self._in_h2 and href and re.search(r"/\d+\.html$", href):
+                self._cur["url"] = href
+                m = re.search(r"/(\d+)\.html", href)
+                if m:
+                    self._cur["id"] = m.group(1)
+                self._target = "title"
+                self._region_depth = 1
+                self._buf = []
+                return
+            if "post-list-cat-item" in _classes(attrs):
+                self._target = "cat"
+                self._region_depth = 1
+                self._buf = []
+            return
+        if "post-excerpt" in _classes(attrs):
+            self._target = "excerpt"
+            self._region_depth = 1
+            self._buf = []
+            return
+        if "post-list-meta-comment" in _classes(attrs):
+            self._target = "comments"
+            self._region_depth = 1
+            self._buf = []
+            return
+
+    def handle_endtag(self, tag):
+        if self._skip:
+            if tag in ("script", "style"):
+                self._skip -= 1
+            return
+        if self._target:
+            if tag not in ("img", "br", "input", "meta", "hr", "source", "link", "wbr"):
+                self._region_depth -= 1
+            if self._region_depth <= 0:
+                self._flush(self._target)
+        if tag == "li" and self._cur is not None:
+            self._li_depth -= 1
+            if self._li_depth <= 0:
+                self._cur["categories"] = self._cur.pop("cats", [])
+                if self._cur["id"]:
+                    self.items.append(self._cur)
+                self._cur = None
+        if tag == "h2":
+            self._in_h2 = False
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        if self._target:
+            self._buf.append(data)
+
+
+class _ArticleParser(HTMLParser):
+    """解析详情页：h1 标题 / time 日期 / .entry-content 正文配图 / B2 作者区域。"""
+
+    SKIP_TAGS = {"script", "style", "audio", "video", "iframe", "noscript"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.date = ""
+        self.paragraphs: list[str] = []
+        self.images: list[str] = []
+        self.author = {"author": "", "author_id": "", "author_avatar": "", "author_url": "", "author_bio": ""}
+        self._target: str | None = None
+        self._buf: list[str] = []
+        self._skip = 0
+        self._in_entry = False
+        self._entry_depth = 0
+        self._in_author = False
+        self._author_depth = 0
+
+    def _collect(self) -> str:
+        return re.sub(r"\s+", " ", "".join(self._buf)).strip()
+
+    def handle_starttag(self, tag, attrs):
+        d = dict(attrs)
+        cls = _classes(attrs)
+        if self._skip:
+            if tag in self.SKIP_TAGS:
+                self._skip += 1
+            return
+        if tag in self.SKIP_TAGS:
+            self._skip = 1
+            return
+        # 作者区域（B2 Pro 主题：.post-user-info / .post-meta-left；
+        # 旧主题：.post-author / .b2-author-box / .author-box）
+        if tag == "div" and (cls & {"post-user-info", "post-meta-left", "post-author", "b2-author-box", "author-box"}):
+            self._in_author = True
+            self._author_depth = 1
+            return
+        if self._in_author:
+            if tag == "div":
+                self._author_depth += 1
+                return
+            if tag == "img":
+                src = d.get("data-src") or d.get("src") or ""
+                if src and not self.author["author_avatar"]:
+                    if src.startswith("//"):
+                        src = "https:" + src
+                    if "default-avatar" not in src:
+                        self.author["author_avatar"] = src
+                return
+            if tag == "a":
+                href = d.get("href", "")
+                if href:
+                    self.author["author_url"] = href
+                    m = re.search(r"/(?:users|author)/([^/?#]+)", href)
+                    if m:
+                        self.author["author_id"] = m.group(1)
+                if not self.author["author"]:
+                    self._target = "author_name"
+                    self._buf = []
+                return
+            if tag == "b" and not self.author["author"]:
+                # B2 Pro：作者名在 .post-user-name 内的 <b>
+                self._target = "author_name"
+                self._buf = []
+                return
+            if tag == "div" and (cls & {"b2-author-desc", "author-bio", "author-desc"}):
+                self._target = "author_bio"
+                self._buf = []
+                return
+        # 标题 / 日期
+        if tag == "h1" and not self._in_entry:
+            self._target = "title"
+            self._buf = []
+            return
+        if tag == "time" and d.get("datetime") and not self.date:
+            self.date = d["datetime"]
+            return
+        # 正文区域
+        if tag == "div" and "entry-content" in cls:
+            self._in_entry = True
+            self._entry_depth = 1
+            return
+        if self._in_entry:
+            if tag == "div":
+                self._entry_depth += 1
+                return
+            if tag == "img":
+                src = d.get("data-src") or d.get("src") or ""
+                if src and "default-img" not in src and src.startswith("http"):
+                    if src not in self.images:
+                        self.images.append(src)
+                return
+            if tag in ("p", "h2", "h3", "li", "blockquote"):
+                self._target = tag
+                self._buf = []
+                return
+
+    def handle_endtag(self, tag):
+        if self._skip:
+            if tag in self.SKIP_TAGS:
+                self._skip -= 1
+            return
+        if self._target:
+            if self._target == "author_name":
+                text = self._collect()
+                if text and not self.author["author"]:
+                    self.author["author"] = text
+            elif self._target == "author_bio":
+                text = self._collect()
+                if text:
+                    self.author["author_bio"] = text
+            elif self._target == "title":
+                text = self._collect()
+                if text:
+                    self.title = text
+            else:
+                text = self._collect()
+                if text:
+                    self.paragraphs.append(text)
+            self._target = None
+            self._buf = []
+        if tag == "div" and self._in_entry:
+            self._entry_depth -= 1
+            if self._entry_depth <= 0:
+                self._in_entry = False
+        if tag == "div" and self._in_author:
+            self._author_depth -= 1
+            if self._author_depth <= 0:
+                self._in_author = False
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        if self._target:
+            self._buf.append(data)
+
+
+def fetch_wp_users() -> dict[str, dict]:
+    """WP REST 拉取用户表。
+
+    索引键同时包含数字 id 与 B2 用户页 /users/<key>（或 /author/<key>）的后缀，
+    便于同步时用任意一种标识查作者资料。分页拉取，最多 300 人。
+    """
+    out: dict[str, dict] = {}
+    for page in (1, 2, 3):
+        status, data = request_remote(f"wp/v2/users?per_page=100&page={page}")
+        if status != 200 or not isinstance(data, list) or not data:
+            break
+        for u in data:
+            if not isinstance(u, dict) or not u.get("id"):
+                continue
+            avatar = ""
+            for arr in (u.get("avatar_urls") or {}).values():
+                if isinstance(arr, str) and arr and "default-avatar" not in arr:
+                    avatar = arr
+                    break
+            info = {
+                "name": u.get("name") or u.get("slug") or "",
+                "avatar": avatar,
+                "bio": u.get("description") or "",
+                "author_url": u.get("link") or "",
+                "wp_id": str(u.get("id")),
+            }
+            out[str(u.get("id"))] = info
+            m = re.search(r"/(?:users|author)/([^/?#]+)$", info["author_url"])
+            if m:
+                out[m.group(1)] = info
+    return out
+
+
+def fetch_author_rest(key: str) -> dict | None:
+    """按 key（WP 数字 id 或 B2 用户页后缀）查作者资料。"""
+    users = fetch_wp_users()
+    info = users.get(key)
+    if not info:
+        return None
+    return {
+        "author": info["name"],
+        "author_id": info["wp_id"] if key.isdigit() else key,
+        "author_avatar": info["avatar"],
+        "author_url": info["author_url"],
+        "author_bio": info["bio"],
+        "wp_id": info["wp_id"],
+    }
+
+
+def fetch_wp_categories() -> dict[str, str]:
+    status, data = request_remote("wp/v2/categories?per_page=100")
+    out: dict[str, str] = {}
+    if status == 200 and isinstance(data, list):
+        for c in data:
+            if isinstance(c, dict) and c.get("id"):
+                out[str(c.get("id"))] = c.get("name") or ""
+    return out
+
+
+def normalize_wp_post(raw: dict, users: dict, cats: dict) -> dict:
+    author_id = str(raw.get("author", "") or "")
+    u = users.get(author_id, {})
+    cat_names = [cats[str(c)] for c in (raw.get("categories") or []) if str(c) in cats]
+    return {
+        "id": str(raw.get("id", "")),
+        "title": strip_tags((raw.get("title") or {}).get("rendered", "")),
+        "url": raw.get("link", "") or "",
+        "date": raw.get("date", "") or "",
+        "excerpt": strip_tags((raw.get("excerpt") or {}).get("rendered", "")),
+        "categories": cat_names,
+        "comments": "",
+        "image": "",
+        "author": u.get("name", ""),
+        "author_id": author_id,
+        "author_avatar": u.get("avatar", ""),
+        "author_url": u.get("author_url", ""),
+        "author_bio": u.get("bio", ""),
+        "paragraphs": [],
+        "images": [],
+    }
+
+
+def do_sync(after: str, limit: int) -> tuple[str, list[dict]]:
+    """增量拉取文章列表（时间倒序）。优先 WP REST，失败回退 HTML 列表页解析。"""
+    mode = "rest"
+    posts: list[dict] = []
+    params = {"per_page": str(limit), "orderby": "date", "order": "desc"}
+    if after:
+        # WP REST 的 after 接受 ISO8601；本地格式为 "YYYY-MM-DD HH:MM:SS"
+        params["after"] = after.replace(" ", "T")
+    status, data = request_remote("wp/v2/posts?" + urllib.parse.urlencode(params))
+    if status == 200 and isinstance(data, list):
+        users = {}
+        cats = {}
+        try:
+            users = fetch_wp_users()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cats = fetch_wp_categories()
+        except Exception:  # noqa: BLE001
+            pass
+        for raw in data:
+            if isinstance(raw, dict) and raw.get("id"):
+                posts.append(normalize_wp_post(raw, users, cats))
+    else:
+        mode = "html"
+        for slug in SYNC_CATEGORIES:
+            status, html = http_get(SITE + "/" + slug)
+            if status != 200 or not html:
+                continue
+            parser = _ListPageParser()
+            parser.feed(html)
+            for item in parser.items:
+                # 与 WP REST 路径保持字段契约一致（作者字段留空，App 显示占位）
+                item.update({"author": "", "author_id": "", "author_avatar": "", "author_url": "", "author_bio": "", "paragraphs": [], "images": []})
+                posts.append(item)
+            if len(posts) >= limit * 4:
+                break
+        if after:
+            posts = [p for p in posts if p["date"] and p["date"] >= after]
+        posts.sort(key=lambda p: p["date"], reverse=True)
+    seen: set[str] = set()
+    out: list[dict] = []
+    for p in posts:
+        if not p["id"] or p["id"] in seen:
+            continue
+        seen.add(p["id"])
+        out.append(p)
+        if len(out) >= limit:
+            break
+    return mode, out
+
+
+def fetch_author_rest(key: str) -> dict | None:
+    """WP REST 拉取作者资料；key 可为数字 id 或昵称/slug。"""
+    if key.isdigit():
+        status, data = request_remote("wp/v2/users/" + key)
+        if status != 200 or not isinstance(data, dict):
+            return None
+    else:
+        status, data = request_remote("wp/v2/users?search=" + urllib.parse.quote(key) + "&per_page=5")
+        if status != 200 or not isinstance(data, list) or not data:
+            return None
+        data = data[0]
+    avatar = ""
+    for arr in (data.get("avatar_urls") or {}).values():
+        if isinstance(arr, str) and arr:
+            avatar = arr
+            break
+    nice = data.get("nicename") or data.get("slug") or key
+    return {
+        "author": data.get("name") or nice,
+        "author_id": str(data.get("id", "")),
+        "author_avatar": avatar,
+        "author_url": SITE + "/author/" + str(nice),
+        "author_bio": data.get("description") or "",
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        # 不打印请求体，避免泄露密码
+        sys.stderr.write("[proxy] " + (fmt % args) + "\n")
+
+    # ---------- helpers ----------
+    def send_json(self, obj, status: int = 200, extra_headers: dict | None = None) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def send_file(self, rel: str) -> None:
+        rel = rel.lstrip("/") or "index.html"
+        target = (BASE_DIR / rel).resolve()
+        if not str(target).startswith(str(BASE_DIR.resolve())) or not target.is_file():
+            self.send_error(404, "Not found")
+            return
+        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        if target.suffix.lower() == ".apk":
+            # Android 直接下载安装包必须给这个 MIME，否则浏览器会当成未知文件
+            ctype = APK_MIME
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype += "; charset=utf-8"
+        raw = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def read_body(self) -> dict:
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return {}
+        ctype = self.headers.get("Content-Type", "")
+        if "application/json" in ctype:
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                return {}
+        try:
+            return {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode("utf-8")).items()}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    # ---------- TTS ----------
+    def send_mp3(self, audio: bytes, key: str, cache_state: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Length", str(len(audio)))
+        self.send_header("X-TTS-Key", key)
+        self.send_header("X-TTS-Cache", cache_state)
+        self.send_header("Cache-Control", "public, max-age=604800, immutable")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(audio)
+        self.close_connection = True
+
+    def send_tts_error(self, status: int, reason: str, message: str) -> None:
+        self.send_json(
+            {"ok": False, "status": status, "message": message, "reason": reason},
+            status,
+            {"Connection": "close"},
+        )
+        self.close_connection = True
+
+    def handle_tts_status(self) -> None:
+        if not tts_available():
+            self.send_json({
+                "ok": False,
+                "engine": None,
+                "reason": "edge_tts_missing",
+                "message": "本机未安装 edge-tts，已降级为系统语音",
+            })
+            return
+        self.send_json({
+            "ok": True,
+            "engine": "edge-tts",
+            "version": tts_engine_version(),
+            "maxChars": TTS_MAX_CHARS,
+            "cached": tts_cache_count(),
+            "voices": [dict(v) for v in TTS_VOICES],
+        })
+
+    def handle_tts(self, payload: dict) -> None:
+        """POST/GET 共用的合成入口：校验 → 磁盘缓存 → 并发限制 → 合成 → 落盘。"""
+        if not tts_available():
+            self.send_tts_error(503, "edge_tts_missing", "本机未安装 edge-tts")
+            return
+        checked = tts_validate(payload)
+        text, voice, rate = checked[0], checked[1], checked[2]
+        if text is None:
+            self.send_tts_error(400, str(voice), str(rate))
+            return
+
+        key = tts_cache_key(str(text), str(voice), float(rate))
+        cached_path = TTS_CACHE_DIR / f"{key}.mp3"
+        try:
+            if cached_path.is_file() and cached_path.stat().st_size > 0:
+                self.send_mp3(cached_path.read_bytes(), key, "hit")
+                return
+        except OSError:
+            pass
+
+        acquired = _tts_slots.acquire(timeout=TTS_SLOT_TIMEOUT)
+        if not acquired:
+            self.send_tts_error(503, "busy", "语音合成排队超时，请重试")
+            return
+        try:
+            with _tts_key_lock(key):
+                # 双重检查：等锁期间可能已被同键请求合成并落盘
+                try:
+                    if cached_path.is_file() and cached_path.stat().st_size > 0:
+                        self.send_mp3(cached_path.read_bytes(), key, "hit")
+                        return
+                except OSError:
+                    pass
+                try:
+                    audio = asyncio.run(
+                        asyncio.wait_for(
+                            _tts_synth(str(text), str(voice), tts_pct(float(rate))),
+                            timeout=TTS_SYNTH_TIMEOUT,
+                        )
+                    )
+                except asyncio.TimeoutError:
+                    self.send_tts_error(504, "timeout", "语音合成超时，请重试")
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    sys.stderr.write(f"[tts] synth failed: {exc}\n")
+                    self.send_tts_error(500, "engine", "语音合成失败，请重试")
+                    return
+                if not audio:
+                    self.send_tts_error(500, "engine", "语音合成返回空音频")
+                    return
+                try:
+                    TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                    cached_path.write_bytes(audio)
+                except OSError:
+                    pass
+                self.send_mp3(audio, key, "miss")
+        finally:
+            _tts_slots.release()
+
+    def session_id(self) -> str | None:
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except Exception:  # noqa: BLE001
+            return None
+        morsel = cookie.get("tg_session")
+        return morsel.value if morsel else None
+
+    def token(self) -> str | None:
+        cleanup_sessions()
+        sid = self.session_id()
+        return sessions.get(sid, {}).get("token") if sid else None
+
+    # ---------- routes ----------
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/api/status":
+            token = self.token()
+            entry = sessions.get(self.session_id() or "", {}) if token else {}
+            out = {"ok": bool(token), "user": entry.get("user") or None}
+            if token and entry.get("ts"):
+                out["expiresAt"] = _session_expires_at(float(entry["ts"]))
+            self.send_json(out)
+            return
+        if path == "/api/tts/status":
+            self.handle_tts_status()
+            return
+        if path == "/api/tts":
+            # 兼容 shim：仅用于冒烟测试，前端统一走 POST
+            qs = urllib.parse.parse_qs(parsed.query)
+            self.handle_tts({
+                "text": (qs.get("text") or [""])[0],
+                "voice": (qs.get("voice") or [""])[0],
+                "rate": (qs.get("rate") or ["1"])[0],
+            })
+            return
+        if path == "/api/app/version":
+            self.send_json(app_version_payload())
+            return
+        if path == "/api/sync":
+            qs = urllib.parse.parse_qs(parsed.query)
+            after = (qs.get("after") or [""])[0].strip()
+            try:
+                limit = int((qs.get("limit") or ["20"])[0])
+            except ValueError:
+                limit = 20
+            limit = max(1, min(50, limit))
+            mode, posts = do_sync(after, limit)
+            self.send_json({
+                "ok": True,
+                "mode": mode,
+                "updatedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "count": len(posts),
+                "posts": posts,
+            })
+            return
+        m = re.fullmatch(r"/api/article/(\d+)", path)
+        if m:
+            article_id = m.group(1)
+            status, html = http_get(f"{SITE}/{article_id}.html")
+            if status != 200 or not html:
+                self.send_json({"ok": False, "message": "文章抓取失败，请稍后重试"}, 502)
+                return
+            p = _ArticleParser()
+            p.feed(html)
+            self.send_json({"ok": True, "article": {
+                "id": article_id,
+                "title": p.title,
+                "url": f"{SITE}/{article_id}.html",
+                "date": p.date,
+                "paragraphs": p.paragraphs[:400],
+                "images": list(dict.fromkeys(p.images))[:12],
+                **p.author,
+            }})
+            return
+        m = re.fullmatch(r"/api/author/([\w\-]+)", path)
+        if m:
+            key = m.group(1)
+            author = fetch_author_rest(key)
+            posts: list[dict] = []
+            if author:
+                wp_id = author.get("wp_id", "")
+                if wp_id:
+                    status, data = request_remote(
+                        "wp/v2/posts?author=" + urllib.parse.quote(wp_id)
+                        + "&per_page=20&orderby=date&order=desc"
+                    )
+                    if status == 200 and isinstance(data, list):
+                        users = fetch_wp_users()
+                        cats = fetch_wp_categories()
+                        for raw in data:
+                            if isinstance(raw, dict) and raw.get("id"):
+                                posts.append(normalize_wp_post(raw, users, cats))
+                # WP REST 拿不到 B2 自定义头像：用其最新文章的详情页补真实头像
+                if not author["author_avatar"] and posts:
+                    status, html = http_get(posts[0]["url"])
+                    if status == 200 and html:
+                        ap = _ArticleParser()
+                        ap.feed(html)
+                        if ap.author["author_avatar"]:
+                            author["author_avatar"] = ap.author["author_avatar"]
+                        if not author["author"] and ap.author["author"]:
+                            author["author"] = ap.author["author"]
+            else:
+                # 回退：抓取 B2 用户页的静态部分（og:title 名称、.user-bio 简介）
+                status, html = http_get(SITE + "/users/" + urllib.parse.quote(key))
+                if status != 200 or not html:
+                    self.send_json({"ok": False, "message": "未找到该作者"}, 404)
+                    return
+                name = ""
+                mtitle = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+                if mtitle:
+                    name = mtitle.group(1).replace("的基本信息", "").replace(" _ 中国灵异网", "").strip()
+                bio = ""
+                mbio = re.search(r'<p class="user-bio"[^>]*>([\s\S]{0,2000}?)</p>', html)
+                if mbio:
+                    bio = strip_tags(mbio.group(1))
+                author = {
+                    "author": name or key,
+                    "author_id": key,
+                    "author_avatar": "",
+                    "author_url": SITE + "/users/" + urllib.parse.quote(key),
+                    "author_bio": bio,
+                    "wp_id": "",
+                }
+            self.send_json({"ok": True, "author": author, "posts": posts[:50]})
+            return
+        if path.startswith("/api/"):
+            self.send_json({"ok": False, "message": "不支持的 GET 接口"}, 404)
+            return
+        self.send_file(path)
+
+    def handle_diag(self) -> None:
+        """诊断日志：本地原子落盘 → COS 私有 talkghost/diag/<traceId>.json → 回执短哈希。
+        不要求登录（崩的用户往往登不进），只依赖回环同源 + 512KB 上限 + 20 次/进程。"""
+        global DIAG_UPLOADS
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length > 524288:
+            self.send_json({"ok": False, "status": 413, "message": "日志超过 512KB"}, 413)
+            return
+        if DIAG_UPLOADS >= 20:
+            self.send_json({"ok": False, "status": 429, "message": "本会话上报次数已达上限"}, 429)
+            return
+        DIAG_UPLOADS += 1
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            self.send_json({"ok": False, "status": 400, "message": "日志格式错误"}, 400)
+            return
+        if not isinstance(payload, dict) or payload.get("schema") != 1:
+            self.send_json({"ok": False, "status": 400, "message": "未知日志版本"}, 400)
+            return
+        trace = str(payload.get("traceId") or "")
+        if not re.fullmatch(r"tg31-\d{14}-\d{5}-\w{4,8}", trace):
+            self.send_json({"ok": False, "status": 400, "message": "traceId 不合法"}, 400)
+            return
+        key = f"talkghost/diag/{trace}.json"
+        receipt = hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+        diag_dir = BASE_DIR / "diag"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        target = diag_dir / f"{trace}.json"
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, target)
+
+        sid = os.environ.get("COS_SID", "")
+        skey = os.environ.get("COS_SKEY", "")
+        if not (sid and skey):
+            self.send_json({
+                "ok": False, "status": 503, "message": "日志已本地保存，COS 密钥未配置",
+                "localSaved": True, "traceId": trace
+            }, 503)
+            return
+        try:
+            sys.path.insert(0, str(BASE_DIR / "scripts"))
+            from cos_upload import sign  # type: ignore
+            info = sign("put", key, "application/json")
+            req = urllib.request.Request(info["url"], method="PUT", data=raw)
+            req.add_header("Authorization", info["authorization"])
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Content-Length", str(len(raw)))
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                if resp.status // 100 != 2:
+                    raise RuntimeError(f"COS HTTP {resp.status}")
+        except Exception as exc:  # noqa: BLE001
+            self.send_json({
+                "ok": False, "status": 502, "message": "日志已本地保存，COS 上传失败：" + str(exc)[:120],
+                "localSaved": True, "traceId": trace
+            }, 502)
+            return
+        self.send_json({"ok": True, "status": 200, "receipt": receipt, "key": key, "traceId": trace})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/api/diag":
+            self.handle_diag()
+            return
+        body = self.read_body()
+
+        if path == "/api/tts":
+            self.handle_tts(body if isinstance(body, dict) else {})
+            return
+
+        if path == "/api/login":
+            username = str(body.get("username", "")).strip()
+            password = str(body.get("password", ""))
+            if not username or not password:
+                self.send_json({"ok": False, "message": "请输入账号和密码"}, 400)
+                return
+            status, res = request_remote("jwt-auth/v1/token", {"username": username, "password": password})
+            token = res.get("token") if isinstance(res, dict) else None
+            if status == 200 and token:
+                sid = secrets.token_urlsafe(24)
+                user = {
+                    "id": res.get("user_id") or res.get("user_nicename") or "",
+                    "name": res.get("user_display_name") or username,
+                    "email": res.get("user_email") or "",
+                    "avatar": "",
+                    # 用户资料展示字段（网页版与 APK 版字段对齐，缺失时给空值）
+                    "cover": "",
+                    "signature": "",
+                    "desc": "",
+                    "user_title": "",
+                    "verify": None,
+                    "b2zy_badges": [],
+                    "lv": None,
+                }
+                # 登录成功后拉取用户资料以同步头像与资料字段（失败不影响登录）
+                _, info = request_remote("b2/v1/getUserInfo", {}, token)
+                if isinstance(info, dict):
+                    data = info.get("data")
+                    avatar = find_avatar(info) or find_avatar(data)
+                    if avatar:
+                        user["avatar"] = avatar
+                    # 顺便补全昵称/邮箱（资料里通常更准确）
+                    ud = data.get("user_data") if isinstance(data, dict) else None
+                    if isinstance(ud, dict):
+                        user["name"] = (
+                            ud.get("display_name") or ud.get("nickname")
+                            or ud.get("user_nicename") or user["name"]
+                        )
+                        user["email"] = ud.get("user_email") or user["email"]
+                    # 同步背景图/简介/头衔/认证状态/徽章/等级（空值兼容）
+                    user.update(_pick_profile_fields(info))
+                ts = time.time()
+                sessions[sid] = {"token": token, "user": user, "ts": ts}
+                save_sessions()
+                expires = time.strftime("%a, %d-%b-%Y %H:%M:%S GMT", time.gmtime(ts + SESSION_TTL))
+                self.send_json(
+                    {"ok": True, "user": user, "expiresAt": _session_expires_at(ts)},
+                    200,
+                    {"Set-Cookie": (
+                        f"tg_session={sid}; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE}; "
+                        f"Expires={expires}; HttpOnly; SameSite=Lax"
+                    )},
+                )
+            else:
+                msg = res.get("message", "登录失败") if isinstance(res, dict) else "登录失败"
+                self.send_json({"ok": False, "message": msg}, status if 400 <= status < 500 else 401)
+            return
+
+        if path == "/api/avatar":
+            token = self.token()
+            if not token:
+                self.send_json({"ok": False, "message": "请先登录"}, 401)
+                return
+            sid = self.session_id()
+            _, info = request_remote("b2/v1/getUserInfo", {}, token)
+            avatar = ""
+            if isinstance(info, dict):
+                data = info.get("data")
+                avatar = find_avatar(info) or find_avatar(data)
+            if sid and avatar:
+                sessions[sid]["user"]["avatar"] = avatar
+            self.send_json({"ok": bool(avatar), "avatar": avatar}, 200)
+            return
+
+        if path == "/api/logout":
+            sid = self.session_id()
+            if sid:
+                sessions.pop(sid, None)
+                save_sessions()
+            self.send_json({"ok": True}, 200, {"Set-Cookie": "tg_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
+            return
+
+        if path == "/api/call":
+            token = self.token()
+            endpoint = str(body.pop("endpoint", "")).strip()
+            if not endpoint or not all(c.isalnum() or c in "_/-" for c in endpoint):
+                self.send_json({"ok": False, "status": 400, "message": "接口名不合法", "reason": "param"}, 400)
+                return
+            # 匿名白名单：只读接口无 token 也放行（设计 §4.7）
+            if not token and endpoint not in ANON_ENDPOINTS:
+                self.send_json({"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}, 401)
+                return
+            status, res = request_remote("b2/v1/" + endpoint, body, token)
+            # has_token：本次是否真的带了登录令牌。匿名请求被站点要求登录只是业务失败，
+            # 判成 auth 会让前端广播 tg:auth-lost → 静默登出（与 Router.kt 同一套语义）。
+            out = normalize_call_result(status, res, bool(token))
+            self.send_json(out, 200 if out["ok"] else (401 if out.get("reason") == "auth" else 200))
+            return
+
+        if path == "/api/wp":
+            wp_path = str(body.get("path", "") or "").strip()
+            wp_method = str(body.get("method", "GET") or "GET").upper()
+            token = self.token()
+            # 分类是公开只读接口，未登录也要能列出，供发帖页「发故事」选分类
+            if not token and not (wp_method == "GET" and wp_path in WP_PUBLIC_GET_PATHS):
+                self.send_json({"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}, 401)
+                return
+            if not WP_COMMENT_PATH_RE.match(wp_path):
+                self.send_json({"ok": False, "status": 400, "message": "接口路径不合法", "reason": "param"}, 400)
+                return
+            method = wp_method
+            payload = body.get("body") if isinstance(body.get("body"), dict) else None
+            if method == "GET":
+                query = urllib.parse.urlencode(payload or {})
+                status, res = request_remote(wp_path + ("?" + query if query else ""), None, token, "GET")
+            else:
+                status, res = request_remote(wp_path, payload or {}, token, "POST")
+            if status == 502:
+                self.send_json({"ok": False, "status": 502, "message": "转发失败"}, 502)
+                return
+            reason = classify_site_error(status, res, bool(token))
+            if reason == "auth":
+                self.send_json({"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}, 401)
+                return
+            msg = ""
+            if isinstance(res, dict):
+                msg = str(res.get("message") or res.get("error") or "")
+            self.send_json({
+                "ok": 200 <= status < 300,
+                "status": status,
+                "data": res,
+                "message": msg,
+            })
+            return
+
+        self.send_json({"ok": False, "status": 404, "message": "不支持的接口"}, 404)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8124)
+    args = ap.parse_args()
+    try:
+        TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        removed = tts_prune(TTS_PRUNE_KEEP)
+    except OSError:
+        removed = 0
+    restored = load_sessions()
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"TalkGhost 本地代理已启动: http://{args.host}:{args.port}")
+    print(f"TTS: {'可用（edge-tts ' + tts_engine_version() + '）' if tts_available() else '不可用 → 前端降级系统语音'}")
+    print(f"登录记忆：{SESSION_TTL // 86400} 天；已恢复 {restored} 条会话（{SESSIONS_FILE.name}）")
+    if removed:
+        print(f"TTS 缓存已清理 {removed} 个旧文件")
+    print("按 Ctrl+C 停止")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

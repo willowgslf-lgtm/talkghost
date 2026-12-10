@@ -14,7 +14,7 @@
   const icon = U.icon;
   const ui = TG.ui;
 
-  const mounted = { discover: false, library: false, saved: false, me: false, circle: false };
+  const mounted = { discover: false, library: false, saved: false, me: false, circle: false, compose: false };
   const BATCH = 20;
   /** 首屏榜单只渲染 Top 5（同屏可见 F+R+C 三种密度），展开后给完整 10 条。 */
   const REDUCE = typeof window.matchMedia === 'function' &&
@@ -517,6 +517,14 @@
     if (tab === 'circle') {
       TG.circle.mount(root);
       mounted.circle = true;
+      activate(tab);
+      return;
+    }
+    // 发帖整页：每次进入都重新挂载，保证回到页面时标题/正文是上次草稿状态
+    // （草稿由 compose.js 自己保存在 state 里，不靠 DOM 存活）
+    if (tab === 'compose') {
+      TG.compose.mount(root);
+      mounted.compose = true;
       activate(tab);
       return;
     }

@@ -193,7 +193,7 @@ function createHarness(circleSource, responder, opts) {
       return calls.filter(function (c) { return c.endpoint === 'getTopicList'; });
     },
     articleCount: function () {
-      return (String(els.circleBody.innerHTML).match(/class="tg-topic"/g) || []).length;
+      return (String(els.circleBody.innerHTML).match(/class="fb-card"/g) || []).length;
     }
   };
 }

@@ -1,5 +1,13 @@
 # TalkGhost v3.1.0 · 系统设计 + 任务分解
 
+> **实施更正（2026-12-10，优先于正文中所有「底栏第 4 格=收藏」的旧设计）**
+> 客户原话是「3.0.18 里第 4 格还是收藏，但那个位置应该是发帖」，即**第 4 格 = `compose` 发帖**，底栏无收藏格，收藏入口保留在「我的 → 站点收藏」。正文中 `TABBAR_ALIAS` / `TOPBAR.saved` / `ui.on('tab-me')` / `v310_tabbar_check.js` 断言 `saved` 第 4 格等条目**全部作废**。
+> 已落地实现：`app.js`（TABS 含 compose、ROUTES 含 saved）、`index.html`（FB 五格 + 内联红标 + `#screen-compose`）、`js/compose.js`（发到灵异圈 / 发故事二选一，邮件式主体共用）、`js/circle.js`（圈内旧发帖弹层删除；`attachment.file/video` 归一并在信息流+详情层渲染）、`js/core.js`（compose 返回键回原 Tab）、`styles.css` 末尾 v4 增量段。
+> 发故事分类：`js/compose.js` 走 `TG.api.wp({path:'wp/v2/categories',method:'GET'})`，`server.py` 与 `Router.kt` 已把该路径加入公开只读白名单（评论通道仍需登录）；`js/post.js:submit()` 新增 `category`，同时发送 `category` 与 `categories[]`。
+> 最终落地补充：FB 信息流在 `js/circle.js` 的 `fbPool()/fbCardHTML()/fbTabsHTML()`（三段 + URL 全局去重 + 3:2 首字降级）；圈子评论自动翻页 `AUTO_COMMENT_PAGES=200`，故事评论 `parseItem()` 从 `<li>` 与 `<article>` 两处找 `ul.children > li` 并按 id 去重；徽章 18 档色与「名称 + lvN」在 `js/profile.js`，认证 `#000000`、称号 `rgba(0,0,0,.31)` 无底色；诊断日志 `js/diag.js` + `server.py:/api/diag` + `Router.kt:handleDiag`（本地先落盘、COS 密钥缺位时明确失败不伪造成功），COS 密钥走环境变量（dev）/ `assets/diag-config.json`（Android，CI 注入，不进包源码）。
+> 开屏：用户提供的 `splash-v1` 已逐字移植为 `js/splash-ink.js`（2400 点太极点阵 + 螺旋聚合/悬停/消散 + 官网红色字标），`js/splash.js` 把同步任务进度与动画交棒绑定；原型存 `design/preview/splash-v1.html`；`ui-v4` 链接与本地原型字节一致未改。
+> 验证：`node tests/v310_ui_visual_check.js`（真实浏览器 30+ 项断言，含开屏定帧截图）+ `node tests/v310_diag_check.js` + 全量 **18 个测试全绿**；本地代理实测匿名取分类 200、匿名取评论仍 401。
+
 > 架构：高见远 · 目标版本 **v3.1.0**（一次交付，不拆包）· 基线线上 **3.0.17 / 30017**
 > 需求真源：`docs/prd-v3.1.md` · 视觉规格：`design/preview/视觉基调-v4.md` · 布局真源：`design/preview/ui-v4.html`（已逐段提取，行号见正文）
 > 本文只做设计与规划，不含代码改动。
@@ -15,6 +23,7 @@
 | sprite：`i-fb-home/search/feed/bm/user/compose` | 436–442 |
 | `i-site-logo`（viewBox `0 0 132 141.73`，`fill="#E71F19"`，单条 path 内联） | 446 |
 | `<nav class="tabbar">` 5 格 `data-tab=discover/library/circle/compose/profile` | 481–487 |
+| ⚠️ **本项目偏离原型一处**：底栏第 4 格改用 **`saved` 收藏**（客户 2026-12-11 定稿），发帖改为顶栏动作 —— 其余 4 格与全部视觉数值仍严格按原型 | — |
 | `fbPool()` 用 `Set` 按 `img` URL 去重；无图仅在 foryou 段尾补位 | 902–911 |
 | `fbCardHtml()` 单图 3:2 + `onerror` 回落 `.noimg` 首字 | 912–932 |
 | `renderCompose()` / `publishPost()`（标题→正文→发丝线→工具行→chip） | 957–997 |
@@ -274,7 +283,7 @@ TG.onBackRequest = function () {
 | **363–384** | `.cp-publish` / `.cp-canvas` / `.cp-sheet` / `.cp-field` / `.cp-k` / `.cp-input` / `.cp-rule` / `.cp-body` / `.cp-tools` / `.cp-tool` / `.cp-hint` / `.cp-cats*` / `.cp-chip` / `.cp-note` | ✅ 抄 |
 | 45 | `.site-mark{width:26px;height:26px}` | ✅ 抄（改挂到 `.tg-topbar__brand .site-mark`） |
 | 436–446 | sprite symbol × 8 | ✅ 抄 |
-| 481–487 | nav 结构 | ✅ 抄（仅改 `profile`→`me`、加 `data-action="tab"`、`class="on"`→`is-active`） |
+| 481–487 | nav 结构 | ✅ 抄（改 `profile`→`me`、加 `data-action="tab"`、`class="on"`→`is-active`；**第 4 格 `compose`→`saved`、icon `#i-fb-compose`→`#i-fb-bm`**，见 §1.3-A 口径变更） |
 | 902–997 | `fbPool` / `fbCardHtml` / `renderCircle` / `renderCompose` / `publishPost` | ⚠️ **只抄 HTML 结构与 CSS 类名，不抄 JS 逻辑**（原型读内存 `A[]`/`S.posts`，App 走真实 API） |
 
 **Step 2 · selector 前缀隔离（避免与既有 `styles.css` 冲突）**
@@ -1195,7 +1204,7 @@ graph LR
 | # | 操作 | 通过标准 |
 | --- | --- | --- |
 | 5.1 | 5 个 Tab 依次切换 | **发现/书库/灵异圈/收藏/我的** 全部有内容，`is-active` 正确，无空白屏；**底栏无「发帖」格** |
-| 5.2 | 底栏量取 | 栏高 49px、图标 26px、标签 11px、选中 `#1877F2` 描边无填充、未选中 `#65676B`、第 4 格「发帖」 |
+| 5.2 | 底栏量取 | 栏高 49px、图标 26px、标签 11px、选中 `#1877F2` 描边无填充、未选中 `#65676B`、**第 4 格「收藏」**（顺序：发现/书库/灵异圈/收藏/我的） |
 | 5.3 | 灵异圈信息流 | 单列白卡 8px 圆角零阴影、三段蓝字蓝下划线、`共 N 张不同封面`；`img src` 列表无重复（导出 URL 清单）。<br>⚠️ **首屏出现 11 张「首字占位」卡是合法结果**（站点真实数据 `attachment.image=[]`）——**不得据此判失败**；有 `attachment.image[0]` 的条目才需渲染 3:2 大图 |
 | 5.4 | 灵异圈详情 | 标题/正文/作者/时间齐全，评论列表可见（非骨架屏、非「匿名」），二级回复展开 |
 | 5.5 | 点赞 | 点击 ≤100ms 图标+计数变化；断网点赞 → 复原 + 1 次提示（计数不串） |

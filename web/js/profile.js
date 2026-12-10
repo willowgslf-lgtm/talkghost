@@ -126,21 +126,41 @@
       '  border: 1px solid var(--line-strong);',
       '}',
       '.tg-badge--lv {',
-      '  color: var(--accent-text);',
-      '  background: var(--accent);',
-      '  border-color: var(--accent);',
+      '  border-color: transparent;',
       '  font-family: var(--serif);',
       '}',
+      // 18 档取色真源：docs/site-badge-colors.md §3（站点 b2-lv0..b2-lv17，逐色不改）
+      '.tg-badge--lv[data-level="0"]{background:#E7C6D8;color:#4D2638}',
+      '.tg-badge--lv[data-level="1"]{background:#D8BFD8;color:#5D3A5D}',
+      '.tg-badge--lv[data-level="2"]{background:#008B8B;color:#FFFFFF}',
+      '.tg-badge--lv[data-level="3"]{background:#7FFFAA;color:#1F5C3A}',
+      '.tg-badge--lv[data-level="4"]{background:#ADFF2F;color:#355A00}',
+      '.tg-badge--lv[data-level="5"]{background:#556B2F;color:#FFFFFF}',
+      '.tg-badge--lv[data-level="6"]{background:#FFFF00;color:#5A4A00}',
+      '.tg-badge--lv[data-level="7"]{background:#FFD700;color:#5A4200}',
+      '.tg-badge--lv[data-level="8"]{background:#8B4513;color:#FFFFFF}',
+      '.tg-badge--lv[data-level="9"]{background:#FF4500;color:#FFFFFF}',
+      '.tg-badge--lv[data-level="10"]{background:#FF0000;color:#FFFFFF}',
+      '.tg-badge--lv[data-level="11"]{background:#006400;color:#FFFFFF}',
+      '.tg-badge--lv[data-level="12"]{background:#20B2AA;color:#003F3C}',
+      '.tg-badge--lv[data-level="13"]{background:#AFEEEE;color:#14515A}',
+      '.tg-badge--lv[data-level="14"]{background:#4169E1;color:#FFFFFF}',
+      '.tg-badge--lv[data-level="15"]{background:#8A2BE2;color:#FFFFFF}',
+      '.tg-badge--lv[data-level="16"]{background:#FF69B4;color:#5C1738}',
+      '.tg-badge--lv[data-level="17"]{background:#8F1D18;color:#FFFFFF}',
+      '.tg-app:not(.light) .tg-badge--lv[data-level="0"],.tg-app:not(.light) .tg-badge--lv[data-level="1"],.tg-app:not(.light) .tg-badge--lv[data-level="3"],.tg-app:not(.light) .tg-badge--lv[data-level="4"],.tg-app:not(.light) .tg-badge--lv[data-level="6"],.tg-app:not(.light) .tg-badge--lv[data-level="7"],.tg-app:not(.light) .tg-badge--lv[data-level="13"],.tg-app:not(.light) .tg-badge--lv[data-level="16"]{filter:brightness(.72)}',
       '.tg-badge--verify {',
-      '  color: var(--jade);',
+      '  color: #000000;',
       '  background: transparent;',
-      '  border-color: var(--jade);',
+      '  border-color: transparent;',
       '}',
       '.tg-badge--title {',
-      '  color: var(--text);',
+      '  color: rgba(0, 0, 0, .31);',
       '  background: transparent;',
-      '  border-color: var(--line-strong);',
+      '  border-color: transparent;',
       '}',
+      '.tg-app:not(.light) .tg-badge--verify{color:#E4E6EB}',
+      '.tg-app:not(.light) .tg-badge--title{color:rgba(255,255,255,.55)}',
       '.tg-badge--b2zy {',
       '  color: var(--text-2);',
       '  background: var(--surface-2);',
@@ -265,6 +285,21 @@
    * @param {*} src
    * @returns {{cover:string,desc:string,user_title:string,verify:*,b2zy_badges:Array,lv:number|null}}
    */
+  /**
+   * 等级 = 名称 + 编号（站点真源 author.lv.lv.name / b2-lvN）。
+   * 兼容三种输入：纯数字 lv、{lv:N,name}、{lv:{lv:N,name}}。
+   * 缺名称时不自造，只显示 lvN；缺编号时返回 null，不显示 0。
+   */
+  function readLv(raw) {
+    if (raw === null || raw === undefined) return { level: null, name: '' };
+    if (typeof raw === 'object') {
+      const nested = (raw.lv && typeof raw.lv === 'object') ? raw.lv : raw;
+      const level = U.num(raw.level !== undefined ? raw.level : nested.level !== undefined ? nested.level : nested.lv);
+      return { level: level, name: String(nested.name || raw.name || '') };
+    }
+    return { level: U.num(raw), name: '' };
+  }
+
   function normalizeProfile(src) {
     const s = src || {};
     const badges = Array.isArray(s.b2zy_badges) ? s.b2zy_badges : [];
@@ -274,7 +309,7 @@
       user_title: String(s.user_title || ''),
       verify: s.verify === undefined ? undefined : s.verify,
       b2zy_badges: badges,
-      lv: U.num(s.lv)
+      lv: readLv(s.lv)
     };
   }
 
@@ -297,7 +332,8 @@
       const fields = normalizeProfile(saved);
       ['cover', 'desc', 'user_title', 'verify', 'b2zy_badges', 'lv'].forEach(function (key) {
         const empty = p[key] === undefined || p[key] === null || p[key] === '' ||
-          (Array.isArray(p[key]) && p[key].length === 0);
+          (Array.isArray(p[key]) && p[key].length === 0) ||
+          (key === 'lv' && (!p.lv || p.lv.level === null));
         if (empty && fields[key] !== undefined && fields[key] !== null &&
           fields[key] !== '' && !(Array.isArray(fields[key]) && fields[key].length === 0)) {
           p[key] = fields[key];
@@ -319,7 +355,7 @@
   function profileComplete() {
     const session = TG.state.get('session');
     const src = session && session.ok && session.user ? profileSourceOf(session.user) : {};
-    const lv = U.num(src.lv);
+    const lv = readLv(src.lv).level;
     const badges = src.b2zy_badges;
     return !!(src.cover || String(src.desc || '').trim() || src.user_title ||
       src.verify !== undefined || (Array.isArray(badges) && badges.length) || lv !== null);
@@ -394,8 +430,10 @@
    */
   function badgesHTML(p) {
     const parts = [];
-    if (p.lv !== null) {
-      parts.push('<span class="tg-badge tg-badge--lv">LV.' + p.lv + '</span>');
+    if (p.lv && p.lv.level !== null) {
+      const n = Math.max(0, Math.min(17, p.lv.level));
+      const label = (p.lv.name ? p.lv.name + ' ' : '') + 'lv' + n;
+      parts.push('<span class="tg-badge tg-badge--lv" data-level="' + n + '">' + esc(label) + '</span>');
     }
     const vText = verifyText(p.verify);
     if (vText) {
@@ -703,6 +741,7 @@
       ui.row.t('阅读偏好', '字号 ' + fontPct + '%', { action: 'sheet', id: 'prefs', chevron: true }) +
       ui.row.t('检查更新', TG.state.get('syncLabel') || '已最新', { action: 'check-update' }) +
       ui.row.t('离线缓存', bytes === null || bytes < 1024 ? '—' : U.fmtSize(bytes)) +
+      ui.row.t('诊断日志', TG.diag && TG.diag.pending() ? TG.diag.pending() + ' 份待上报' : '查看 / 一键上报', { action: 'diag-open', chevron: true }) +
       ui.row.t('清空收藏', '清除', { action: 'clear-bookmarks', danger: true }) +
       '<a class="tg-row tg-row--t" href="https://www.talkghost.com" target="_blank" rel="noopener noreferrer">' +
       '<span class="tg-row__label">访问原网站</span><span class="tg-row__value">↗</span></a>' +
@@ -849,6 +888,55 @@
     update();
     TG.views.update('saved');
     TG.toast('收藏已清空');
+  });
+
+  ui.on('diag-open', function () {
+    if (!TG.diag) {
+      TG.toast('诊断模块未加载', 'warn');
+      return;
+    }
+    const el = ui.layer('sheet');
+    if (!el) return;
+    const r = TG.diag.buildReport();
+    const preview = JSON.stringify(r, null, 2).slice(0, 4000);
+    el.innerHTML =
+      '<div class="tg-layer__head">' +
+        '<button class="tg-layer__close" data-action="close" data-layer="sheet" type="button">' + icon('i-close') + '</button>' +
+        '<h2 class="tg-layer__title">诊断日志</h2>' +
+      '</div>' +
+      '<div class="tg-layer__body">' +
+        '<div class="tg-row tg-row--t"><span>traceId</span><span>' + esc(r.traceId) + '</span></div>' +
+        '<div class="tg-row tg-row--t"><span>错误 / 接口 / 动作</span><span>' +
+          r.errors.length + ' / ' + r.http.length + ' / ' + r.actions.length + '</span></div>' +
+        '<div class="tg-row tg-row--t"><span>构建标记</span><span>' + esc(r.build.assetBuild) + '</span></div>' +
+        '<div class="tg-row tg-row--t"><span>待上报</span><span>' + TG.diag.pending() + ' 份</span></div>' +
+        '<pre class="tg-diag-preview" style="white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.5;padding:12px;margin:8px 0;background:var(--surface-2);border-radius:8px;max-height:220px;overflow:auto">' + esc(preview) + '</pre>' +
+        '<div style="display:flex;gap:8px;padding:0 16px 16px">' +
+          '<button class="tg-btn tg-btn--primary" data-action="diag-upload" type="button" style="flex:1">一键上报</button>' +
+          '<button class="tg-btn" data-action="diag-retry" type="button" style="flex:1">重试待上报</button>' +
+        '</div>' +
+        '<div class="tg-row tg-row--t"><span>上报回执</span><span data-el="diag-receipt">—</span></div>' +
+      '</div>';
+    ui.stack.push('sheet');
+  });
+
+  ui.on('diag-upload', function () {
+    if (!TG.diag) return;
+    TG.diag.upload().then(function (res) {
+      const box = document.querySelector('[data-el="diag-receipt"]');
+      if (box) box.textContent = res.ok ? res.receipt : (res.message || '失败');
+      if (!res.ok) TG.toast(res.message, 'warn');
+      else TG.toast('回执 ' + res.receipt);
+    });
+  });
+
+  ui.on('diag-retry', function () {
+    if (!TG.diag) return;
+    TG.diag.retryQueue().then(function (res) {
+      const box = document.querySelector('[data-el="diag-receipt"]');
+      if (box && res.receipt) box.textContent = res.receipt;
+      TG.toast(res.ok ? '已清空待上报队列' : (res.message || '仍有待上报'), res.ok ? '' : 'warn');
+    });
   });
 
   ui.on('about', function () {
