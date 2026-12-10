@@ -1,21 +1,24 @@
-name: Build & Release APK
+name: Build and Release APK
 
-# 云端出包：不需要本机装 JDK / Android SDK / Gradle。
-# 触发：打 tag（v2.0.1）→ 自动出签名 APK + 生成 version.json + 发 GitHub Release。
-#       也可以手动 Run workflow（只出 debug APK 作为验证包）。
+# Cloud build: no local JDK, Android SDK or Gradle installation required.
+# Triggers:
+#   - a pushed v* tag builds a signed release APK, version.json and a GitHub Release;
+#   - a manual workflow_dispatch run builds a debug verification APK.
 #
-# 需要的 secrets（Settings → Secrets and variables → Actions）：
-#   KEYSTORE_BASE64   release keystore 的 base64（`base64 -w0 talkghost-release.jks`）
-#   KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD
-# 没有这些 secrets 时，只会产出 debug APK（可安装验证，但不能覆盖已发布的 release 包）。
+# Required repository secrets (Settings, Secrets and variables, Actions):
+#   KEYSTORE_BASE64    base64 text of the release keystore, produced with base64 -w0
+#   KEYSTORE_PASSWORD  store password
+#   KEY_ALIAS          key alias
+#   KEY_PASSWORD       key password
+# When these secrets are absent only a debug APK is produced.
 
 on:
   workflow_dispatch:
     inputs:
       changelog:
-        description: '更新说明（一行，会显示在 App 的更新面板里）'
+        description: 'Release notes shown in the app update panel'
         required: false
-        default: '修复若干问题，优化阅读体验'
+        default: 'Bug fixes and improved reading experience'
   push:
     tags:
       - 'v*'
@@ -26,6 +29,11 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -37,13 +45,13 @@ jobs:
           else
             VERSION="2.0.0-dev.${GITHUB_RUN_NUMBER}"
           fi
-          # versionCode = major*10000 + minor*100 + patch（单调递增，供 Android 比较）
+          # versionCode = major*10000 + minor*100 + patch, monotonically increasing.
           IFS='.' read -r MAJOR MINOR PATCH <<< "$(echo "$VERSION" | sed 's/[^0-9.].*$//')"
           MAJOR=${MAJOR:-2}; MINOR=${MINOR:-0}; PATCH=${PATCH:-0}
           CODE=$((MAJOR*10000 + MINOR*100 + PATCH))
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "code=$CODE" >> $GITHUB_OUTPUT
-          echo "解析版本：version=$VERSION versionCode=$CODE"
+          echo "Resolved version: version=$VERSION versionCode=$CODE"
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -88,26 +96,26 @@ jobs:
       - name: Grant gradlew +x
         run: chmod +x android/gradlew
 
-      # ---------- 有签名 secrets → release；否则 debug ----------
+      # With signing secrets build release, otherwise build debug.
       - name: Decode keystore
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        if: env.KEYSTORE_BASE64 != ''
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/talkghost-release.jks
-          cat > android/keystore.properties <<EOF
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > android/talkghost-release.jks
+          cat > android/keystore.properties <<KEYSTORE_EOF
           storeFile=talkghost-release.jks
-          storePassword=${{ secrets.KEYSTORE_PASSWORD }}
-          keyAlias=${{ secrets.KEY_ALIAS }}
-          keyPassword=${{ secrets.KEY_PASSWORD }}
-          EOF
-          echo "已写入签名配置"
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          KEYSTORE_EOF
+          echo "Signing configuration written"
 
       - name: Build release APK
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        if: env.KEYSTORE_BASE64 != ''
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon
 
       - name: Build debug APK (fallback)
-        if: ${{ secrets.KEYSTORE_BASE64 == '' }}
+        if: env.KEYSTORE_BASE64 == ''
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon
 
@@ -122,15 +130,15 @@ jobs:
             KIND=debug
           fi
           mkdir -p dist
-          cp "$SRC" dist/app-release.apk      # 固定文件名：保证 releases/latest/download/... 永久可用
+          cp "$SRC" dist/app-release.apk
           SIZE=$(stat -c%s dist/app-release.apk)
           echo "kind=$KIND" >> $GITHUB_OUTPUT
           echo "size=$SIZE" >> $GITHUB_OUTPUT
-          echo "APK $KIND，$((SIZE/1024/1024)) MB"
+          echo "APK kind=$KIND size=$((SIZE/1024/1024)) MB"
 
       - name: Generate version.json
         run: |
-          cat > dist/version.json <<EOF
+          cat > dist/version.json <<JSON_EOF
           {
             "version": "${{ steps.ver.outputs.version }}",
             "versionCode": ${{ steps.ver.outputs.code }},
@@ -138,11 +146,11 @@ jobs:
             "size": ${{ steps.apk.outputs.size }},
             "force": false,
             "minVersion": "1.0.0",
-            "changelog": ["${{ github.event.inputs.changelog || '新版本已发布，建议更新以获得完整体验' }}"],
+            "changelog": ["${{ github.event.inputs.changelog || 'New version published. Please update for the full experience.' }}"],
             "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/app-release.apk",
             "remoteUrl": "https://github.com/${{ github.repository }}/releases/latest/download/version.json"
           }
-          EOF
+          JSON_EOF
           cat dist/version.json
 
       - name: Upload workflow artifacts
@@ -155,16 +163,16 @@ jobs:
         if: ${{ github.ref_type == 'tag' }}
         uses: softprops/action-gh-release@v2
         with:
-          name: 中国灵异网 ${{ steps.ver.outputs.version }}
+          name: Talkghost ${{ steps.ver.outputs.version }}
           tag_name: ${{ github.ref_name }}
           body: |
-            版本：${{ steps.ver.outputs.version }}（versionCode ${{ steps.ver.outputs.code }}）
-            类型：${{ steps.apk.outputs.kind }}
+            Version: ${{ steps.ver.outputs.version }} (versionCode ${{ steps.ver.outputs.code }})
+            Type: ${{ steps.apk.outputs.kind }}
 
-            更新说明：${{ github.event.inputs.changelog || '新版本已发布' }}
+            Release notes: ${{ github.event.inputs.changelog || 'New version published' }}
 
-            **App 内更新源**（把 App 的 `TG_UPDATE_URL` 指向这个地址即可自动检测更新）：
-            `https://github.com/${{ github.repository }}/releases/latest/download/version.json`
+            In-app update source: point TG_UPDATE_URL to the URL below.
+            https://github.com/${{ github.repository }}/releases/latest/download/version.json
           files: |
             dist/app-release.apk
             dist/version.json
@@ -172,7 +180,7 @@ jobs:
 
       - name: Summary
         run: |
-          echo "### 构建完成" >> $GITHUB_STEP_SUMMARY
-          echo "- 版本：${{ steps.ver.outputs.version }}（code ${{ steps.ver.outputs.code }}）" >> $GITHUB_STEP_SUMMARY
-          echo "- 类型：${{ steps.apk.outputs.kind }}" >> $GITHUB_STEP_SUMMARY
-          echo "- App 更新源：\`https://github.com/${{ github.repository }}/releases/latest/download/version.json\`" >> $GITHUB_STEP_SUMMARY
+          echo "### Build complete" >> $GITHUB_STEP_SUMMARY
+          echo "- Version: ${{ steps.ver.outputs.version }} (code ${{ steps.ver.outputs.code }})" >> $GITHUB_STEP_SUMMARY
+          echo "- Type: ${{ steps.apk.outputs.kind }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Update source: https://github.com/${{ github.repository }}/releases/latest/download/version.json" >> $GITHUB_STEP_SUMMARY
