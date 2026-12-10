@@ -486,7 +486,11 @@
    * ========================================================================== */
 
   function activate(tab) {
-    ['discover', 'library', 'saved', 'me'].forEach(function (name) {
+    // 必须遍历全部屏幕（含灵异圈）：此前写死四个 Tab，导致切到 circle 时
+    // #screen-circle 永远拿不到 is-active，CSS `.tg-screen{display:none}` 让它
+    // 始终隐藏——11 条动态其实已经渲染进 DOM，但用户看到的是一片空白。
+    // 用 mounted 的键作唯一屏幕清单，新增 Tab 不会再漏。
+    Object.keys(mounted).forEach(function (name) {
       const el = screen(name);
       if (!el) return;
       el.classList.toggle('is-active', name === tab);

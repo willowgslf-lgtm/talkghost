@@ -383,8 +383,15 @@
     if (body) body.innerHTML = feedHTML();
   }
 
-  /** 刷新（切回 Tab / 下拉时调用）。 */
+  /** 刷新（切回 Tab / 下拉 / 登录态到达时调用）。 */
   function update() {
+    // 冷启动时 probe 可能晚于 mount：先渲染了登录引导，登录态到达后
+    // app.js 的 tg:session 会再调到这里，此时必须真正补拉动态流。
+    const session = TG.state.get('session');
+    if (!session || !session.ok) {
+      renderBodyLogin();
+      return;
+    }
     if (!feed.loaded) {
       loadFeed(true).then(renderBody);
       return;

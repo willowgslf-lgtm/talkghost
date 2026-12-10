@@ -110,6 +110,9 @@
       }
       if (tab === 'me') TG.profile.update();
       else if (tab === 'saved' && TG.views.isMounted('saved')) TG.views.update('saved');
+      // 冷启动时 probe 可能慢于用户点「灵异圈」：那时 mount 只渲染了登录引导，
+      // 登录态到达后必须补拉动态流，否则一直卡在「登录后浏览灵异圈」。
+      else if (tab === 'circle' && TG.views.isMounted('circle')) TG.views.update('circle');
     });
     // 会话过期/失效：静默转未登录 + 一次 toast + 清本地登录痕迹
     TG.bus.on('tg:auth-lost', function () {
@@ -120,6 +123,9 @@
       const tab = TG.state.get('tab');
       if (tab === 'me') TG.profile.update();
       else if (tab === 'saved' && TG.views.isMounted('saved')) TG.views.update('saved');
+      // 冷启动时 probe 可能慢于用户点「灵异圈」：那时 mount 只渲染了登录引导，
+      // 登录态到达后必须补拉动态流，否则一直卡在「登录后浏览灵异圈」。
+      else if (tab === 'circle' && TG.views.isMounted('circle')) TG.views.update('circle');
       TG.toast('登录已过期，请重新登录', 'warn');
     });
 

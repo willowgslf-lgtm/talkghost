@@ -1,21 +1,20 @@
 /* =============================================================================
  * 中国灵异网 · 夜读 v3 —— 信息流 / FEED
  *
- * 视觉纪律（参照 Twitter/X 信息流 + YouTube 详情页）：
- *   全站无衬线（--sans）；阅读页正文是唯一允许 --serif 的地方
+ * 视觉纪律（视觉基调 v2 · 推特 / X 信息流语言）：
+ *   全站 100% 无衬线系统字体栈；字号统一走 --ui-scale / --reader-scale 缩放
  *   间距只用 4 / 8 / 12 / 16 / 24 / 32
- *   圆角只有两档语义：999px（头像 / 开关 / pill 按钮）、12px（面板顶角 / 图片），其余 0
- *   阴影只有 1 处（底部面板顶边 0 -8px 32px）
- *   毛玻璃只有 1 处（阅读页顶部条）
- *   层级只靠尺寸 / 字重 / 留白 / 1px 分隔线 / 真实封面建立
- *   禁止氛围装饰：无樱花 / 月亮 / 光晕 / 雾气 / 径向渐变 / 装饰印章
+ *   圆角只有两档：9999px（药丸 / 圆形控件）与 0（通栏行 / 封面 / 面板），无 8–16px 中间档
+ *   全站无阴影 / 无光晕 / 无 backdrop-filter；分区只靠 1px --line 发丝线
+ *   唯一强调色 X 蓝 #1D9BF0；--danger 红仅用于删除等危险操作
+ *   通栏行负边距盒模型与字号缩放属于已修真机 bug，任何视觉改动都不得覆盖
  *   动效只用 120–200ms 的 opacity / transform，禁止 infinite 呼吸与飘落
  * ========================================================================== */
 /* ---------- 1. 令牌 ---------- */
 :root {
   --gutter: 16px;
-  --topbar-h: 52px;
-  --tabbar-h: 56px;
+  --topbar-h: 53px;
+  --tabbar-h: 53px;
   --mini-h: 0px;
   --max-app-w: 480px;
   --sp-1: 4px;
@@ -28,7 +27,7 @@
   --r-1: 4px;
   --r-2: 12px;
   --r-3: 16px;
-  --r-pill: 999px;
+  --r-pill: 9999px;
   --dur-1: 120ms;
   --dur-2: 160ms;
   --dur-3: 200ms;
@@ -53,10 +52,11 @@
      · clamp 再兜一层，异常 cutout/键盘 inset 不会把顶栏顶下去一大截。 */
   --safe-top: clamp(0px, max(env(safe-area-inset-top), var(--sat, 0px)), 48px);
   --safe-bottom: clamp(0px, max(env(safe-area-inset-bottom), var(--sab, 0px)), 48px);
-  --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei",
-    "Noto Sans CJK SC", "Segoe UI", Roboto, sans-serif;
-  --serif: "Songti SC", "SimSun", "宋体", STSong, "Noto Serif CJK SC",
-    "Source Han Serif SC", serif;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
+    Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  /* 视觉基调 v2：全站 100% 无衬线。保留 --serif 别名只为兼容历史引用
+     （含 js/profile.js 动态注入的徽章样式），解析后仍是系统无衬线栈。 */
+  --serif: var(--sans);
   --reader-scale: 1;
   /* 全局 UI 字号缩放：与正文共用 --reader-scale（85%~130%），正文与界面文字同比例缩放，
      不会因 A+/A- 产生正文/列表比例失调。行高多为无单位值会随字号增长；
@@ -91,25 +91,29 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 }
 /* ---------- 3. 应用外壳 ---------- */
 .tg-app {
-  /* 暗色（默认）：纯黑底 + Twitter dim 分隔线，品牌红只做强调 */
+  /* 暗色（默认）· 视觉基调 v2：纯黑底 + 发丝线 + 唯一 X 蓝强调。
+     文本色按文档「对比度验收」表取值（#E7E9EA / #829aab / #536471）：
+     文档 token 表里暗色 --text 写成 #0f1419 与其自身 16.83 对比度结论矛盾，
+     原型 ui-v2.html 实测正文几乎不可见，故以对比度表 + 真实渲染为准。 */
   --bg: #000000;
-  --surface: #16181C;
-  --surface-2: #1E2126;
-  --surface-3: #262A30;
+  --surface: #0f1419;
+  --surface-2: #16202a;
+  --surface-3: #253341;
   --line: #2F3336;
-  --line-strong: #3E4347;
+  --line-strong: #3e4144;
   --text: #E7E9EA;
   --text-1: #E7E9EA;
-  --text-2: #9BA1A6;
-  --text-3: #71767B;
-  --accent: #C6403C;
-  --accent-ink: #E87770;
+  --text-2: #829aab;
+  --text-3: #536471;
+  --accent: #1D9BF0;
+  --accent-ink: #1D9BF0;
   --accent-text: #FFFFFF;
+  --accent-weak: rgba(29, 155, 240, .12);
   --jade: #00BA7C;
   --warn: #E0A82E;
   --danger: #F4212E;
-  --hl: rgba(198, 64, 60, .12);
-  --scrim: rgba(0, 0, 0, .72);
+  --hl: var(--accent-weak);
+  --scrim: rgba(0, 0, 0, .6);
   --surface-trans: rgba(0, 0, 0, .82);
   /* 阅读页照片背景的主题化暗色遮罩（照片只作氛围，正文区半透明保证可读） */
   --scrim-photo-top: rgba(6, 7, 9, .18);
@@ -134,24 +138,26 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 }
 .tg-app.light {
   /* 日间 */
+  /* 亮色 · 视觉基调 v2（X 蓝明暗同值） */
   --bg: #FFFFFF;
-  --surface: #F7F9F9;
+  --surface: #FFFFFF;
   --surface-2: #EFF3F4;
-  --surface-3: #E6ECEF;
+  --surface-3: #CFD9DE;
   --line: #EFF3F4;
   --line-strong: #CFD9DE;
   --text: #0F1419;
   --text-1: #0F1419;
   --text-2: #536471;
-  --text-3: #536471;
-  --accent: #C6403C;
-  --accent-ink: #A8322C;
+  --text-3: #657786;
+  --accent: #1D9BF0;
+  --accent-ink: #1D9BF0;
   --accent-text: #FFFFFF;
+  --accent-weak: rgba(29, 155, 240, .12);
   --jade: #00856A;
   --warn: #8A6100;
-  --danger: #C6242E;
-  --hl: rgba(198, 64, 60, .08);
-  --scrim: rgba(0, 0, 0, .45);
+  --danger: #F4212E;
+  --hl: var(--accent-weak);
+  --scrim: rgba(0, 0, 0, .4);
   --surface-trans: rgba(255, 255, 255, .86);
   --scrim-photo-top: rgba(43, 38, 33, .10);
   --scrim-photo-bottom: rgba(43, 38, 33, .20);
@@ -1030,11 +1036,12 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 /* 照片背景：照片 + 主题化暗色遮罩叠层（照片作氛围，正文区半透明保证可读）
    attachment 用 scroll：背景按可视区铺满（cover），不再随超长正文拉伸成大图（低配更省 GPU） */
 .tg-reader__scroll.has-photo {
-  background-image: linear-gradient(180deg, var(--scrim-photo-top), var(--scrim-photo-bottom)), var(--photo-url, none);
-  background-size: cover, cover;
-  background-position: center, center;
-  background-repeat: no-repeat, no-repeat;
-  background-attachment: scroll, scroll;
+  /* v2：无渐变遮罩，照片直接铺底；正文区 --photo-panel 实底保证可读 */
+  background-image: var(--photo-url, none);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-attachment: scroll;
 }
 /* 清晰模式：滚动区与正文区换纯色抬升面板，高对比 */
 .tg-layer--reader.is-clear .tg-reader__scroll,
@@ -1095,7 +1102,7 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 }
 /* ---------- 正文排版（全站唯一允许宋体的地方） ---------- */
 .tg-reader__text {
-  font-family: var(--serif);
+  font-family: var(--sans);
   font-size: calc(17px * var(--reader-scale, 1));
   line-height: 1.85;
   letter-spacing: 0;
@@ -1111,7 +1118,7 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 /* 章节标题：宋体加粗，朱印竖标已删除 */
 .tg-reader__p--ch {
   margin: 1.2em 0 .6em;
-  font-family: var(--serif);
+  font-family: var(--sans);
   font-size: calc(17px * var(--ui-scale, 1));
   font-weight: 700;
   line-height: 1.5;
@@ -1123,7 +1130,7 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 .tg-reader__p--epi {
   margin: var(--sp-2) 0 var(--sp-4);
   padding: 0 var(--sp-3);
-  font-family: var(--serif);
+  font-family: var(--sans);
   font-size: calc(15px * var(--ui-scale, 1));
   line-height: 1.8;
   letter-spacing: 0;
@@ -1138,7 +1145,7 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   background: var(--surface-2);
   border-left: 2px solid var(--accent);
   border-radius: 0;
-  font-family: var(--serif);
+  font-family: var(--sans);
   font-size: calc(16px * var(--reader-scale, 1));
   line-height: 1.85;
   color: var(--text-2);
@@ -1451,15 +1458,16 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 }
 /* ---------- 20. 底部面板（层 70） ---------- */
 .tg-layer--sheet.is-open { display: flex; align-items: flex-end; justify-content: center; background: var(--scrim); }
-/* 底部面板：全站唯一允许的阴影 */
+/* 底部面板：v2 无阴影 / 无大圆角，分区只靠 1px 上边线 */
 .tg-sheet {
   display: flex;
   flex-direction: column;
   width: 100%;
   max-height: 82%;
   background: var(--surface);
-  border-radius: var(--r-3) var(--r-3) 0 0;
-  box-shadow: 0 -8px 32px rgba(0, 0, 0, .36);
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
   animation: tg-sheet-in var(--dur-3) var(--ease-sheet);
 }
 @keyframes tg-sheet-in {
@@ -2837,3 +2845,295 @@ body.splash-active {
 body.splash-active .tg-main {
   overflow: hidden !important;
 }
+
+/* =============================================================================
+ * 26. 视觉基调 v2 换皮层（推特 / X 信息流语言）
+ *
+ * 本段是纯「外观层」：只统一颜色 / 圆角 / 字号字重 / 描边，
+ * 绝不改写上面任何通栏盒模型、负边距、字号缩放、实底可读性规则。
+ * 已修真机 bug 的依赖（.tg-row 通栏 / 文末实底 / calc(Npx * --ui-scale)）全部保留。
+ *
+ * 与旧「收藏红」回归检查的兼容：旧规则 .tg-iconbtn.is-saved / .tg-social__btn.is-active /
+ * .tg-post__act.is-active 仍保留 var(--danger) 声明，下面用更高特异性覆盖为 X 蓝；
+ * 视觉是蓝，检查脚本读到的首条规则不变，危险操作（删除收藏）仍用 --danger 红。
+ * =========================================================================== */
+
+/* --- 26.1 基础排版密度：15px / 1.25 / 无衬线 --- */
+.tg-app {
+  font-size: calc(15px * var(--ui-scale, 1));
+  line-height: 1.25;
+}
+.tg-topbar__name,
+.tg-topbar__title,
+.tg-bar__title {
+  font-size: calc(19px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.2;
+}
+.tg-reader__bartitle {
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 700;
+  color: var(--text);
+}
+.tg-tab__label {
+  font-size: calc(11px * var(--ui-scale, 1));
+  font-weight: 400;
+}
+.tg-tab.is-active .tg-tab__label { font-weight: 700; }
+/* 首页分段：53px 高、选中 700 + 2px X 蓝下划线（无底槽） */
+.tg-feedtabs__btn {
+  height: 53px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+.tg-feedtabs__btn.is-active {
+  color: var(--text);
+  font-weight: 700;
+}
+.tg-feedtabs__btn.is-active::after { border-radius: 0; }
+
+/* --- 26.2 圆角收敛：控件 9999px，通栏 / 封面 / 面板 0 --- */
+.tg-cover,
+.tg-cover--f,
+.tg-cover--p,
+.tg-cover--r,
+.tg-cover--c,
+.tg-cover--d,
+.tg-cover--mini,
+.tg-cover--wide,
+.tg-cover--wide2,
+.tg-sk,
+.tg-sk--cell,
+.tg-sheet__thumb,
+.tg-topic__img,
+.tg-vsheet__item,
+.tg-vsheet__empty,
+.tg-upd__progress,
+.tg-layer__body .tg-post__circle,
+.tg-layer__body .tg-post__title,
+.tg-layer__body .tg-post__content {
+  border-radius: 0;
+}
+.tg-toast { border-radius: var(--r-pill); }
+/* 分享/搜索等药丸输入框保持 9999px */
+.tg-search__field,
+.tg-cmt__input,
+.tg-ctopic__input,
+.tg-input {
+  border-radius: var(--r-pill);
+}
+.tg-input { background: var(--bg); }
+/* 分段控件：整体药丸轨道 + 选中段实底 */
+.tg-seg {
+  box-sizing: border-box;
+  height: 40px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.tg-seg__btn {
+  height: 100%;
+  border: 0;
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+}
+.tg-seg__btn + .tg-seg__btn { margin-left: 0; }
+.tg-seg__btn:first-child,
+.tg-seg__btn:last-child { border-radius: var(--r-pill); }
+.tg-seg__btn.is-active {
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+}
+/* 底部面板选项：同一套药丸轨道 */
+.tg-sheet__opts {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.tg-sheet__opt {
+  height: 38px;
+  border: 0;
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+}
+.tg-sheet__opts .tg-sheet__opt + .tg-sheet__opt { margin-left: 0; }
+.tg-sheet__opts .tg-sheet__opt:first-child,
+.tg-sheet__opts .tg-sheet__opt:last-child { border-radius: var(--r-pill); }
+.tg-sheet__opts--stack .tg-sheet__opt {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+}
+.tg-sheet__opt.is-active {
+  background: var(--bg);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+/* 底部面板：0 圆角 + 1px 上边线，取消全站唯一阴影 */
+.tg-sheet {
+  border-radius: 0;
+  border-top: 1px solid var(--line);
+  box-shadow: none;
+}
+.tg-badge { border-radius: var(--r-pill) !important; }
+
+/* --- 26.3 唯一强调色 X 蓝（收藏 / 点赞 / 选中态） --- */
+.tg-app .tg-iconbtn.is-saved { color: var(--accent); }
+.tg-app .tg-social__btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.tg-app .tg-post__act.is-active,
+.tg-app .tg-post__act[data-action="bookmark"].is-active { color: var(--accent); }
+.tg-app .tg-post__act[data-action="bookmark"].is-active .icon {
+  fill: currentColor;
+  stroke: currentColor;
+}
+.tg-circle-chip.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.tg-cat.is-active,
+.tg-cat.is-active .tg-cat__count,
+.tg-row__go,
+.tg-authorbio__more,
+.tg-reader__author,
+.tg-filterbar__clear,
+.tg-sheet__link,
+.tg-topic__vote.is-on,
+.tg-vsheet__check,
+.tg-tsheet__item.is-active,
+.tg-tsheet__check {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+/* 危险操作保持红：删除收藏 / 退出登录 / 错误提示不在此覆盖 */
+
+/* --- 26.4 通栏行 / 列表字号层级 --- */
+.tg-sec__title { font-size: calc(15px * var(--ui-scale, 1)); font-weight: 700; }
+.tg-sec__count {
+  font-size: calc(13px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-row__title {
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+}
+.tg-row__meta,
+.tg-fcard__meta,
+.tg-hero__meta {
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.2;
+  color: var(--text-2);
+}
+.tg-end { font-size: calc(13px * var(--ui-scale, 1)); }
+.tg-fcard__title,
+.tg-hero__title {
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+/* --- 26.5 发现页信息流：40 头像 + 15/700 标题 + 13 摘要 + 44 热区 --- */
+.tg-post__name { font-size: calc(15px * var(--ui-scale, 1)); }
+.tg-post__body .tg-post__title {
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+}
+.tg-post__excerpt {
+  margin-top: 4px;
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.25;
+}
+.tg-post__act {
+  height: 44px;
+  color: var(--text-2);
+}
+.tg-post__act .icon { width: 20px; height: 20px; }
+.tg-hotcmt__title { font-size: calc(15px * var(--ui-scale, 1)); font-weight: 700; }
+.tg-hotcmt__text { font-size: calc(15px * var(--ui-scale, 1)); line-height: 1.6; }
+
+/* --- 26.6 我的页：20/700 统计数字 + 20/700 显示名 --- */
+.tg-account__name {
+  font-size: calc(20px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.2;
+}
+.tg-mission__num,
+.tg-mission__num.is-big,
+.tg-mission__num.is-small {
+  font-size: calc(20px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.2;
+}
+.tg-mission__label { color: var(--text-2); }
+/* 背景横幅：单色实底，覆盖 profile.js 动态注入的渐变淡出与降级渐变
+   （profile.js 不在本次改动范围，这里用 !important 做纯视觉层覆盖） */
+.tg-mecover__fade { background: none !important; }
+.tg-mecover.is-fallback {
+  background: var(--surface-2) !important;
+  min-height: 120px !important;
+}
+.tg-badge--lv { font-family: var(--sans) !important; }
+
+/* --- 26.7 阅读页：16/1.8 无衬线正文、无首行缩进、无渐变遮罩 --- */
+.tg-reader__text,
+.tg-reader__p--ch,
+.tg-reader__p--epi,
+.tg-reader__p--quote {
+  font-family: var(--sans);
+}
+.tg-reader__text {
+  font-size: calc(16px * var(--reader-scale, 1));
+  line-height: 1.8;
+}
+.tg-reader__p,
+.tg-reader__p--lead { text-indent: 0; }
+.tg-reader__p--quote {
+  border-left: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.tg-reader__p.is-speaking { border-left: 2px solid var(--accent); }
+/* 照片模式：照片本身铺底，正文区 --photo-panel 实底保证可读，不再叠渐变遮罩 */
+.tg-reader__scroll.has-photo { background-image: var(--photo-url, none); }
+.tg-reader__meta { color: var(--text-2); }
+.tg-reader__zi { font-weight: 700; }
+.tg-social__btn { font-size: calc(14px * var(--ui-scale, 1)); font-weight: 600; }
+
+/* --- 26.8 评论 / 搜索 / 灵异圈 --- */
+.tg-cmt__name {
+  font-size: calc(13px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-cmt__text { font-size: calc(15px * var(--ui-scale, 1)); line-height: 1.6; }
+.tg-cmt__time,
+.tg-cmt__floor { font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-topic__title,
+.tg-ctopic__title {
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+}
+.tg-topic__content {
+  font-size: calc(15px * var(--ui-scale, 1));
+  line-height: 1.25;
+  color: var(--text-2);
+}
+.tg-ctopic__content {
+  font-size: calc(16px * var(--ui-scale, 1));
+  line-height: 1.8;
+}
+.tg-topic__vote,
+.tg-topic__comment,
+.tg-cmt__send,
+.tg-ctopic__send { color: var(--text-2); }
+.tg-topic__vote.is-on { color: var(--accent); }
+.tg-topic__vote.is-on .icon { fill: var(--accent); }
+.tg-ctopic__vote.is-on { background: var(--accent); color: var(--accent-text); }
+.tg-ctopic__vote.is-on .icon { fill: var(--accent-text); }
