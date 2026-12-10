@@ -1,11 +1,12 @@
 {
-  "version": "3.0.11",
-  "versionCode": 30011,
+  "version": "3.0.12",
+  "versionCode": 30012,
   "releasedAt": "2026-12-10",
   "size": 201797894,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
+    "3.0.12：修复灵异圈动态流抓不到、相关故事照片模式下布局错乱",
     "3.0.11：修复点击灵异圈误退出登录、作者页帖子列表布局",
     "3.0.10：修复灵异圈/点赞评论/评论查看/作者头像/书库布局/收藏/返回键等8项问题",
     "3.0.9 修复版：我的页布局/转生码/作者头像/音色与点赞评论",
@@ -24,9 +25,8 @@
     "修复点赞、评论、我的评论：本地代理按站点约定归一化返回数据，未登录也能读取匿名接口",
     "补上发评论的备用通道（WP REST 评论通道），评论提交多一层兜底",
     "修复用户头像点不开：作者资料查询增加多路径回退，站点接口无数据时从页面内容解析",
-    "修复转生码获取失败：增加从个人主页链接与页面内容的多级回退解析，取不到时明确提示登录状态",
-    "更新服务器地址：应用更新改为新的存储服务，不再受旧服务欠费影响"
+    "修复转生码获取失败：增加从个人主页链接与页面内容的多级回退解析，取不到时明确提示登录状态"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.0.11.bin",
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.0.12.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json"
 }

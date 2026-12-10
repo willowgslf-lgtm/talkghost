@@ -1235,6 +1235,29 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 .tg-authorcard__go .icon { width: 16px; height: 16px; }
 .tg-sec--related { margin-top: var(--sp-4); border-top: 1px solid var(--line); padding-top: var(--sp-4); }
 .tg-sec--related .tg-sec__title { letter-spacing: 0; }
+/* 文末区块实底（照片模式可读性修复，限定 .tg-layer--reader 作用域）：
+   照片模式下正文面板 .tg-reader__body 是半透明 --photo-panel（84% 黑），
+   而 .tg-row 默认 transparent，相关故事列表叠在半透明面板上时照片直接透出，
+   标题 / meta 与照片糊在一起看不清。这里只给阅读页文末三块（社交条 / 作者卡 /
+   相关故事）加实底 --surface，正文 .tg-reader__text 仍保留半透明面板，
+   照片氛围作为正文背景的产品设计不变。书库页 / 作者页没有 .tg-layer--reader
+   祖先，选择器不会命中，原有透明行样式不受影响。 */
+.tg-layer--reader .tg-social,
+.tg-layer--reader .tg-authorcard,
+.tg-layer--reader .tg-sec--related {
+  background: var(--surface);
+}
+.tg-layer--reader .tg-sec--related .tg-row {
+  background: var(--surface);
+}
+.tg-layer--reader .tg-sec--related .tg-row:active {
+  background: var(--surface-3);
+}
+/* 实底背景下显式保留行间 1px 分隔线（原 .tg-list > .tg-row + .tg-row::before 用 --line），
+   避免行背景把分隔线盖住导致相关故事连成一片。 */
+.tg-layer--reader .tg-sec--related .tg-list > .tg-row + .tg-row::before {
+  background: var(--line);
+}
 /* ---------- 17. 搜索（层 60） ---------- */
 .tg-layer--search.is-open { display: flex; flex-direction: column; }
 .tg-search { display: flex; flex-direction: column; height: 100%; }

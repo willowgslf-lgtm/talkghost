@@ -204,11 +204,18 @@
         return;
       }
       const data = res.data || {};
-      const list = data.data || data.list || [];
+      // 代理 normalizeCallResult 会把站点 {pages, data:[topic...]} 的 data 上抽一层，
+      // 因此 res.data 可能本身就是帖子数组（pages 随之丢失）。两种层级都要兼容，
+      // 否则 loadFeed 会拿到空数组，用户体感就是「灵异圈动态流抓不到」。
+      const list = Array.isArray(res.data)
+        ? res.data
+        : (data.data || data.list || []);
       const pages = num(data.pages) || 1;
       feed.paged = paged;
       feed.pages = pages;
-      feed.list = feed.list.concat(list.map(normalizeTopic));
+      feed.list = feed.list.concat(
+        (Array.isArray(list) ? list : []).map(normalizeTopic)
+      );
       feed.loaded = true;
     }).catch(function () {
       feed.locked = false;
@@ -220,23 +227,43 @@
   function normalizeTopic(t) {
     if (!t) return null;
     const a = t.author || t.user || {};
+    const meta = t.meta || {};
+    const metaVote = meta.vote || {};
+    const circle = t.circle || {};
+    // 站点真实结构：type 在 t.data.type，投票/评论数在 t.meta，
+    // 图片在 t.attachment.image。顶层字段优先，兼容字段上移的改版。
+    const rawTime = t.date || t.time || t.created || t.created_at;
+    let time = num(rawTime);
+    if (!time && meta.ctime) {
+      // meta.ctime 是 ISO8601（如 2026-12-02T16:23:16+08:00），
+      // 而 date 是中文日期串，不能直接 num，故用 Date.parse 兜底。
+      const parsed = Date.parse(meta.ctime);
+      if (!isNaN(parsed)) time = Math.floor(parsed / 1000);
+    }
+    const rawImages = t.images || t.image || t.media ||
+      ((t.attachment && (t.attachment.image || t.attachment.images)) || []);
+    const images = (Array.isArray(rawImages) ? rawImages : []).map(function (im) {
+      if (typeof im === 'string') return im;
+      if (!im || typeof im !== 'object') return '';
+      return im.url || im.src || im.big_thumb || im.small_thumb || im.file || '';
+    }).filter(Boolean);
     return {
       topic_id: num(t.topic_id || t.id),
       title: String(t.title || ''),
       content: String(t.content || t.text || ''),
-      type: t.type || 'say',
+      type: t.type || (t.data && t.data.type) || 'say',
       author: {
         id: num(a.id || a.user_id),
         name: String(a.name || a.nickname || a.display_name || '匿名'),
         avatar: a.avatar || a.user_avatar || a.avatar_url || ''
       },
-      time: num(t.date || t.time || t.created || t.created_at),
-      vote: num(t.vote || t.vote_count || t.likes),
-      vote_set: !!t.isset_up || !!t.vote_set || !!t.is_up,
-      comment_count: num(t.comment_count || t.comments || 0),
-      circle_id: num(t.circle || t.circle_id),
-      circle_name: String(t.circle_name || t.circle_title || ''),
-      images: t.images || t.image || t.media || []
+      time: time,
+      vote: num(t.vote || t.vote_count || t.likes || metaVote.up || 0),
+      vote_set: !!(t.isset_up || t.vote_set || t.is_up || metaVote.isset_up),
+      comment_count: num(t.comment_count || t.comments || meta.comment || 0),
+      circle_id: num(circle.id || t.circle_id || 0),
+      circle_name: String(t.circle_name || t.circle_title || circle.name || ''),
+      images: images
     };
   }
 
@@ -486,7 +513,10 @@
       comments.locked = false;
       if (!res || !res.ok) return;
       const data = res.data || {};
-      const list = data.data || data.list || data.comments || [];
+      // 与 loadFeed 同理：代理可能已把站点 data 上抽一层，res.data 本身就是评论数组。
+      const list = Array.isArray(res.data)
+        ? res.data
+        : (data.data || data.list || data.comments || []);
       const pages = num(data.pages) || 1;
       comments.paged = paged;
       comments.pages = pages;
