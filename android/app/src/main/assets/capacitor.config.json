@@ -1,0 +1,13 @@
+{
+	"appId": "com.talkghost.reader",
+	"appName": "中国灵异网",
+	"webDir": "web",
+	"server": {
+		"cleartext": true,
+		"androidScheme": "http"
+	},
+	"android": {
+		"allowMixedContent": true
+	},
+	"ios": {}
+}

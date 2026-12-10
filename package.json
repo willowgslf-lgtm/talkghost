@@ -1,0 +1,29 @@
+{
+  "name": "talkghost-app",
+  "version": "1.0.0",
+  "description": "中国灵异网 · PWA 阅读器 + Capacitor 壳（内嵌本地代理）",
+  "main": "app.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "sync:web": "node scripts/sync-web.mjs",
+    "cap:sync": "npm run sync:web && npx cap copy android",
+    "android:build": "npm run cap:sync && cd android && gradlew.bat assembleDebug",
+    "android:test": "cd android && gradlew.bat :app:testDebugUnitTest"
+  },
+  "keywords": [
+    "capacitor",
+    "pwa"
+  ],
+  "license": "ISC",
+  "dependencies": {
+    "@capacitor/android": "^9.1.0",
+    "@capacitor/core": "^9.1.0",
+    "@capacitor/ios": "^9.1.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.6.3",
+    "typescript": "^7.0.2"
+  }
+}

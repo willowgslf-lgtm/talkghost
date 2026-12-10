@@ -1,0 +1,384 @@
+/**
+ * api.js — 全站唯一 fetch 出口。
+ *
+ * 契约：所有方法返回 Envelope，除 AbortError 外不抛异常。
+ *   Envelope = { ok, status, data, message, reason }
+ *   status: 0 网络/代理不可用 · 401 未登录 · 404 壳不支持 · 2xx 成功
+ *   reason: '' | 'auth' | 'param' | 'moderated' | 'network' | 'unsupported' | 'timeout' | 'engine'
+ *
+ * 上层只判 env.status === 401 / env.reason，不解析站点原始错误串。
+ */
+(function (TG) {
+  'use strict';
+
+  const DEFAULT_TIMEOUT = 15000;
+
+  /**
+   * 组装统一信封。
+   * @param {boolean} ok
+   * @param {number} status
+   * @param {*} data
+   * @param {string} [message]
+   * @param {string} [reason]
+   */
+  let lastAuthLost = 0;
+
+  /** 收到 401 时广播一次（30 秒去重），由 app.js 做静默登出 + 一次 toast。 */
+  function noteAuthLost() {
+    const now = Date.now();
+    if (now - lastAuthLost < 30000) return;
+    lastAuthLost = now;
+    if (TG.bus) TG.bus.emit('tg:auth-lost', { at: now });
+  }
+
+  function envelope(ok, status, data, message, reason) {
+    return {
+      ok: !!ok,
+      status: Number(status) || 0,
+      data: data === undefined ? null : data,
+      message: String(message || ''),
+      reason: String(reason || '')
+    };
+  }
+
+  /**
+   * 从站点 payload 里尽力提取一句中文错误文案（前端只 toast message）。
+   * @param {*} payload
+   * @returns {string}
+   */
+  function pickMessage(payload) {
+    if (!payload) return '';
+    if (typeof payload === 'string') return payload.slice(0, 200);
+    if (typeof payload === 'object') {
+      if (typeof payload.message === 'string') return payload.message;
+      if (typeof payload.error === 'string') return payload.error;
+      if (typeof payload.code === 'string' && typeof payload.message !== 'string') {
+        return payload.code;
+      }
+      const inner = payload.data;
+      if (inner && typeof inner === 'object') {
+        if (typeof inner.message === 'string') return inner.message;
+        if (typeof inner.error === 'string') return inner.error;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 错误分类（唯一实现点）。判定顺序：网络 → 登录 → 不可用 → 审核 → 参数 → 其它。
+   * 业务词（审核/频率）优先于登录关键词，避免把「评论太快」误判成会话过期。
+   * @param {Object} env
+   * @returns {string}
+   */
+  function classify(env) {
+    if (!env || env.ok) return '';
+    if (env.status === 0) return 'network';
+    if (env.status === 401) return 'auth';
+    if (env.status === 404) return 'unsupported';
+    const msg = String(env.message || '');
+    if (/审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿/.test(msg)) return 'moderated';
+    if (env.status >= 500) return 'network';
+    if (env.status === 400 || env.status === 422) return 'param';
+    if (/参数|缺少|不能为空|invalid|missing|required/i.test(msg)) return 'param';
+    return 'error';
+  }
+
+  /**
+   * 底层请求：统一超时、统一错误信封、统一 JSON 解析。
+   * @param {string} path
+   * @param {{method?:string, body?:*, timeout?:number, binary?:boolean, signal?:AbortSignal}} [opts]
+   * @returns {Promise<Object>} Envelope（binary 时附带 blob / cacheKey）
+   */
+  function request(path, opts) {
+    const options = opts || {};
+    const method = options.method || 'GET';
+    const timeout = Number(options.timeout) || DEFAULT_TIMEOUT;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(function () {
+      ctrl.abort();
+    }, timeout) : 0;
+
+    // 外部 signal 与本层超时 signal 需要联动
+    if (ctrl && options.signal) {
+      if (options.signal.aborted) ctrl.abort();
+      else options.signal.addEventListener('abort', function () {
+        ctrl.abort();
+      }, { once: true });
+    }
+
+    const init = { method: method, credentials: 'same-origin' };
+    if (ctrl) init.signal = ctrl.signal;
+    if (options.body !== undefined && options.body !== null) {
+      init.headers = { 'Content-Type': 'application/json' };
+      init.body = JSON.stringify(options.body);
+    }
+
+    return fetch(path, init).then(function (res) {
+      if (timer) clearTimeout(timer);
+      const status = res.status;
+      if (options.binary) {
+        if (!res.ok) {
+          // 服务端 JSON 里的 reason 更准确（edge_tts_missing / busy / timeout / engine）
+          return res.text().then(function (text) {
+            let body = null;
+            if (text) {
+              try {
+                body = JSON.parse(text);
+              } catch (err) {
+                body = null;
+              }
+            }
+            const msg = pickMessage(body) || '音频合成失败';
+            const reason = (body && body.reason)
+              ? String(body.reason)
+              : classify(envelope(false, status, null, text));
+            return envelope(false, status, null, msg, reason);
+          }).catch(function () {
+            return envelope(false, status, null, '音频合成失败', 'engine');
+          });
+        }
+        return res.blob().then(function (blob) {
+          const out = envelope(true, status, blob, '');
+          out.cacheKey = res.headers.get('X-TTS-Key') || '';
+          out.cacheHit = (res.headers.get('X-TTS-Cache') || '') === 'hit';
+          return out;
+        });
+      }
+      return res.text().then(function (text) {
+        let body = null;
+        if (text) {
+          try {
+            body = JSON.parse(text);
+          } catch (err) {
+            body = null;
+          }
+        }
+        if (!res.ok) {
+          const msg = pickMessage(body) || httpMessage(status);
+          if (status === 401) noteAuthLost();
+          return envelope(false, status, body, msg, classify(envelope(false, status, body, msg)));
+        }
+        if (body === null) return envelope(false, 502, null, '返回数据格式异常', 'parse');
+        return envelope(true, status, body, '');
+      });
+    }).catch(function (err) {
+      if (timer) clearTimeout(timer);
+      const aborted = err && (err.name === 'AbortError' || err.code === 20);
+      return envelope(
+        false,
+        aborted ? 0 : 0,
+        null,
+        aborted ? '请求超时，请重试' : '本地服务未启动 · 仅离线阅读',
+        aborted ? 'timeout' : 'network'
+      );
+    });
+  }
+
+  /** HTTP 状态码兜底文案（不含站点内部提示时使用）。 */
+  function httpMessage(status) {
+    if (status === 401) return '请先登录';
+    if (status === 403) return '没有权限';
+    if (status === 404) return '内容不存在';
+    if (status >= 500) return '服务暂时不可用，请稍后重试';
+    return '请求失败，请稍后重试';
+  }
+
+  /**
+   * `/api/call` 二次归一：HTTP 200 但站点返回非 200 时也要变成失败信封。
+   * @param {Object} raw
+   * @returns {Object} Envelope
+   */
+  function normalizeCall(raw) {
+    if (raw.status === 0) return raw;
+    const body = raw.data || {};
+    const siteStatus = Number(body.status) || 0;
+    const payload = body.data;
+    // 站点 postVote / commentVote 会用裸 false 表示「操作未被接受」；
+    // 即使代理回 ok:true 也不能当成点赞成功，否则前端回滚逻辑永远走不到。
+    const scalarFailed = payload === false || payload === 0;
+    if (raw.ok && body.ok !== false && (siteStatus === 0 || siteStatus === 200) && !scalarFailed) {
+      return envelope(true, 200, payload, '');
+    }
+    const status = siteStatus || raw.status || 502;
+    const msg = pickMessage(payload) || raw.message ||
+      (scalarFailed ? '站点未接受本次操作，请重试' : httpMessage(status));
+    // 站点用 user_error 表达未登录，归一成 401 供上层统一处理
+    const authish = /请先登录|未登录|user_error|rest_forbidden|需要登录/.test(msg);
+    const finalStatus = authish ? 401 : status;
+    const reason = (typeof body.reason === 'string' && body.reason) ||
+      (authish ? 'auth' : classify(envelope(false, finalStatus, payload, msg)));
+    return envelope(false, finalStatus, payload, msg, reason);
+  }
+
+  const api = {
+    /** 原始 GET（仅 /api/* 同源路径）。 */
+    get: function (path, opts) {
+      return request(path, Object.assign({ method: 'GET' }, opts || {}));
+    },
+    /** 原始 POST。 */
+    post: function (path, body, opts) {
+      return request(path, Object.assign({ method: 'POST', body: body || {} }, opts || {}));
+    },
+    /**
+     * 站点接口透传（b2/v1）。
+     * @param {string} endpoint
+     * @param {Object} [params]
+     * @param {{timeout?:number, signal?:AbortSignal}} [opts]
+     */
+    call: function (endpoint, params, opts) {
+      const payload = Object.assign({ endpoint: String(endpoint || '') }, params || {});
+      return request('/api/call', Object.assign({ method: 'POST', body: payload }, opts || {}))
+        .then(normalizeCall);
+    },
+    /** 会话探活：proxy 存活即 ok，是否登录看 data.ok；带上 30 天有效期的 expiresAt。 */
+    status: function () {
+      return request('/api/status', { timeout: 6000 }).then(function (raw) {
+        if (raw.status === 0) return raw;
+        const body = raw.data || {};
+        return envelope(true, raw.status, {
+          ok: !!body.ok,
+          user: body.user || null,
+          expiresAt: body.expiresAt || ''
+        }, '');
+      });
+    },
+    /** 登录（成功后代理下发 tg_session Cookie）。 */
+    login: function (username, password) {
+      return request('/api/login', {
+        method: 'POST',
+        body: { username: String(username || ''), password: String(password || '') },
+        timeout: 20000
+      }).then(function (raw) {
+        if (raw.status === 0) return raw;
+        const body = raw.data || {};
+        if (raw.ok && body.ok) {
+          return envelope(true, raw.status, {
+            user: body.user || null,
+            expiresAt: body.expiresAt || ''
+          }, '');
+        }
+        const msg = pickMessage(body) || httpMessage(raw.status);
+        // 登录失败 ≠ 会话过期：这里不广播 tg:auth-lost
+        return envelope(false, raw.status, null, msg, raw.status === 401 ? 'auth' : classify(raw));
+      });
+    },
+    logout: function () {
+      return request('/api/logout', { method: 'POST', body: {} });
+    },
+    /** 单篇正文（WAF 可能拦截 → 502，上层必须降级不白屏）。 */
+    article: function (id) {
+      return request('/api/article/' + encodeURIComponent(String(id || '')), { timeout: 20000 })
+        .then(function (raw) {
+          if (raw.status === 0) return raw;
+          const body = raw.data || {};
+          if (raw.ok && body.ok && body.article) return envelope(true, raw.status, body.article, '');
+          return envelope(false, raw.status || 502, null, pickMessage(body) || '正文抓取失败', classify(envelope(false, raw.status, body, pickMessage(body))));
+        });
+    },
+    /** 作者页（本地索引缺失时的兜底）。 */
+    author: function (key) {
+      return request('/api/author/' + encodeURIComponent(String(key || '')), { timeout: 20000 })
+        .then(function (raw) {
+          if (raw.status === 0) return raw;
+          const body = raw.data || {};
+          if (raw.ok && body.ok) return envelope(true, raw.status, { author: body.author, posts: body.posts || [] }, '');
+          return envelope(false, raw.status || 502, null, pickMessage(body) || '作者信息没加载出来', classify(raw));
+        });
+    },
+    /** 增量同步。 */
+    sync: function (after, limit) {
+      const query = '?after=' + encodeURIComponent(String(after || '')) + '&limit=' + String(limit || 20);
+      return request('/api/sync' + query, { timeout: 20000 }).then(function (raw) {
+        if (raw.status === 0) return raw;
+        const body = raw.data || {};
+        if (raw.ok && body.ok) return envelope(true, raw.status, body, '');
+        return envelope(false, raw.status || 502, null, pickMessage(body) || '同步失败', classify(raw));
+      });
+    },
+    /**
+     * TTS 能力探测。
+     * 404（Android 壳未知路由）与 ok:false（未安装 edge-tts）都要能区分，故不走 call 归一。
+     */
+    ttsStatus: function () {
+      return request('/api/tts/status', { timeout: 6000 }).then(function (raw) {
+        if (raw.status === 0) return raw;
+        const body = raw.data || {};
+        const ok = raw.status === 200 && body.ok !== false;
+        return envelope(ok, raw.status, body, pickMessage(body) || (ok ? '' : '语音服务不可用'), ok ? '' : 'engine');
+      });
+    },
+    /**
+     * 读取当前账号的转生码（原生代理缓存 24h，失败带 reason 且 HTTP 200）。
+     * Envelope.data 为字符串 code，失败时为空串。
+     */
+    rebirthCode: function () {
+      return request('/api/rebirth-code', { timeout: 20000 }).then(function (raw) {
+        if (raw.status === 0) return raw;
+        const body = raw.data || {};
+        const ok = !!body.ok && !!body.code;
+        return envelope(
+          ok,
+          raw.status,
+          ok ? String(body.code) : '',
+          body.message || (ok ? '' : '暂时取不到转生码'),
+          body.reason || (ok ? '' : classify(raw))
+        );
+      });
+    },
+    /**
+     * 预加载本地 TTS 模型（登录成功后 fire-and-forget 调用）。
+     * 原生端立即返回，模型在后台线程加载；不阻塞 UI，失败也静默降级。
+     */
+    ttsPreload: function () {
+      return request('/api/tts/preload', { method: 'POST', timeout: 3000 }).then(function (raw) {
+        if (raw.status === 0) return raw;
+        const body = raw.data || {};
+        return envelope(raw.status === 200 && body.ok !== false, raw.status, body, '', '');
+      });
+    },
+    /**
+     * 合成一段语音（POST JSON，音频以 blob 返回）。
+     * @param {{text:string, voice:string, rate:number}} params
+     * @param {AbortSignal} [signal]
+     */
+    tts: function (params, signal) {
+      const p = params || {};
+      return request('/api/tts', {
+        method: 'POST',
+        body: { text: String(p.text || ''), voice: String(p.voice || ''), rate: Number(p.rate) || 1 },
+        binary: true,
+        // 3.0.5：LOW 档首选云端合成，CloudRun 冷启动可能超过 30s；
+        // 这里放宽到 60s，原生侧本地/云端失败会更快返回错误，不会白等。
+        timeout: 60000,
+        signal: signal
+      }).then(function (raw) {
+        if (raw.ok) return raw;
+        return envelope(false, raw.status || 503, null, raw.message || '音频合成失败', raw.reason || 'engine');
+      });
+    },
+    /**
+     * WP 原生接口最小透传（评论提交兼容链 B 步使用）。
+     * @param {{path:string, method?:string, body?:*}} opts
+     */
+    wp: function (opts) {
+      const o = opts || {};
+      return request('/api/wp', {
+        method: 'POST',
+        body: { path: String(o.path || ''), method: String(o.method || 'GET'), body: o.body || {} }
+      }).then(function (raw) {
+        if (raw.status === 0) return raw;
+        const body = raw.data || {};
+        const status = Number(body.status) || raw.status;
+        if (raw.ok && body.ok && status < 400) return envelope(true, status, body.data, '');
+        const msg = pickMessage(body) || pickMessage(body.data) || httpMessage(status);
+        const finalStatus = /请先登录|未登录/.test(msg) ? 401 : status;
+        return envelope(false, finalStatus, body.data, msg, classify(envelope(false, finalStatus, null, msg)));
+      });
+    },
+    classify: classify,
+    envelope: envelope,
+    pickMessage: pickMessage
+  };
+
+  TG.api = api;
+})(window.TG = window.TG || {});

@@ -1,0 +1,732 @@
+/**
+ * overlays.js — 覆盖层内容：搜索（60）、作者页（40）、登录（80）、通用底部面板（70）。
+ *
+ * 只负责「层内画什么、点了做什么」；压栈/滚动锁/返回键由 TG.ui.stack 统一处理。
+ * 表单区（登录 / 搜索输入）在打开后不再整体重绘，避免丢焦点。
+ */
+(function (TG) {
+  'use strict';
+
+  const U = TG.util;
+  const esc = U.esc;
+  const icon = U.icon;
+  const ui = TG.ui;
+
+  /* ==========================================================================
+   * 搜索（层 60）
+   * ========================================================================== */
+
+  let searchInput = null;
+  let searchBody = null;
+
+  function recentList() {
+    const list = TG.store.get('recent_search', []);
+    return Array.isArray(list) ? list.slice(0, 8) : [];
+  }
+
+  function pushRecent(kw) {
+    const key = String(kw || '').trim();
+    if (!key) return;
+    const list = recentList().filter(function (item) {
+      return item !== key;
+    });
+    list.unshift(key);
+    TG.store.set('recent_search', list.slice(0, 8));
+  }
+
+  function idleHTML() {
+    const recent = recentList();
+    const chips = recent.length
+      ? recent.map(function (kw) {
+        return '<button class="tg-chip" type="button" data-action="search-recent" data-q="' + esc(kw) + '">' + esc(kw) + '</button>';
+      }).join('')
+      : '<span class="tg-search__hint">输入关键词，例如「鬼压床」「梦境」</span>';
+    return '<div class="tg-search__block">' +
+        '<div class="tg-search__blockhead">最近搜索' +
+        (recent.length ? '<button class="tg-search__clear" type="button" data-action="recent-clear">清空</button>' : '') +
+        '</div>' +
+        '<div class="tg-chips">' + chips + '</div>' +
+      '</div>' +
+      '<div class="tg-search__block">' +
+        '<div class="tg-search__blockhead">大家都在搜</div>' +
+        '<div class="tg-chips">' +
+          '<button class="tg-chip" type="button" data-action="search-recent" data-q="讨来斋">讨来斋</button>' +
+          '<button class="tg-chip" type="button" data-action="search-recent" data-q="地府打工人">地府打工人</button>' +
+          '<button class="tg-chip" type="button" data-action="search-recent" data-q="鬼压床">鬼压床</button>' +
+        '</div>' +
+      '</div>';
+  }
+
+  function resultsHTML(kw) {
+    const items = TG.data.search(kw);
+    if (!items.length) {
+      return '<div class="tg-search__count">找到 0 篇</div>' +
+        TG.ui.empty({
+          icon: 'i-search',
+          title: '没有找到「' + kw + '」',
+          desc: '换个词，或去书库按分类看',
+          action: { label: '打开书库', action: 'to-library' }
+        });
+    }
+    return '<div class="tg-search__count">找到 ' + items.length + ' 篇 · 关键词「' + esc(kw) + '」</div>' +
+      '<div class="tg-list">' + items.map(function (item) {
+        return ui.row.c(item, { kw: kw });
+      }).join('') + '</div>';
+  }
+
+  function runSearch() {
+    if (!searchBody || !searchInput) return;
+    const kw = String(searchInput.value || '').trim();
+    searchBody.innerHTML = kw ? resultsHTML(kw) : idleHTML();
+  }
+
+  const onInput = U.debounce(function () {
+    runSearch();
+  }, 200);
+
+  function openSearch() {
+    const el = ui.layer('search');
+    if (!el) return;
+    el.innerHTML = '<div class="tg-search">' +
+      '<div class="tg-search__bar">' +
+        '<button class="tg-iconbtn" type="button" aria-label="返回" data-action="close" data-layer="search">' + icon('i-back') + '</button>' +
+        '<div class="tg-search__field">' + icon('i-search') +
+          '<input class="tg-search__input" id="searchInput" type="search" autocomplete="off" placeholder="搜索故事标题或内容" aria-label="搜索故事标题或内容" />' +
+        '</div>' +
+        '<button class="tg-iconbtn" type="button" aria-label="清空" data-action="search-clear">' + icon('i-close') + '</button>' +
+      '</div>' +
+      '<div class="tg-search__body" data-ref="searchBody"></div>' +
+      '</div>';
+    searchInput = el.querySelector('#searchInput');
+    searchBody = el.querySelector('[data-ref="searchBody"]');
+    if (searchInput) {
+      searchInput.addEventListener('input', onInput);
+      searchInput.addEventListener('change', function () {
+        pushRecent(searchInput.value);
+      });
+    }
+    ui.stack.push('search');
+    searchBody.innerHTML = idleHTML();
+    U.raf(function () {
+      if (searchInput) searchInput.focus();
+    });
+  }
+
+  /* ==========================================================================
+   * 作者页（层 40）
+   * ========================================================================== */
+
+  function openAuthor(key) {
+    const el = ui.layer('author');
+    if (!el) return;
+    const author = TG.data.authorOf(key);
+    const bar = '<div class="tg-bar">' +
+      '<button class="tg-iconbtn" type="button" aria-label="返回" data-action="close" data-layer="author">' + icon('i-back') + '</button>' +
+      '<div class="tg-bar__title">作者主页</div>' +
+      (author && author.url
+        ? '<a class="tg-iconbtn" href="' + esc(author.url) + '" target="_blank" rel="noopener noreferrer" aria-label="在浏览器打开作者主页">' + icon('i-link') + '</a>'
+        : '<span class="tg-iconbtn is-placeholder" aria-hidden="true"></span>') +
+      '</div>';
+
+    if (!author) {
+      el.innerHTML = bar + '<div class="tg-layer__body">' + ui.empty({
+        icon: 'i-user',
+        title: '这位作者暂无收录文章',
+        desc: '内容同步后会出现'
+      }) + '</div>';
+    } else {
+      const bio = author.bio
+        ? '<div class="tg-authorbio is-clamp" data-ref="bio">' + esc(author.bio) + '</div>' +
+          '<button class="tg-authorbio__more" type="button" data-action="bio-more">展开</button>'
+        : '';
+      el.innerHTML = bar +
+        '<div class="tg-layer__body">' +
+          '<div class="tg-authorhead">' +
+            ui.avatar(author.name, author.avatar, 'tg-avatar--72') +
+            '<div class="tg-authorhead__main">' +
+              '<div class="tg-authorhead__name">' + esc(author.name) + '</div>' +
+              '<div class="tg-authorhead__sub">' + esc(author.key) + ' · 共 ' + author.posts.length + ' 篇</div>' +
+            '</div>' +
+          '</div>' +
+          bio +
+          '<div class="tg-authorhead__hr"></div>' +
+          '<div class="tg-sec__head"><h2 class="tg-sec__title">他的文章</h2>' +
+            '<span class="tg-sec__count">' + author.posts.length + ' 篇</span></div>' +
+          '<div class="tg-list">' + author.posts.map(function (item) {
+            return ui.row.c(item);
+          }).join('') + '</div>' +
+        '</div>';
+    }
+    ui.stack.push('author');
+  }
+
+  /* ==========================================================================
+   * 登录（层 80）
+   * ========================================================================== */
+
+  let pending = null;
+  let authBusy = false;
+
+  function authHTML(reasonText) {
+    return '<div class="tg-auth">' +
+      '<div class="tg-auth__panel">' +
+        '<button class="tg-iconbtn tg-auth__close" type="button" aria-label="关闭" data-action="close" data-layer="auth">' + icon('i-close') + '</button>' +
+        '<div class="tg-auth__seal" aria-hidden="true">灵</div>' +
+        '<h2 class="tg-auth__title">登录中国灵异网</h2>' +
+        '<p class="tg-auth__note">账号只发往 talkghost.com</p>' +
+        (reasonText ? '<p class="tg-auth__reason">' + esc(reasonText) + '</p>' : '') +
+        '<form class="tg-auth__form" novalidate>' +
+          '<label class="tg-field">' +
+            '<span class="tg-field__label">邮箱 / 用户名</span>' +
+            '<input class="tg-input" id="authUser" type="text" autocomplete="username" required />' +
+          '</label>' +
+          '<label class="tg-field">' +
+            '<span class="tg-field__label">密码</span>' +
+            '<input class="tg-input" id="authPass" type="password" autocomplete="current-password" required />' +
+          '</label>' +
+          '<div class="tg-auth__err" role="alert"></div>' +
+          '<button class="tg-btn tg-btn--primary tg-btn--block" type="submit">登录并同步</button>' +
+        '</form>' +
+        '<p class="tg-auth__foot">若站点要求验证码，请先在网页端完成</p>' +
+        '<p class="tg-auth__foot">登录后 30 天内免登录；密码不保存，仅本机保留站点会话。</p>' +
+      '</div>' +
+      '</div>';
+  }
+
+  function openAuth(opts) {
+    const el = ui.layer('auth');
+    if (!el) return;
+    pending = opts || null;
+    authBusy = false;
+    el.innerHTML = authHTML(pending && pending.reason ? pending.reason : '');
+    const form = el.querySelector('.tg-auth__form');
+    if (form) form.addEventListener('submit', onSubmitAuth);
+    ui.stack.push('auth');
+    U.raf(function () {
+      const input = el.querySelector('#authUser');
+      if (input) input.focus();
+    });
+  }
+
+  function onSubmitAuth(ev) {
+    ev.preventDefault();
+    if (authBusy) return;
+    const el = ui.layer('auth');
+    const user = el.querySelector('#authUser');
+    const pass = el.querySelector('#authPass');
+    const err = el.querySelector('.tg-auth__err');
+    const btn = el.querySelector('button[type="submit"]');
+    if (!user || !pass || !btn) return;
+    if (!user.value.trim() || !pass.value) {
+      if (err) err.textContent = '请输入账号和密码';
+      return;
+    }
+    authBusy = true;
+    btn.disabled = true;
+    btn.textContent = '登录中…';
+    if (err) err.textContent = '';
+    TG.api.login(user.value, pass.value).then(function (env) {
+      authBusy = false;
+      if (!env.ok) {
+        btn.disabled = false;
+        btn.textContent = '登录并同步';
+        if (err) err.textContent = env.message || '登录失败';
+        return;
+      }
+      const payload = env.data || {};
+      TG.state.set({
+        session: {
+          ok: true,
+          user: payload.user || null,
+          expiresAt: payload.expiresAt || ''
+        }
+      });
+      TG.bus.emit('tg:session', TG.state.get('session'));
+      ui.stack.pop();
+      TG.toast('登录成功');
+      // 3.0.5：登录回调已移除 ttsPreload —— 3.0.4 在这里触发 63MB ONNX 模型加载，
+      // native OOM 会直接杀掉主进程（用户实测「登录也闪退」）。朗读改为首次点击时
+      // 由原生三层引擎按需处理：本地隔离进程 / 云端合成 / 系统语音，登录阶段零模型加载。
+      const replay = pending && typeof pending.replay === 'function' ? pending.replay : null;
+      pending = null;
+      if (replay) setTimeout(replay, 260);
+    });
+  }
+
+  /* ==========================================================================
+   * 底部面板（层 70）
+   * ========================================================================== */
+
+  function sheetShell(title, body) {
+    return '<div class="tg-sheet" role="document">' +
+      '<div class="tg-sheet__grab" aria-hidden="true"></div>' +
+      '<div class="tg-sheet__head">' +
+        '<span class="tg-sheet__title">' + esc(title) + '</span>' +
+        '<button class="tg-iconbtn" type="button" aria-label="关闭" data-action="close" data-layer="sheet">' + icon('i-close') + '</button>' +
+      '</div>' +
+      '<div class="tg-sheet__body">' + body + '</div>' +
+      '</div>';
+  }
+
+  function fontRow(scale) {
+    return '<div class="tg-fontrow">' +
+      '<button class="tg-fontrow__step" type="button" data-action="font-dec" aria-label="减小字号">A−</button>' +
+      '<span class="tg-fontrow__value">' + Math.round(scale * 100) + '%</span>' +
+      '<button class="tg-fontrow__step" type="button" data-action="font-inc" aria-label="增大字号">A+</button>' +
+      '</div>';
+  }
+
+  /* --------------------------------------------------------------------------
+   * 阅读背景照片状态（面板内同步展示，真实值由 TG.media 异步校准）
+   *   photoReady —— 是否已存有照片（先读 localStorage 老值做初值，避免首帧闪「未设置」）
+   *   photoThumb —— 缩略图 dataURL（96px/JPEG，几 KB，存在 localStorage，不进 IDB 大对象）
+   * ------------------------------------------------------------------------ */
+
+  let photoReady = !!TG.store.get('bg_photo', '');
+  let photoThumb = String(TG.store.get('bg_photo_thumb', '') || '');
+
+  function prefsBody() {
+    const p = TG.state.get('prefs');
+    const bgModes = [
+      { key: 'default', label: '默认' },
+      { key: 'clear', label: '清晰' },
+      { key: 'photo', label: '照片' }
+    ];
+    return '<div class="tg-sheet__group">' +
+        '<div class="tg-sheet__label">主题</div>' +
+        '<div class="tg-sheet__opts">' +
+          '<button class="tg-sheet__opt' + (p.theme === 'dark' ? ' is-active' : '') + '" type="button" data-action="sheet-theme" data-theme="dark">暗色</button>' +
+          '<button class="tg-sheet__opt' + (p.theme === 'light' ? ' is-active' : '') + '" type="button" data-action="sheet-theme" data-theme="light">日间</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="tg-sheet__group">' +
+        '<div class="tg-sheet__label">正文字号（仅影响阅读页正文）</div>' +
+        fontRow(p.fontScale) +
+      '</div>' +
+      '<div class="tg-sheet__group">' +
+        '<div class="tg-sheet__label">阅读背景</div>' +
+        '<div class="tg-sheet__opts">' + bgModes.map(function (mode) {
+          return '<button class="tg-sheet__opt' + (p.bg === mode.key ? ' is-active' : '') + '" type="button" data-action="bg-mode" data-bg="' + mode.key + '">' + mode.label + '</button>';
+        }).join('') + '</div>' +
+        '<div class="tg-sheet__row">' +
+          (photoReady && photoThumb ? '<img class="tg-sheet__thumb" src="' + esc(photoThumb) + '" alt="" />' : '') +
+          '<button class="tg-sheet__link" type="button" data-action="bg-pick">选择照片</button>' +
+          '<span class="tg-sheet__hint">' + (photoReady ? '已设置' : '未设置') + '</span>' +
+          (photoReady ? '<button class="tg-sheet__link is-danger" type="button" data-action="bg-clear">清除</button>' : '') +
+        '</div>' +
+        '<input type="file" id="bgUpload" accept="image/*" hidden />' +
+      '</div>';
+  }
+
+  /* ---- 阅读背景照片：先压缩再存 IndexedDB（IDB 无 5MB 配额，但仍压到 ~1.6MB 控内存） ---- */
+
+  /** dataURL 长度上限（约 2.2M 字符 ≈ 1.6MB 二进制），IndexedDB 完全放得下。 */
+  const PHOTO_MAX_LEN = Math.round(2.2 * 1024 * 1024);
+  /** 硬上限：所有档位都超限时最多接受 3M 字符，再大就判失败，避免把 WebView 拖死。 */
+  const PHOTO_HARD_MAX_LEN = 3 * 1024 * 1024;
+  /** 逐级降级：先 1920px/q0.82，仍过长则缩小尺寸并降质，保证低配机上也能存下。 */
+  const PHOTO_TIERS = [
+    { edge: 1920, q: 0.82 },
+    { edge: 1600, q: 0.7 },
+    { edge: 1280, q: 0.6 },
+    { edge: 1024, q: 0.5 }
+  ];
+  /** 面板缩略图边长（px）。 */
+  const PHOTO_THUMB_EDGE = 96;
+
+  /**
+   * 用 <canvas> 把已解码图片压成 JPEG dataURL。
+   * 按 PHOTO_TIERS 逐级降级直到长度落入 PHOTO_MAX_LEN；全不满足则用最后一个档位的结果，
+   * 但必须低于 PHOTO_HARD_MAX_LEN，否则返回 null（由上层提示失败，绝不误报成功）。
+   * @param {HTMLImageElement} img 已解码的图片
+   * @returns {string|null} 压缩后的 dataURL；无法处理 / 过大返回 null
+   */
+  function photoDataURL(img) {
+    if (!img) return null;
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (!w || !h) return null;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext ? canvas.getContext('2d') : null;
+    if (!ctx) return null;
+    let best = null;
+    for (let i = 0; i < PHOTO_TIERS.length; i += 1) {
+      const tier = PHOTO_TIERS[i];
+      const scale = Math.min(1, tier.edge / Math.max(w, h));
+      const tw = Math.max(1, Math.round(w * scale));
+      const th = Math.max(1, Math.round(h * scale));
+      canvas.width = tw;
+      canvas.height = th;
+      // JPEG 无透明通道：先铺白底，避免透明 PNG 转 JPEG 后发黑
+      // （设置 canvas.width/height 会重置上下文状态，所以每档都要重新设色）
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, tw, th);
+      ctx.drawImage(img, 0, 0, tw, th);
+      let url = '';
+      try {
+        url = canvas.toDataURL('image/jpeg', tier.q);
+      } catch (err) {
+        continue;
+      }
+      if (!url || url.length < 32) continue;
+      best = url;
+      if (url.length <= PHOTO_MAX_LEN) return url;
+    }
+    if (best && best.length < PHOTO_HARD_MAX_LEN) return best;
+    return null;
+  }
+
+  /**
+   * 生成面板用的小缩略图（几 KB），存在 localStorage 供下次打开面板同步展示。
+   * @param {HTMLImageElement} img 已解码的图片
+   * @returns {string} 缩略图 dataURL；失败返回 ''
+   */
+  function photoThumbURL(img) {
+    if (!img) return '';
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (!w || !h) return '';
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext ? canvas.getContext('2d') : null;
+    if (!ctx) return '';
+    const scale = Math.min(1, PHOTO_THUMB_EDGE / Math.max(w, h));
+    const tw = Math.max(1, Math.round(w * scale));
+    const th = Math.max(1, Math.round(h * scale));
+    canvas.width = tw;
+    canvas.height = th;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, tw, th);
+    try {
+      ctx.drawImage(img, 0, 0, tw, th);
+      return canvas.toDataURL('image/jpeg', 0.5);
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /**
+   * 读取图片文件并解码为 <img>（兼容低配 WebView 的 FileReader 路径）。
+   * @param {File} file
+   * @returns {Promise<HTMLImageElement>}
+   */
+  function decodePhoto(file) {
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onerror = function () { reject(new Error('read')); };
+      reader.onload = function () {
+        const img = new Image();
+        img.onerror = function () { reject(new Error('decode')); };
+        img.onload = function () { resolve(img); };
+        img.src = String(reader.result || '');
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  /**
+   * 存照片：TG.media（IndexedDB）优先，模块缺失时退回 localStorage。
+   * @param {string} dataUrl
+   * @returns {Promise<boolean>}
+   */
+  function savePhoto(dataUrl) {
+    if (TG.media && typeof TG.media.setPhoto === 'function') {
+      return TG.media.setPhoto(dataUrl).then(function (ok) {
+        return ok === true;
+      });
+    }
+    return Promise.resolve(TG.store.set('bg_photo', dataUrl) === true);
+  }
+
+  /**
+   * 异步校准照片状态（每次打开面板都跑一遍）：IDB 里有照片 → 「已设置」+ 缩略图。
+   * 状态没变就不重绘，避免面板抖动/循环。
+   */
+  function syncPhotoState() {
+    if (!TG.media || typeof TG.media.getPhoto !== 'function') return;
+    TG.media.getPhoto().then(function (url) {
+      const has = !!url;
+      if (has === photoReady) return;
+      photoReady = has;
+      if (!has) {
+        photoThumb = '';
+        TG.store.del('bg_photo_thumb');
+      }
+      if (ui.stack.top() && ui.stack.top().name === 'sheet') sheets.open('prefs', { replace: true });
+    }).catch(function () {
+      /* 读失败就按当前状态展示，不打扰用户 */
+    });
+  }
+
+  function bindBgUpload() {
+    const input = document.getElementById('bgUpload');
+    if (!input) return;
+    const pickBtn = document.querySelector('[data-action="bg-pick"]');
+    let busy = false;
+
+    /** 复位忙状态。任何分支都必须走这里，否则 busy 卡住会让后续点击全部变成「没反应」。 */
+    function idle() {
+      busy = false;
+      if (pickBtn) pickBtn.disabled = false;
+      try {
+        input.value = '';
+      } catch (err) {
+        /* 老 WebView 偶发抛错，忽略 */
+      }
+    }
+
+    function pick() {
+      if (busy) return;
+      // 先清空 value：不清的话「再次选择同一张照片」不会触发 change（用户体感就是点了没反应）
+      try {
+        input.value = '';
+      } catch (err) {
+        /* ignore */
+      }
+      input.click();
+    }
+
+    // 显式按钮路径：不依赖 <label for> 的转发行为（各 WebView 对 hidden input 支持不一致）
+    if (pickBtn) {
+      pickBtn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        pick();
+      });
+    }
+
+    input.addEventListener('change', function () {
+      if (busy) return;
+      const file = input.files && input.files[0];
+      if (!file) return; // 用户取消选择
+      if (!/^image\//.test(file.type || '')) {
+        TG.toast('请选择图片文件', 'warn');
+        idle();
+        return;
+      }
+      busy = true;
+      if (pickBtn) pickBtn.disabled = true;
+      TG.toast('正在处理照片…');
+      decodePhoto(file).then(function (img) {
+        const dataUrl = photoDataURL(img);
+        if (!dataUrl) return { ok: false, thumb: '' };
+        return savePhoto(dataUrl).then(function (saved) {
+          return { ok: saved === true, thumb: saved === true ? photoThumbURL(img) : '' };
+        });
+      }).then(function (res) {
+        idle();
+        // 只有真正落盘成功才改偏好，绝不误报成功
+        if (!res.ok) {
+          TG.toast('照片保存失败，请换一张更小的图片', 'warn');
+          return;
+        }
+        photoReady = true;
+        photoThumb = res.thumb || '';
+        if (photoThumb) TG.store.set('bg_photo_thumb', photoThumb);
+        TG.prefs.save({ bg: 'photo' });
+        TG.toast('背景已更新');
+        // 立刻重刷阅读页背景，用户不必重开文章才能看到效果
+        if (TG.reader && typeof TG.reader.refreshBg === 'function') TG.reader.refreshBg();
+        // 异步压缩期间面板可能已关闭：仅当栈顶仍是 sheet 时才原地重绘（带缩略图）
+        if (ui.stack.top() && ui.stack.top().name === 'sheet') {
+          sheets.open('prefs', { replace: true });
+        }
+      }).catch(function () {
+        idle();
+        TG.toast('照片读取失败，请换一张图片', 'warn');
+      });
+    });
+
+    // 面板打开时校准真实状态（照片可能存在 IDB 里，同步读不到）
+    syncPhotoState();
+  }
+
+  const SHEETS = {
+    prefs: function () {
+      return {
+        title: '阅读偏好',
+        body: prefsBody(),
+        after: bindBgUpload
+      };
+    },
+    font: function () {
+      const p = TG.state.get('prefs');
+      return {
+        title: '正文字号',
+        body: '<div class="tg-sheet__group">' + fontRow(p.fontScale) +
+          '<div class="tg-sheet__hint">拖动无效时可点 A− / A+，字号范围 85%–130%</div></div>',
+        after: null
+      };
+    },
+    about: function () {
+      return {
+        title: '关于',
+        body: '<div class="tg-sheet__group tg-about">' +
+          '<div class="tg-about__seal" aria-hidden="true">灵</div>' +
+          '<div class="tg-about__name">中国灵异网 · 夜读</div>' +
+          '<div class="tg-about__ver">v2.0 · 零构建 PWA</div>' +
+          '<div class="tg-about__foot">内容来自 talkghost.com 公开页面，仅供个人阅读。<br />版权归原作者及原网站所有。</div>' +
+          '</div>',
+        after: null
+      };
+    },
+    'clear-bookmarks': function () {
+      const count = TG.data.bookmarks().length;
+      return {
+        title: '清空收藏',
+        body: '<div class="tg-sheet__group">' +
+          '<div class="tg-sheet__hint">将移除本地 ' + count + ' 篇收藏（不影响站点收藏）</div>' +
+          '<div class="tg-sheet__opts tg-sheet__opts--stack">' +
+          '<button class="tg-btn tg-btn--danger tg-btn--block" type="button" data-action="clear-bookmarks-do">清空收藏</button>' +
+          '<button class="tg-btn tg-btn--ghost tg-btn--block" type="button" data-action="close" data-layer="sheet">取消</button>' +
+          '</div></div>',
+        after: null
+      };
+    }
+  };
+
+  const sheets = {
+    /**
+     * @param {string} kind prefs | font | about | clear-bookmarks
+     * @param {{replace?:boolean}} [opts] replace=true 且栈顶已是 sheet 时只重绘、不压栈
+     */
+    open: function (kind, opts) {
+      const el = ui.layer('sheet');
+      const build = SHEETS[kind] || SHEETS.prefs;
+      const cfg = build();
+      if (!el) return;
+      const top = ui.stack.top();
+      const replace = !!(opts && opts.replace) && !!top && top.name === 'sheet';
+      el.innerHTML = sheetShell(cfg.title, cfg.body);
+      if (!replace) ui.stack.push('sheet', { kind: kind });
+      // after 在 replace 模式下同样执行，保证 file input 每次重绘都重新绑定
+      if (typeof cfg.after === 'function') cfg.after();
+    }
+  };
+
+  /* ==========================================================================
+   * 交互注册
+   * ========================================================================== */
+
+  ui.on('open-search', function () {
+    openSearch();
+  });
+
+  ui.on('open-author', function (el) {
+    openAuthor(el.getAttribute('data-key') || '');
+  });
+
+  ui.on('login', function () {
+    openAuth({ reason: '' });
+  });
+
+  ui.on('search-clear', function () {
+    if (!searchInput) return;
+    searchInput.value = '';
+    runSearch();
+    searchInput.focus();
+  });
+
+  ui.on('search-recent', function (el) {
+    const kw = el.getAttribute('data-q') || '';
+    if (!searchInput) return;
+    searchInput.value = kw;
+    pushRecent(kw);
+    runSearch();
+  });
+
+  ui.on('recent-clear', function () {
+    TG.store.del('recent_search');
+    runSearch();
+  });
+
+  ui.on('to-library', function () {
+    ui.stack.popAll();
+    TG.bus.emit('tg:tab', 'library');
+  });
+
+  ui.on('bio-more', function (el) {
+    const bio = ui.layer('author') && ui.layer('author').querySelector('[data-ref="bio"]');
+    if (bio) bio.classList.remove('is-clamp');
+    el.hidden = true;
+  });
+
+  ui.on('sheet-theme', function (el) {
+    const theme = el.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+    TG.prefs.save({ theme: theme });
+    sheets.open('prefs', { replace: true });
+    TG.toast(theme === 'light' ? '已切换到日间' : '已切换到暗色');
+  });
+
+  ui.on('font-dec', function () {
+    const p = TG.state.get('prefs');
+    TG.prefs.save({ fontScale: U.clamp(p.fontScale - 0.05, 0.85, 1.3) });
+    sheets.open('font');
+  });
+
+  ui.on('font-inc', function () {
+    const p = TG.state.get('prefs');
+    TG.prefs.save({ fontScale: U.clamp(p.fontScale + 0.05, 0.85, 1.3) });
+    sheets.open('font');
+  });
+
+  ui.on('bg-mode', function (el) {
+    const bg = el.getAttribute('data-bg') || 'default';
+    /** 真正切到照片模式。 */
+    const commitPhoto = function () {
+      photoReady = true;
+      TG.prefs.save({ bg: 'photo' });
+      sheets.open('prefs', { replace: true });
+    };
+    if (bg !== 'photo') {
+      TG.prefs.save({ bg: bg });
+      sheets.open('prefs', { replace: true });
+      return;
+    }
+    if (photoReady) {
+      commitPhoto();
+      return;
+    }
+    // 照片存在 IndexedDB 里，同步判断不了，走异步确认
+    if (!TG.media || typeof TG.media.getPhoto !== 'function') {
+      if (TG.store.get('bg_photo', '')) commitPhoto();
+      else TG.toast('请先选择一张照片');
+      return;
+    }
+    TG.media.getPhoto().then(function (url) {
+      if (!url) {
+        TG.toast('请先选择一张照片');
+        return;
+      }
+      commitPhoto();
+    }, function () {
+      TG.toast('请先选择一张照片');
+    });
+  });
+
+  ui.on('bg-clear', function () {
+    photoReady = false;
+    photoThumb = '';
+    TG.store.del('bg_photo_thumb');
+    const afterClear = function () {
+      if (TG.reader && typeof TG.reader.refreshBg === 'function') TG.reader.refreshBg();
+    };
+    if (TG.media && typeof TG.media.delPhoto === 'function') {
+      TG.media.delPhoto().then(afterClear, afterClear);
+    } else {
+      TG.store.del('bg_photo');
+      afterClear();
+    }
+    TG.prefs.save({ bg: 'default' });
+    sheets.open('prefs', { replace: true });
+    TG.toast('已清除背景照片');
+  });
+
+  TG.overlays = {
+    search: { open: openSearch },
+    author: { open: openAuthor },
+    auth: { open: openAuth },
+    sheets: sheets,
+    sheetClose: function () {
+      if (ui.stack.top() && ui.stack.top().name === 'sheet') ui.stack.pop();
+    }
+  };
+})(window.TG = window.TG || {});

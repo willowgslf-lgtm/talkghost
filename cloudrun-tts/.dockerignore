@@ -1,0 +1,16 @@
+.git/
+.gitignore
+__pycache__/
+*.py[cod]
+.idea/
+.vscode/
+.DS_Store
+README*
+*.onnx
+*.onnx.json
+*.fst
+lexicon.txt
+tokens.txt
+MODEL_CARD
+test_*
+*.part

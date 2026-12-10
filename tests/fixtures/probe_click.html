@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html data-page-node-id="IBTklC8p8hAA7CXLQHiJrV" lang="zh-CN">
+<head data-page-node-id="rOYRLZMs2dGLYer1MgHWIt">
+<script data-page-node-id="Q2R0StZgnkXjq5i1YFJbZ3" src="/page/page_comm/inject.js"></script>
+<meta data-page-node-id="5IOixNRb81GsvuCdvMU8Nl" charset="utf-8">
+<title data-page-node-id="WM7pxDp97IHFZcT8JIQ2fV" data-pnid-children="MTVvzuff0Kz1iHbK16zbwB">probe-click</title>
+<!--pnid:eh5NfRpFSyFyx1WSuwye8J--><!--
+  QA 夹具（不属于应用代码）：
+  在 390 宽的同源 iframe 里加载 App，用脚本真实点击「点赞」按钮，
+  把 #layer-auth 的 aria-hidden 变化写进 #out，供 --dump-dom 断言。
+  用途：验证「未登录点击互动 → 弹出登录层」（批次 C 逐轮回归项）。
+-->
+<style data-page-node-id="wAj63jcKedAuRnWjgljo7w" data-pnid-children="pVk5LcLMnp2dSDdbCfyXdj">
+  html, body { margin: 0; padding: 0; background: #111; color: #eee; font: 12px/1.4 monospace; }
+  #f { width: 390px; height: 844px; border: 0; display: block; }
+  #out { margin: 0; padding: 6px; white-space: pre-wrap; }
+</style>
+</head>
+<body data-page-node-id="1iM2JymXxyO1DQW7cAXsd3">
+  <iframe data-page-node-id="JwHK988goDKFWXiBi7fXBh" id="f"></iframe>
+  <pre data-page-node-id="Wi6zH1Fx7UM8HVyxEPiBoY" data-pnid-children="u7RKXLWAtsLt4M4A0PSkG8" id="out">{"done":false}</pre>
+  <script data-page-node-id="iMX41XP9qqdrGwttelfJ6B" data-pnid-children="a88Ff1DhLz00McoIp7zC7B">
+    (function () {
+      var qs = new URLSearchParams(location.search);
+      var q = qs.get('q') || '';
+      var act = qs.get('act') || 'like';       // 要点击的 [data-action] 值：like / open-comments / bookmark
+      var f = document.getElementById('f');
+      var out = document.getElementById('out');
+      var res = { done: false, act: act, step: 'init' };
+
+      function finish() {
+        res.done = true;
+        out.textContent = JSON.stringify(res);
+      }
+
+      f.src = '/' + (q ? '?' + q : '');
+
+      f.addEventListener('load', function () {
+        var tries = 0;
+
+        var wait = setInterval(function () {
+          tries += 1;
+          var d = null;
+          try { d = f.contentDocument; } catch (e) { /* 同源，正常不会到这里 */ }
+          var btn = d && d.querySelector('[data-action="' + act + '"]');
+          if (!btn && tries < 20) return;      // 最多等 3s，等阅读页渲染出社交条
+          clearInterval(wait);
+
+          if (!btn) {
+            res.step = 'no-like-button';
+            res.readerHidden = d ? (d.getElementById('layer-reader') || {}).getAttribute
+              ? d.getElementById('layer-reader').getAttribute('aria-hidden') : null : null;
+            return finish();
+          }
+
+          try {
+            var w = f.contentWindow;
+            var auth = d.getElementById('layer-auth');
+            res.hasLikeBtn = true;
+            res.authBefore = auth ? auth.getAttribute('aria-hidden') : null;
+            btn.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true, view: w }));
+            res.step = 'clicked';
+          } catch (e) {
+            res.step = 'click-error';
+            res.error = String(e);
+            return finish();
+          }
+
+          setTimeout(function () {
+            try {
+              var auth2 = d.getElementById('layer-auth');
+              res.authAfter = auth2 ? auth2.getAttribute('aria-hidden') : null;
+              res.authOpen = !!(auth2 && auth2.classList && auth2.classList.contains('is-open'));
+              var cm = d.getElementById('layer-comments');
+              res.commentsAfter = cm ? cm.getAttribute('aria-hidden') : null;
+              var foot = cm ? cm.querySelector('[data-ref="cmtFoot"]') : null;
+              res.commentsFoot = foot ? (foot.textContent || '').trim().slice(0, 80) : null;
+              var toast = d.getElementById('toast');
+              res.toast = toast ? (toast.textContent || '').trim().slice(0, 60) : null;
+              res.step = 'checked';
+            } catch (e) {
+              res.error = String(e);
+            }
+            finish();
+          }, 420);
+        }, 150);
+      });
+    })();
+  </script>
+</body>
+</html>

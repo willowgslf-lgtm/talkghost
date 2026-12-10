@@ -1,0 +1,236 @@
+package com.talkghost.reader.proxy
+
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import org.json.JSONObject
+
+/**
+ * 站点转发抽象：可注入 fake 用于 JVM 单测。
+ * 返回值与 server.py 的 request_remote / http_get 一一对应。
+ */
+interface RemoteFetcher {
+    /** 转发到站点 REST API，返回 (status, 解析后的 JSON)。无请求体时用 GET，否则 POST（对齐 server.py request_remote）。 */
+    fun requestRemote(path: String, data: Map<String, String>?, token: String?): Pair<Int, Any>
+
+    /** GET 一个页面，返回 (status, text)。 */
+    fun httpGet(url: String): Pair<Int, String>
+
+    /** 转发到站点端点，返回原始字节（用于 /api/tts 音频流等小二进制响应）。无请求体时用 GET，否则 POST。 */
+    fun requestBinary(path: String, data: Map<String, String>?, token: String?): Pair<Int, ByteArray>
+
+    /**
+     * 流式打开远端二进制响应（大文件如 APK 安装包不整块读进内存）。
+     * 返回 (状态码, 流句柄)；非 2xx 时 [RemoteBinaryStream.input] 为 null，路由层据此转 502。
+     */
+    fun openBinaryStream(path: String, data: Map<String, String>?, token: String?): Pair<Int, RemoteBinaryStream>
+}
+
+/**
+ * 远端二进制流句柄：响应体流 + 远端声明的长度。
+ * 大文件通过 [input] 流式读取，避免整块驻留内存。
+ * [contentLength] 为远端声明的字节数，未知（如远端分块传输）时为 null。
+ */
+class RemoteBinaryStream(
+    val input: InputStream?,
+    val contentLength: Long?,
+)
+
+/** form 编码，对齐 urllib.parse.urlencode（application/x-www-form-urlencoded）。 */
+fun formEncode(data: Map<String, String>): String =
+    data.entries.joinToString("&") { (k, v) ->
+        URLEncoder.encode(k, "UTF-8") + "=" + URLEncoder.encode(v, "UTF-8")
+    }
+
+fun urlEncodeComponent(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+/** 真实实现：java.net.HttpURLConnection 直连 talkghost.com（不经过任何第三方服务器）。 */
+class HttpRemoteClient : RemoteFetcher {
+
+    /**
+     * 远端响应体读取上限（8MB）。
+     *
+     * 开屏同步链路（/api/sync、/api/call 等）会串行转发多个上游 JSON 响应，
+     * 旧实现用 readBytes() 整块读入 + parseJson 二次解析 + Response.json 三次序列化，
+     * 单次响应峰值可达 5–8× 实际大小。加上 TTS 63MB 模型后台加载的内存压力，
+     * 低配设备易触发 OutOfMemoryError（属 Error 非 Exception，旧 catch 拦不住 → 闪退）。
+     *
+     * 此上限保证单次上游响应的内存占用有上界；超限截断（后续 parseJson 会回退 raw 降级）。
+     */
+    companion object {
+        private const val MAX_REMOTE_BODY = 8 * 1024 * 1024
+    }
+
+    override fun requestRemote(path: String, data: Map<String, String>?, token: String?): Pair<Int, Any> {
+        val url = if (path.startsWith("http")) path else SiteConfig.REST + path.trimStart('/')
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            // 对齐 server.py：无请求体 → GET；有请求体 → POST
+            conn.requestMethod = if (data != null) "POST" else "GET"
+            conn.connectTimeout = 25000
+            conn.readTimeout = 25000
+            conn.setRequestProperty("User-Agent", SiteConfig.UA)
+            conn.setRequestProperty("Accept", "application/json")
+            if (data != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                if (data.isNotEmpty()) {
+                    conn.outputStream.use { it.write(formEncode(data).toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            if (token != null) conn.setRequestProperty("Authorization", "Bearer $token")
+            val code = conn.responseCode
+            val raw = readBody(conn, code)
+            return code to JsonUtil.parseJson(raw)
+        } catch (e: IOException) {
+            return 502 to JSONObject().put("code", "local_proxy_error").put("message", e.message ?: e.toString())
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    override fun httpGet(url: String): Pair<Int, String> {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 25000
+            conn.readTimeout = 25000
+            conn.setRequestProperty("User-Agent", SiteConfig.UA)
+            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = try { stream?.use { readCapped(it, MAX_REMOTE_BODY) } ?: "" } catch (_: IOException) { "" }
+            return code to text
+        } catch (e: IOException) {
+            return 502 to (e.message ?: e.toString())
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    override fun requestBinary(path: String, data: Map<String, String>?, token: String?): Pair<Int, ByteArray> {
+        val url = if (path.startsWith("http")) path else SiteConfig.REST + path.trimStart('/')
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = if (data != null) "POST" else "GET"
+            conn.connectTimeout = 25000
+            conn.readTimeout = 25000
+            conn.setRequestProperty("User-Agent", SiteConfig.UA)
+            conn.setRequestProperty("Accept", "*/*")
+            if (data != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                if (data.isNotEmpty()) {
+                    conn.outputStream.use { it.write(formEncode(data).toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            if (token != null) conn.setRequestProperty("Authorization", "Bearer $token")
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            // 同样受 8MB 上限约束：虽然当前路由已改用 openBinaryStream，
+            // 保留无界 readBytes() 会成为未来调用方的 OOM 隐患。
+            val bytes = try { stream?.use { readCappedBytes(it, MAX_REMOTE_BODY) } ?: ByteArray(0) } catch (_: IOException) { ByteArray(0) }
+            return code to bytes
+        } catch (e: IOException) {
+            return 502 to ByteArray(0)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * 流式打开远端二进制响应：只建立连接并返回响应体流，不把整个文件读进内存。
+     * 大文件（APK 安装包）由路由层边读边转发给客户端，内存占用恒定。
+     * 非 2xx 时丢弃错误体（小）并返回 null 流，路由层按状态码转 502。
+     */
+    override fun openBinaryStream(path: String, data: Map<String, String>?, token: String?): Pair<Int, RemoteBinaryStream> {
+        val url = if (path.startsWith("http")) path else SiteConfig.REST + path.trimStart('/')
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = if (data != null) "POST" else "GET"
+            conn.connectTimeout = 25000
+            // 大文件下载：放宽单次读间隔超时，避免慢速移动网络下误判断流
+            conn.readTimeout = 60000
+            conn.setRequestProperty("User-Agent", SiteConfig.UA)
+            conn.setRequestProperty("Accept", "*/*")
+            if (data != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                if (data.isNotEmpty()) {
+                    conn.outputStream.use { it.write(formEncode(data).toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            if (token != null) conn.setRequestProperty("Authorization", "Bearer $token")
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                // 非 2xx：读尽并关闭错误体（通常为小 JSON），返回 null 流让路由层转 502
+                conn.errorStream?.use { }
+                return code to RemoteBinaryStream(null, null)
+            }
+            val length = conn.contentLength.takeIf { it > 0 }?.toLong()
+            val raw = conn.inputStream ?: return code to RemoteBinaryStream(null, null)
+            // 包装：关闭流时断开连接，避免连接泄漏；流保持开启直到路由层消费完毕
+            return code to RemoteBinaryStream(DisconnectingStream(raw, conn), length)
+        } catch (e: IOException) {
+            try { conn.disconnect() } catch (_: Exception) { }
+            return 502 to RemoteBinaryStream(null, null)
+        }
+    }
+
+    private fun readBody(conn: HttpURLConnection, code: Int): String {
+        return try {
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            stream?.use { readCapped(it, MAX_REMOTE_BODY) } ?: ""
+        } catch (_: IOException) {
+            ""
+        }
+    }
+
+    /**
+     * 带上限地读取流为字符串（最多 [maxBytes] 字节）。
+     *
+     * 替代 readBytes() 的整块无界读取：开屏同步链路中上游 JSON 响应可能较大，
+     * 无界读取在低配设备 + TTS 模型加载的内存压力下易触发 OOM 闪退。
+     * 超限截断后由 parseJson 回退到 {"raw": ...} 降级，保证不崩。
+     */
+    private fun readCapped(stream: InputStream, maxBytes: Int): String =
+        String(readCappedBytes(stream, maxBytes), Charsets.UTF_8)
+
+    /**
+     * 带上限读取字节。用 ByteArrayOutputStream 累积后一次性解码：
+     * 既限制峰值内存，又避免中文 UTF-8 字符被 8KB 分块截断产生乱码。
+     */
+    private fun readCappedBytes(stream: InputStream, maxBytes: Int): ByteArray {
+        val buf = ByteArray(8192)
+        val out = ByteArrayOutputStream(minOf(maxBytes, 8192))
+        var total = 0
+        while (total < maxBytes) {
+            val n = stream.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (n < 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+}
+
+/** 包装远端响应流：关闭时断开底层 HttpURLConnection，避免连接与线程泄漏。 */
+private class DisconnectingStream(
+    private val delegate: InputStream,
+    private val conn: HttpURLConnection,
+) : InputStream() {
+    override fun read(): Int = delegate.read()
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int = delegate.read(b, off, len)
+
+    override fun available(): Int = delegate.available()
+
+    override fun close() {
+        try { delegate.close() } catch (_: IOException) { }
+        try { conn.disconnect() } catch (_: Exception) { }
+    }
+}

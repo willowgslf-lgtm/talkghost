@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html data-page-node-id="kLKRWSYZ0v81UBmJnubAzV" lang="zh-CN">
+<head data-page-node-id="Bq9ywINntB71rMxnM985Ux">
+<script data-page-node-id="tVzyI0p7adBQMg7NJWKBUN" src="/page/page_comm/inject.js"></script>
+<meta data-page-node-id="zDeE0FCzyExWPr2KnoptVx" charset="utf-8">
+<title data-page-node-id="nWwBHAd45hlsOoIlOrRo4r" data-pnid-children="IydtOJspjYu4SWQDMQ2d2i">viewport-probe</title>
+<!--pnid:q5RjuKRgsZ3ICknHPPmLhE--><!--
+  QA 夹具：测量「probe.html 定宽法」到底把 App 装进了多宽的视口。
+  目的：证伪/证实「headless Chrome 把窗口宽度钳制到 500px，导致截图是 500 布局被裁」的说法。
+  输出：#out 里的 JSON（供 --dump-dom 断言）
+-->
+<style data-page-node-id="ARcnjspTOTfGXFqIO91mlT" data-pnid-children="e27f39glVoGz5fMFZOoyLg">
+  html, body { margin: 0; padding: 0; background: #111; color: #eee; font: 12px/1.4 monospace; }
+  #f { width: 390px; height: 844px; border: 0; display: block; }
+  #out { margin: 0; padding: 6px; white-space: pre-wrap; }
+</style>
+</head>
+<body data-page-node-id="g5Sq2TKDyC3SrGnib8vXlr">
+  <iframe data-page-node-id="o0IpRNaC7eMxYHikBJYFvk" id="f"></iframe>
+  <pre data-page-node-id="f7wKz896BhLvLVHPJDz9I5" data-pnid-children="d5rS3Ljvw2XRe9ymiNz9LD" id="out">{"done":false}</pre>
+  <script data-page-node-id="E7BaS7P1oc975sgEvLm7IN" data-pnid-children="fE2HLRhPSV9BTSUjKCW1z9">
+    (function () {
+      var q = new URLSearchParams(location.search).get('q') || '';
+      var f = document.getElementById('f');
+      var out = document.getElementById('out');
+      f.src = '/' + (q ? '?' + q : '');
+      f.addEventListener('load', function () {
+        setTimeout(function () {
+          var res = { done: false };
+          try {
+            var w = f.contentWindow;
+            var d = f.contentDocument;
+            res.done = true;
+            res.topInnerWidth = window.innerWidth;      // 探针页自己的视口（会被 500 钳制）
+            res.topOuterWidth = window.outerWidth;
+            res.iframeInnerWidth = w.innerWidth;        // App 真实拿到手的视口宽度 ★
+            res.iframeInnerHeight = w.innerHeight;
+            res.dpr = w.devicePixelRatio;
+            res.docScrollWidth = d.documentElement.scrollWidth;   // 是否横向溢出
+            res.docClientWidth = d.documentElement.clientWidth;
+            res.mainScrollHeight = (d.getElementById('mainScroll') || {}).scrollHeight;
+            res.tabbarWidth = (function () {
+              var tb = d.getElementById('tabbar');
+              return tb ? Math.round(tb.getBoundingClientRect().width) : null;
+            })();
+            res.tabCount = d.querySelectorAll('#tabbar .tg-tab').length;
+            res.lastTabRight = (function () {
+              var tabs = d.querySelectorAll('#tabbar .tg-tab');
+              if (!tabs.length) return null;
+              var r = tabs[tabs.length - 1].getBoundingClientRect();
+              return Math.round(r.right);
+            })();
+            res.contentNodes = d.querySelectorAll(
+              '.tg-row, .tg-hero, .tg-post, .tg-cat, .tg-card, .tg-cell, .tg-article, .tg-reader__p'
+            ).length;
+            res.paraCount = d.querySelectorAll('.tg-reader__p').length;
+            res.skeletonOnly = !!d.querySelector('.tg-sk-wrap') &&
+              d.querySelectorAll('.tg-row, .tg-hero, .tg-post').length === 0;
+            // 当前激活屏的真实内容量（排除隐藏屏与骨架的干扰）
+            var active = d.querySelector('.tg-screen.is-active');
+            res.activeScreen = active ? (active.id || active.getAttribute('data-screen')) : null;
+            res.activeNodes = active ? active.querySelectorAll('*').length : 0;
+            res.activeTextLen = active ? (active.textContent || '').replace(/\s+/g, '').length : 0;
+            res.activeSkeleton = !!(active && active.querySelector('.tg-sk-wrap'));
+          } catch (e) {
+            res.error = String(e);
+          }
+          out.textContent = JSON.stringify(res);
+        }, 900);
+      });
+    })();
+  </script>
+</body>
+</html>

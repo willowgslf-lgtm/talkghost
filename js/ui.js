@@ -1,0 +1,661 @@
+/**
+ * ui.js — 视图积木与交互外壳。
+ *
+ * 职责（单一）：
+ *   1. 行模板：f(焦点卡 232) / r(榜单 56) / c(紧凑 64) / d(双行 76+) / t(设置 48)
+ *   2. 封面 / 头像 / 缺图占位 / 关键词高亮
+ *   3. 三态：skeleton / empty / errorBox
+ *   4. 覆盖层压栈（History API + 滚动锁 + 物理返回键）
+ *   5. 全局 data-action 事件委托（列表行禁止单独 addEventListener）
+ *   6. 顶栏 / tabbar / 降级细条同步
+ */
+(function (TG) {
+  'use strict';
+
+  const U = TG.util;
+  const esc = U.esc;
+  const icon = U.icon;
+
+  /* ==========================================================================
+   * 1. 图片兜底（capture 阶段捕获，元素被替换后不再报错）
+   * ========================================================================== */
+
+  /**
+   * img 加载失败 / 空 src → 回落到「首字 + --surface-3」占位。
+   * error 事件不冒泡，但捕获阶段可在 document 上拦到。
+   * @param {Event} ev
+   */
+  function handleImgError(ev) {
+    const target = ev.target;
+    if (!target || target.tagName !== 'IMG') return;
+    const ph = target.getAttribute('data-ph');
+    if (ph === null) return;
+    const host = target.parentNode;
+    if (!host || host.querySelector('.tg-cover__ph, .tg-avatar__ph')) return;
+    // B2 主题头像/封面采用懒加载：<img src="default-img.jpg" data-src="真实URL">。
+    // src 在 WebView 里会先 404，此时换成 data-src 再试一次，不要直接降级成首字占位。
+    const lazySrc = target.getAttribute('data-src');
+    if (lazySrc && lazySrc !== target.getAttribute('src') && !target.getAttribute('data-ph-retried')) {
+      target.setAttribute('data-ph-retried', '1');
+      target.src = lazySrc;
+      return;
+    }
+    const span = document.createElement('span');
+    span.className = host.classList.contains('tg-avatar') ? 'tg-avatar__ph' : 'tg-cover__ph';
+    span.textContent = ph;
+    if (host.classList.contains('tg-cover')) host.classList.add('is-fallback');
+    target.remove();
+    host.appendChild(span);
+  }
+
+  /* ==========================================================================
+   * 2. 封面 / 头像 / 高亮
+   * ========================================================================== */
+
+  /**
+   * 封面（严格 3:4，尺寸由 sizeCls 决定）。
+   * 缺图时不渲染 img，直接给「首字」占位，绝不出现破图图标或渐变。
+   * @param {Object} item 文章对象
+   * @param {string} sizeCls tg-cover--f | --r | --c | --d | --mini
+   */
+  function cover(item, sizeCls) {
+    const article = item || {};
+    const src = article.image ? String(article.image) : '';
+    const ch = U.firstChar(article.title);
+    const inner = src
+      ? '<img class="tg-cover__img" src="' + esc(src) + '" alt="" loading="lazy" decoding="async" data-ph="' + esc(ch) + '">'
+      : '<span class="tg-cover__ph">' + esc(ch) + '</span>';
+    return '<span class="tg-cover ' + (sizeCls || '') + '">' + inner + '</span>';
+  }
+
+  /**
+   * 圆形头像（缺图给姓名首字）。
+   * @param {string} name
+   * @param {string} url
+   * @param {string} [sizeCls] tg-avatar--32 | --44 | --56 | --72
+   */
+  function avatar(name, url, sizeCls) {
+    const src = url ? String(url) : '';
+    const ch = U.firstChar(name || '灵');
+    const inner = src
+      ? '<img class="tg-avatar__img" src="' + esc(src) + '" alt="" loading="lazy" decoding="async" data-ph="' + esc(ch) + '">'
+      : '<span class="tg-avatar__ph">' + esc(ch) + '</span>';
+    return '<span class="tg-avatar ' + (sizeCls || '') + '">' + inner + '</span>';
+  }
+
+  /** 关键词高亮（搜索用）。 */
+  function mark(text, kw) {
+    return U.mark(text, kw);
+  }
+
+  /* ==========================================================================
+   * 3. meta 文本（真实字段，未知不渲染）
+   * ========================================================================== */
+
+  function catName(item) {
+    const list = (item && item.categories) || [];
+    return list.length ? String(list[0]) : '';
+  }
+
+  /** 焦点卡 / 紧凑行：分类 · N 分钟 */
+  function metaShort(item) {
+    const parts = [];
+    const cat = catName(item);
+    if (cat) parts.push(cat);
+    const minutes = U.num(item && item.readMinutes);
+    if (minutes !== null && minutes > 0) parts.push(minutes + ' 分钟');
+    return parts.map(esc).join(' · ');
+  }
+
+  /** 榜单行：分类 · N 评论（up 未知时不渲染「赞」段，禁止编造） */
+  function metaRank(item) {
+    const parts = [];
+    const cat = catName(item);
+    if (cat) parts.push(cat);
+    const comments = U.num(item && item.comments);
+    if (comments !== null && comments > 0) parts.push(comments + ' 评论');
+    return parts.map(esc).join(' · ');
+  }
+
+  /** 紧凑行完整 meta：分类 · N 分钟 · N 评论 */
+  function metaFull(item) {
+    const parts = [];
+    const cat = catName(item);
+    if (cat) parts.push(cat);
+    const minutes = U.num(item && item.readMinutes);
+    if (minutes !== null && minutes > 0) parts.push(minutes + ' 分钟');
+    const comments = U.num(item && item.comments);
+    if (comments !== null && comments > 0) parts.push(comments + ' 评论');
+    return parts.map(esc).join(' · ');
+  }
+
+  /* ==========================================================================
+   * 4. 行模板
+   * ========================================================================== */
+
+  /**
+   * F 焦点卡：封面 132×176 + 文本区 56 = 232。
+   * @param {Object} item
+   */
+  function rowF(item) {
+    return '<button class="tg-fcard" type="button" data-action="open-reader" data-id="' + esc(item.id) + '">' +
+      cover(item, 'tg-cover--f') +
+      '<span class="tg-fcard__body">' +
+        '<span class="tg-fcard__title">' + esc(item.title) + '</span>' +
+        '<span class="tg-fcard__meta">' + metaShort(item) + '</span>' +
+      '</span>' +
+      '</button>';
+  }
+
+  /**
+   * R 榜单行 h=56：序号 28 + 封面 45×60 + 标题 2 行 + meta。
+   * @param {Object} item
+   * @param {number} index 0 起
+   */
+  function rowR(item, index) {
+    const rank = Number(index) + 1;
+    return '<button class="tg-row tg-row--r" type="button" data-action="open-reader" data-id="' + esc(item.id) + '" data-cat="' + esc(catName(item)) + '">' +
+      '<span class="tg-row__num' + (rank <= 3 ? ' is-top' : '') + '">' + U.pad2(rank) + '</span>' +
+      cover(item, 'tg-cover--r') +
+      '<span class="tg-row__main">' +
+        '<span class="tg-row__title">' + esc(item.title) + '</span>' +
+        '<span class="tg-row__meta">' + metaRank(item) + '</span>' +
+      '</span>' +
+      '</button>';
+  }
+
+  /**
+   * C 紧凑行 h=64：标题 2 行 + meta + 右封面 48×64。
+   * @param {Object} item
+   * @param {{kw?:string}} [opts] kw 存在时标题/摘要做关键词高亮
+   */
+  function rowC(item, opts) {
+    const o = opts || {};
+    const title = o.kw ? mark(item.title, o.kw) : esc(item.title);
+    return '<button class="tg-row tg-row--c" type="button" data-action="open-reader" data-id="' + esc(item.id) + '" data-cat="' + esc(catName(item)) + '">' +
+      '<span class="tg-row__main">' +
+        '<span class="tg-row__title">' + title + '</span>' +
+        '<span class="tg-row__meta">' + metaFull(item) + '</span>' +
+      '</span>' +
+      cover(item, 'tg-cover--c') +
+      '</button>';
+  }
+
+  /**
+   * D 双行行：封面 64×85 + 标题 2 行 + meta + 进度条（收藏页）。
+   * @param {Object} item
+   * @param {{showProgress?:boolean}} [opts]
+   */
+  function rowD(item, opts) {
+    const o = opts || {};
+    const p = U.num(o.progress);
+    const pct = p === null ? null : Math.round(p * 100);
+    const bar = pct === null
+      ? '<span class="tg-row__meta">' + metaShort(item) + '</span>'
+      : '<span class="tg-row__meta">' + metaShort(item) + '</span>' +
+        '<span class="tg-row__prog">' +
+          '<span class="tg-row__bar"><i class="tg-row__barfill" style="width:' + pct + '%"></i></span>' +
+          '<span class="tg-row__pct">' + pct + '%</span>' +
+          '<span class="tg-row__go">继续读</span>' +
+        '</span>';
+    return '<button class="tg-row tg-row--d" type="button" data-action="open-reader" data-id="' + esc(item.id) + '">' +
+      cover(item, 'tg-cover--d') +
+      '<span class="tg-row__main">' +
+        '<span class="tg-row__title">' + esc(item.title) + '</span>' +
+        bar +
+      '</span>' +
+      '</button>';
+  }
+
+  /**
+   * T 设置行 h=48：单行标题 + 右侧值。
+   * @param {string} label
+   * @param {string} [value]
+   * @param {{action?:string, id?:string, chevron?:boolean, danger?:boolean}} [opts]
+   */
+  function rowT(label, value, opts) {
+    const o = opts || {};
+    const tag = o.action ? 'button' : 'div';
+    const attrs = o.action
+      ? ' type="button" data-action="' + esc(o.action) + '"' + (o.id ? ' data-id="' + esc(o.id) + '"' : '')
+      : '';
+    return '<' + tag + ' class="tg-row tg-row--t"' + attrs + '>' +
+      '<span class="tg-row__label">' + esc(label) + '</span>' +
+      (value ? '<span class="tg-row__value' + (o.danger ? ' is-danger' : '') + '">' + esc(value) + '</span>' : '') +
+      (o.chevron ? '<span class="tg-row__chev">' + icon('i-chevron') + '</span>' : '') +
+      '</' + tag + '>';
+  }
+
+  /* ==========================================================================
+   * 4b. 信息流模板（X 风格） —— 精选大卡 + 帖子行
+   * ========================================================================== */
+
+  /** 摘要：真实 excerpt 优先，缺失时取正文第二段（比第一段更像导语）。 */
+  function feedExcerpt(item) {
+    const raw = String((item && item.excerpt) || '').trim();
+    if (raw) return raw;
+    const paragraphs = (item && item.paragraphs) || [];
+    for (let i = 0; i < paragraphs.length; i += 1) {
+      const text = String(paragraphs[i] || '').trim();
+      if (text.length >= 12) return text;
+    }
+    return '';
+  }
+
+  /** 列表时间：同年显示 "MM-DD"，跨年显示 "YYYY-MM-DD"。 */
+  function feedTime(item) {
+    const date = U.parseDate(item && item.date);
+    if (!date.getTime()) return '';
+    const now = new Date();
+    const md = U.pad2(date.getMonth() + 1) + '-' + U.pad2(date.getDate());
+    return date.getFullYear() === now.getFullYear() ? md : date.getFullYear() + '-' + md;
+  }
+
+  /** 点赞态文案：未登录 / 无真值 → 只给「赞」，禁止编造数字。 */
+  function likeLabel(item, vote) {
+    const up = vote ? U.num(vote.up) : null;
+    return up !== null && up > 0 ? String(up) : '赞';
+  }
+
+  /**
+   * 精选大卡：封面 16:9 满宽 + 标题 17 宋体 + meta 一行。
+   * @param {Object} item
+   */
+  function rowHero(item) {
+    const media = item.image
+      ? '<span class="tg-hero__media">' + cover(item, 'tg-cover--wide') + '</span>'
+      : '';
+    return '<article class="tg-hero" data-id="' + esc(item.id) + '">' +
+      '<button class="tg-hero__hit" type="button" data-action="open-reader" data-id="' + esc(item.id) + '">' +
+        media +
+        '<span class="tg-hero__title">' + esc(item.title) + '</span>' +
+        '<span class="tg-hero__meta">' +
+          esc([metaFull(item), (item.author || '佚名')].filter(Boolean).join(' · ')) +
+        '</span>' +
+      '</button>' +
+      '</article>';
+  }
+
+  /**
+   * X 风格帖子行：头像 + 昵称·时间 / 标题 / 摘要 / 可选封面 / 动作行。
+   * @param {Object} item
+   * @param {{vote?:{up:number|null,isset_up:boolean}, saved?:boolean, excerpt?:string}} [opts]
+   */
+  function rowPost(item, opts) {
+    const o = opts || {};
+    const id = esc(item.id);
+    const excerpt = String(o.excerpt === undefined ? feedExcerpt(item) : o.excerpt).trim();
+    const media = item.image
+      ? '<button class="tg-post__media" type="button" data-action="open-reader" data-id="' + id + '" aria-label="' + esc(item.title) + '">' +
+        cover(item, 'tg-cover--wide2') + '</button>'
+      : '';
+    const comments = U.num(item.comments);
+    const likeText = likeLabel(item, o.vote);
+    const liked = !!(o.vote && o.vote.isset_up);
+    return '<article class="tg-post' + (item.image ? ' has-media' : '') + '" data-id="' + id + '">' +
+      '<div class="tg-post__head">' +
+        avatar(item.author || '灵', item.author_avatar, 'tg-avatar--32') +
+        '<span class="tg-post__who">' +
+          '<span class="tg-post__name">' + esc(item.author || '佚名') + '</span>' +
+          '<span class="tg-post__time">' + esc(feedTime(item)) + '</span>' +
+        '</span>' +
+      '</div>' +
+      '<button class="tg-post__body" type="button" data-action="open-reader" data-id="' + id + '">' +
+        '<span class="tg-post__title">' + esc(item.title) + '</span>' +
+        (excerpt ? '<span class="tg-post__excerpt">' + esc(excerpt) + '</span>' : '') +
+      '</button>' +
+      media +
+      '<div class="tg-post__actions">' +
+        '<button class="tg-post__act" type="button" data-action="open-comments" data-id="' + id + '" aria-label="查看评论">' +
+          icon('i-chat') + '<span>' + (comments !== null && comments > 0 ? comments : '评论') + '</span></button>' +
+        '<button class="tg-post__act' + (liked ? ' is-active' : '') + '" type="button" data-action="like" data-id="' + id + '" aria-label="点赞">' +
+          icon('i-like') + '<span data-ref="likeLabel">' + esc(likeText) + '</span></button>' +
+        '<button class="tg-post__act' + (o.saved ? ' is-active' : '') + '" type="button" data-action="bookmark" data-id="' + id + '" aria-label="收藏">' +
+          icon('i-bookmark') + '<span>' + (o.saved ? '已收藏' : '收藏') + '</span></button>' +
+        '<button class="tg-post__act" type="button" data-action="share" data-id="' + id + '" aria-label="分享">' +
+          icon('i-share') + '<span>分享</span></button>' +
+      '</div>' +
+      '</article>';
+  }
+
+  /* ==========================================================================
+   * 5. 三态与结束行
+   * ========================================================================== */
+
+  /** 骨架屏（唯一允许的无限动画：opacity .5→.85）。 */
+  function skeleton(kind) {
+    const rows = function (cls, n) {
+      let out = '';
+      for (let i = 0; i < n; i += 1) out += '<div class="tg-sk ' + cls + '"></div>';
+      return out;
+    };
+    const head = '<div class="tg-sk tg-sk--head"></div>';
+    if (kind === 'library') {
+      return '<div class="tg-sk-wrap" aria-hidden="true">' +
+        '<div class="tg-sk-grid">' + rows('tg-sk--cell', 4) + '</div>' +
+        head + rows('tg-sk--c', 6) + '</div>';
+    }
+    if (kind === 'saved') {
+      return '<div class="tg-sk-wrap" aria-hidden="true">' + rows('tg-sk--seg', 1) + head + rows('tg-sk--d', 4) + '</div>';
+    }
+    if (kind === 'me') {
+      return '<div class="tg-sk-wrap" aria-hidden="true">' + rows('tg-sk--account', 1) + rows('tg-sk--panel', 1) + rows('tg-sk--t', 5) + '</div>';
+    }
+    if (kind === 'topic') {
+      return '<div class="tg-sk-wrap" aria-hidden="true">' +
+        rows('tg-sk--head', 1) + rows('tg-sk--f', 1) +
+        rows('tg-sk--head', 1) + rows('tg-sk--f', 1) +
+        rows('tg-sk--head', 1) + rows('tg-sk--f', 1) + '</div>';
+    }
+    if (kind === 'comment') {
+      return '<div class="tg-sk-wrap" aria-hidden="true">' + rows('tg-sk--c', 5) + '</div>';
+    }
+    return '<div class="tg-sk-wrap" aria-hidden="true">' +
+      head + rows('tg-sk--f', 1) + head + rows('tg-sk--r', 3) + head + rows('tg-sk--c', 4) + '</div>';
+  }
+
+  /**
+   * 空态。
+   * @param {{icon?:string, title:string, desc?:string, action?:{label:string, action:string, id?:string}}} opt
+   */
+  function empty(opt) {
+    const o = opt || {};
+    let action = '';
+    if (o.action) {
+      action = '<button class="tg-btn tg-btn--primary" type="button" data-action="' + esc(o.action.action) + '"' +
+        (o.action.id ? ' data-id="' + esc(o.action.id) + '"' : '') + '>' + esc(o.action.label) + '</button>';
+    }
+    return '<div class="tg-empty">' +
+      '<span class="tg-empty__icon">' + icon(o.icon || 'i-bookmark') + '</span>' +
+      '<div class="tg-empty__title">' + esc(o.title || '') + '</div>' +
+      (o.desc ? '<div class="tg-empty__desc">' + esc(o.desc) + '</div>' : '') +
+      action +
+      '</div>';
+  }
+
+  /**
+   * 错误态（带重试，按钮 h=44）。
+   * @param {{title?:string, desc?:string, view?:string, label?:string}} opt
+   */
+  function errorBox(opt) {
+    const o = opt || {};
+    return '<div class="tg-error">' +
+      '<span class="tg-error__icon">' + icon('i-refresh') + '</span>' +
+      '<div class="tg-error__title">' + esc(o.title || '内容没加载出来') + '</div>' +
+      (o.desc ? '<div class="tg-error__desc">' + esc(o.desc) + '</div>' : '') +
+      '<button class="tg-btn tg-btn--primary" type="button" data-action="retry" data-view="' + esc(o.view || '') + '">' +
+      esc(o.label || '重新加载') + '</button>' +
+      '</div>';
+  }
+
+  /** 列表结束行 h=56。 */
+  function endRow(text) {
+    return '<div class="tg-end">' + esc(text || '') + '</div>';
+  }
+
+  /* ==========================================================================
+   * 6. 覆盖层压栈（History API）
+   * ========================================================================== */
+
+  const LAYER_NAMES = ['reader', 'comments', 'author', 'player', 'search', 'sheet', 'auth', 'circle'];
+  let seq = 0;
+  let pendingCloses = 0;
+  let lockedScroll = 0;
+
+  /** @param {string} name */
+  function layer(name) {
+    if (LAYER_NAMES.indexOf(name) < 0) return null;
+    return document.getElementById('layer-' + name);
+  }
+
+  function lockScroll() {
+    const main = document.getElementById('mainScroll');
+    if (!main) return;
+    lockedScroll = main.scrollTop;
+    main.classList.add('is-locked');
+  }
+
+  function unlockScroll() {
+    const main = document.getElementById('mainScroll');
+    if (!main) return;
+    main.classList.remove('is-locked');
+    U.raf(function () {
+      main.scrollTop = lockedScroll;
+    });
+  }
+
+  /** 关闭最上层（纯 DOM + state，不涉及 history）。 */
+  function closeTop() {
+    const list = TG.state.get('overlay').slice();
+    const top = list.pop();
+    if (!top) return null;
+    TG.state.set({ overlay: list });
+    const el = layer(top.name);
+    if (el) {
+      el.classList.remove('is-open');
+      el.setAttribute('aria-hidden', 'true');
+    }
+    if (!list.length) unlockScroll();
+    TG.bus.emit('tg:layer', { name: top.name, open: false, depth: list.length });
+    return top;
+  }
+
+  const stack = {
+    /**
+     * 压入一层。同名顶层不重复压栈。
+     * @param {string} name
+     * @param {Object} [opts]
+     */
+    push: function (name, opts) {
+      const list = TG.state.get('overlay').slice();
+      const top = list[list.length - 1];
+      if (top && top.name === name) return;
+      seq += 1;
+      list.push({ name: name, seq: seq, opts: opts || {} });
+      TG.state.set({ overlay: list });
+      const el = layer(name);
+      if (el) {
+        el.classList.add('is-open');
+        el.setAttribute('aria-hidden', 'false');
+      }
+      if (list.length === 1) lockScroll();
+      try {
+        window.history.pushState({ tg: name, seq: seq }, '');
+      } catch (err) {
+        /* file:// 或沙箱环境忽略 */
+      }
+      TG.bus.emit('tg:layer', { name: name, open: true, depth: list.length });
+    },
+    /** 关闭最上层（会同步回退一条 history，保持返回键语义一致）。 */
+    pop: function () {
+      if (!TG.state.get('overlay').length) return;
+      const hasState = window.history.state && window.history.state.tg;
+      closeTop();
+      if (hasState) {
+        pendingCloses += 1;
+        window.history.back();
+      }
+    },
+    /** 一次性关闭全部层。 */
+    popAll: function () {
+      let guard = 0;
+      while (TG.state.get('overlay').length && guard < 8) {
+        const hasState = window.history.state && window.history.state.tg;
+        closeTop();
+        if (hasState) {
+          pendingCloses += 1;
+          window.history.back();
+        }
+        guard += 1;
+      }
+    },
+    top: function () {
+      const list = TG.state.get('overlay');
+      return list.length ? list[list.length - 1] : null;
+    }
+  };
+
+  /** 物理返回键 / 浏览器 back：关闭最上层；栈空回到发现页。 */
+  function onPopState() {
+    if (pendingCloses > 0) {
+      pendingCloses -= 1;
+      return;
+    }
+    if (TG.state.get('overlay').length) {
+      closeTop();
+      return;
+    }
+    TG.state.set({ tab: 'discover' });
+    TG.bus.emit('tg:tab', 'discover');
+    try {
+      window.history.pushState({ tg: 'root', seq: 0 }, '');
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  /* ==========================================================================
+   * 7. 事件委托
+   * ========================================================================== */
+
+  const handlers = new Map();
+
+  /**
+   * 注册 data-action 处理器（全站唯一绑定入口）。
+   * @param {string} action
+   * @param {(el:Element, ev:Event)=>void} fn
+   */
+  function on(action, fn) {
+    handlers.set(String(action), fn);
+  }
+
+  function onClick(ev) {
+    const target = ev.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const el = target.closest('[data-action]');
+    if (!el) return;
+    const action = el.getAttribute('data-action');
+    const fn = handlers.get(action);
+    if (!fn) return;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return;
+    ev.preventDefault();
+    fn(el, ev);
+  }
+
+  /* ==========================================================================
+   * 8. 顶栏 / tabbar / 降级细条
+   * ========================================================================== */
+
+  function iconBtn(btn) {
+    const b = btn || {};
+    return '<button class="tg-iconbtn" type="button" aria-label="' + esc(b.label || '') + '"' +
+      ' data-action="' + esc(b.action || 'noop') + '"' +
+      (b.layer ? ' data-layer="' + esc(b.layer) + '"' : '') +
+      (b.id ? ' data-id="' + esc(b.id) + '"' : '') +
+      (b.pressed ? ' aria-pressed="true"' : '') +
+      '>' + icon(b.icon || 'i-chevron') + '</button>';
+  }
+
+  /**
+   * 顶栏三形态之一：brand / title / layer(title+back+actions)。
+   * @param {{mode?:string, title?:string, actions?:Array, back?:Object}} cfg
+   */
+  function topbar(cfg) {
+    const el = document.getElementById('topbar');
+    if (!el) return;
+    const c = cfg || {};
+    const actions = (c.actions || []).map(iconBtn).join('');
+    let left;
+    if (c.mode === 'brand') {
+      left = '<div class="tg-topbar__brand">' +
+        '<span class="tg-topbar__name">' + esc(c.title || '中国灵异网') + '</span>' +
+        '</div>';
+    } else {
+      left = '<h1 class="tg-topbar__title">' + esc(c.title || '') + '</h1>';
+    }
+    el.innerHTML = (c.back ? iconBtn(c.back) : '') + left +
+      '<div class="tg-topbar__actions">' + actions + '</div>';
+  }
+
+  /** 同步 tabbar 选中态。 */
+  function tabbar(tab) {
+    const el = document.getElementById('tabbar');
+    if (!el) return;
+    const buttons = el.querySelectorAll('.tg-tab');
+    for (let i = 0; i < buttons.length; i += 1) {
+      const isActive = buttons[i].getAttribute('data-tab') === tab;
+      buttons[i].classList.toggle('is-active', isActive);
+      buttons[i].setAttribute('aria-current', isActive ? 'page' : 'false');
+    }
+  }
+
+  /**
+   * 顶栏下 32px 降级细条。
+   * @param {string} text 空串 = 隐藏
+   * @param {string} [kind] 'warn' | ''
+   */
+  function setNotice(text, kind) {
+    const el = document.getElementById('notice');
+    if (!el) return;
+    if (!text) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'tg-notice';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = text;
+    el.className = 'tg-notice' + (kind ? ' tg-notice--' + kind : '');
+  }
+
+  /** 收集某一容器内的 data-ref 元素。 */
+  function refs(root) {
+    const scope = root || document;
+    const out = {};
+    const nodes = scope.querySelectorAll('[data-ref]');
+    for (let i = 0; i < nodes.length; i += 1) {
+      out[nodes[i].getAttribute('data-ref')] = nodes[i];
+    }
+    return out;
+  }
+
+  /** 绑定全局监听（app.js 启动时调用一次）。 */
+  function init() {
+    document.addEventListener('error', handleImgError, true);
+    document.addEventListener('click', onClick, false);
+    window.addEventListener('popstate', onPopState);
+    try {
+      window.history.replaceState({ tg: 'root', seq: 0 }, '');
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  TG.ui = {
+    icon: icon,
+    cover: cover,
+    avatar: avatar,
+    mark: mark,
+    metaShort: metaShort,
+    metaRank: metaRank,
+    metaFull: metaFull,
+    catName: catName,
+    row: { f: rowF, a: rowF, r: rowR, c: rowC, d: rowD, t: rowT, hero: rowHero, post: rowPost },
+    feed: { excerpt: feedExcerpt, time: feedTime, likeLabel: likeLabel },
+    skeleton: skeleton,
+    empty: empty,
+    errorBox: errorBox,
+    endRow: endRow,
+    stack: stack,
+    layer: layer,
+    lockScroll: lockScroll,
+    unlockScroll: unlockScroll,
+    on: on,
+    topbar: topbar,
+    tabbar: tabbar,
+    setNotice: setNotice,
+    refs: refs,
+    iconBtn: iconBtn,
+    init: init
+  };
+})(window.TG = window.TG || {});

@@ -1,0 +1,46 @@
+# ===== 签名密钥（最高优先级：绝不能进公开仓库）=====
+*.jks
+*.keystore
+android/keystore.properties
+android/*.jks
+
+# ===== 大体积二进制依赖（CI 环境无法提供，改用纯云端音色后不再需要）=====
+*.aar
+android/app/libs/
+android/app/src/main/assets/tts-model/
+
+# ===== 源码包本身 =====
+*.tar.gz
+*.tgz
+
+# ===== 本机 SDK 路径（不含进仓库）=====
+android/local.properties
+local.properties
+
+# ===== 依赖与构建产物 =====
+node_modules/
+.gradle/
+.kotlin/
+**/build/
+dist/
+output/
+*.apk
+
+# ===== 运行时/缓存 =====
+.cache/
+*.log
+npm-debug.log*
+
+# ===== 本地探测与临时文件（不随仓库分发）=====
+site_probe/
+tests/artifacts/
+tests/.tmp-*
+
+# ===== 编辑器 / 系统 =====
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 一次性推送脚本
+push_to_github.py

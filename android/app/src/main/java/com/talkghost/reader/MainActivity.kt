@@ -1,0 +1,168 @@
+package com.talkghost.reader
+
+import android.app.AlertDialog
+import android.os.Bundle
+import android.webkit.ValueCallback
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.getcapacitor.BridgeActivity
+import com.getcapacitor.CapConfig
+import com.talkghost.reader.proxy.TalkGhostProxy
+
+/**
+ * 主界面：把 WebView 指向内嵌代理（http://127.0.0.1:<随机端口>/）。
+ *
+ * 机制（基于 Capacitor 9 源码验证）：
+ * - Bridge 在 load() 时读取 CapConfig.serverUrl 作为 appUrl 并 webView.loadUrl(appUrl)；
+ * - serverUrl 非空时 WebViewLocalServer 不再本地接管该 origin（isMainUrl=false），
+ *   请求走真实网络栈直达本进程内的 Socket 代理；
+ * - 页面与 /api/… 同源（同一 host:port），无跨域、无混合内容问题。
+ *
+ * 密码安全：页面 fetch('/api/login') 只经本进程代理直达 talkghost.com，
+ * 不经过任何第三方云服务器；JWT 仅存代理进程内存。
+ *
+ * 状态栏 / 导航栏避让（edge-to-edge）：
+ *   targetSdk 36 起系统强制 edge-to-edge，WebView 会画到状态栏 / 导航栏下面；
+ *   WebView 旧版本里 env(safe-area-inset-*) 恒为 0，新版本可能拿到真实值，
+ *   因此 CSS 侧用 --safe-top / --safe-bottom 统一取两者较大值并夹上限。
+ *   旧实现用 webView.setPadding() —— 对 WebView 内容绘制无效（WebView 内容是
+ *   独立绘制的，不受 view padding 影响），顶栏因此被通知栏压住。
+ *   现改为：读取系统 windowInsets 的 top/bottom，【px 除以 density 转成 dp】后，
+ *   通过 evaluateJavascript 注入 --sat / --sab 两个 CSS 变量到 :root；
+ *   页面在 :root 统一定义 --safe-top / --safe-bottom（取 env() 与注入值的较大者，
+ *   并夹到 48dp 上限），.tg-app / .tg-layer / .tg-tabbar 只引用这两个变量，
+ *   避免多处叠加造成留白过大或顶栏被压。注入的 JS 自带 DOMContentLoaded / load
+ *   事件兜底，无论 insets 在页面加载前还是后到达都能生效。
+ *
+ * 退出逻辑（全面屏返回手势）：
+ *   返回键不直接清后台，改为：先让前端关闭最上层覆盖层（阅读页/面板等），
+ *   若无可关闭的层，再弹出「是否退出 App」确认对话框，确认后才结束。
+ */
+class MainActivity : BridgeActivity() {
+
+    companion object {
+        /** 与页面 --bg 一致的底色，避免状态栏区域露出系统白底。 */
+        private const val WINDOW_BG = 0xFF0C0D0F.toInt()
+
+        /**
+         * 状态栏 / 导航栏高度的合理上限（dp）。
+         * systemBars | displayCutout 在部分机型（挖孔 / 曲面 / 折叠屏）会返回异常大的 inset，
+         * 直接注入 CSS 会把顶栏顶下去一大截，故在这里夹到正常系统栏范围。
+         */
+        private const val MAX_BAR_INSET_DP = 48f
+    }
+
+    /** 退出确认回调：前端 onBackRequest() 返回 "true" 表示已关闭某层，无需退出。 */
+    private val exitCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+            val webView = bridge?.webView
+            if (webView == null) {
+                showExitDialog()
+                return
+            }
+            // 先请求前端关闭最上层覆盖层；前端未实现或无层可关时返回非 "true"，弹退出确认。
+            webView.evaluateJavascript(
+                "(window.TG && typeof TG.onBackRequest === 'function') ? String(TG.onBackRequest()) : 'false'",
+                object : ValueCallback<String?> {
+                    override fun onReceiveValue(value: String?) {
+                        if (value == "true") {
+                            // 前端已处理（关闭了某层），不退出
+                        } else {
+                            showExitDialog()
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    /** 缓存的 inset 值，供页面加载完成后注入。 */
+    private var cachedTop: Int = 0
+    private var cachedBottom: Int = 0
+    private var insetsApplied: Boolean = false
+
+    override fun load() {
+        val port = TalkGhostProxy.ensureStarted(applicationContext)
+        config = CapConfig.Builder(applicationContext)
+            .setServerUrl("http://127.0.0.1:$port/")
+            .create()
+        super.load()
+        // 页面开始加载后，延迟注入 inset（覆盖 onCreate 阶段页面未就绪的情况）
+        val wv = bridge?.webView
+        if (wv != null) {
+            wv.postDelayed({ injectInsets(wv, cachedTop, cachedBottom) }, 600)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // 注册返回键回调：拦截默认清后台行为，改为关层 / 退出确认
+        onBackPressedDispatcher.addCallback(this, exitCallback)
+        applySystemBarInsets()
+    }
+
+    /**
+     * 把状态栏 / 导航栏 / 刘海的高度注入为 CSS 变量 --sat / --sab。
+     *
+     * 关键：WindowInsets.getInsets() 返回的是【物理像素 px】，而 CSS 的 px 是
+     * 【密度无关像素 dp】。旧实现直接把 bars.top 当 CSS px 注入，在 density=2/3 的
+     * 机型上会把 28dp 状态栏放大成 56/84 CSS px，顶栏上方因此出现大片留白，
+     * 用户看到的正是「状态栏与『我的』标题栏之间一大片空白」。
+     * Capacitor 自身的 SystemBars.injectSafeAreaCSS() 也是先除以 density 再注入，
+     * 这里与它保持同样的单位换算，并夹到合理区间避免异常 cutout inset。
+     */
+    private fun applySystemBarInsets() {
+        val webView = bridge?.webView ?: return
+        webView.setBackgroundColor(WINDOW_BG)
+        val density = resources.displayMetrics.density.coerceAtLeast(0.1f)
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            // px -> dp(css px)，并夹到 [0, 48]dp：正常状态栏 24~32dp，48dp 已是上限。
+            val topDp = (bars.top / density).coerceIn(0f, MAX_BAR_INSET_DP).toInt()
+            val bottomDp = (bars.bottom / density).coerceIn(0f, MAX_BAR_INSET_DP).toInt()
+            cachedTop = topDp
+            cachedBottom = bottomDp
+            injectInsets(webView, topDp, bottomDp)
+            // 不消费 insets：Capacitor SystemBars 插件与其它子 View 仍需要接收原始值。
+            insets
+        }
+        ViewCompat.requestApplyInsets(webView)
+    }
+
+    /**
+     * 注入 --sat / --sab 到 :root（单位必须是 css px / dp，调用方已完成换算）。
+     * 注入的 JS 自带 DOMContentLoaded / load 兜底：
+     * 即使 insets 在页面加载前到达，也会在页面就绪后自动生效。
+     */
+    private fun injectInsets(webView: WebView, top: Int, bottom: Int) {
+        cachedTop = top
+        cachedBottom = bottom
+        insetsApplied = true
+        val js = "(function(){" +
+            "var t='$top',b='$bottom';" +
+            "function a(){" +
+            "document.documentElement.style.setProperty('--sat', t+'px');" +
+            "document.documentElement.style.setProperty('--sab', b+'px');" +
+            "}" +
+            "if(document.readyState==='complete'||document.readyState==='interactive'){a();}" +
+            "else{window.addEventListener('DOMContentLoaded',a);window.addEventListener('load',a);}" +
+            "})()"
+        webView.post { webView.evaluateJavascript(js, null) }
+    }
+
+    /** 弹出「是否退出 App」确认对话框。 */
+    private fun showExitDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("退出应用")
+            .setMessage("确定要退出中国灵异网吗？")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("退出") { _, _ ->
+                finishAffinity()
+            }
+            .show()
+    }
+}

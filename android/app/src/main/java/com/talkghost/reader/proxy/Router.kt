@@ -1,0 +1,1615 @@
+package com.talkghost.reader.proxy
+
+import org.json.JSONArray
+import org.json.JSONObject
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.FileProvider
+import com.talkghost.reader.tts.CompositeTtsEngine
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.URLDecoder
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+
+/** 请求模型（已剥离 HTTP 传输细节，便于 JVM 单测）。 */
+data class Request(
+    val method: String,
+    val path: String,
+    val query: String,
+    val headers: Map<String, String>,
+    val body: ByteArray,
+)
+
+/** 响应模型；headers 允许重复键（Set-Cookie）。body 为普通字节响应；大文件用 bodyStream 流式返回。 */
+class Response(
+    val status: Int,
+    val headers: MutableList<Pair<String, String>> = mutableListOf(),
+    val body: ByteArray = ByteArray(0),
+    /** 流式响应体源（大文件下载用，边读边写，不整块驻留内存）；非流式为 null。 */
+    val bodyStream: InputStream? = null,
+    /** 流式响应体长度（远端声明，未知为 null）；用于决定 Content-Length 或分块编码。 */
+    val streamLength: Long? = null,
+) {
+    companion object {
+        /** 对齐 server.py 的 send_json：application/json + no-store + 附加头。 */
+        fun json(obj: Any?, status: Int = 200, extraHeaders: List<Pair<String, String>> = emptyList()): Response {
+            val hs = mutableListOf<Pair<String, String>>(
+                "Content-Type" to "application/json; charset=utf-8",
+                "Cache-Control" to "no-store",
+            )
+            hs.addAll(extraHeaders)
+            return Response(status, hs, (obj?.toString() ?: "").toByteArray(Charsets.UTF_8))
+        }
+
+        fun errorJson(message: String, status: Int): Response =
+            json(JSONObject().put("ok", false).put("message", message), status)
+
+        fun plain(text: String, status: Int, contentType: String = "text/plain; charset=utf-8"): Response =
+            Response(status, mutableListOf("Content-Type" to contentType), text.toByteArray(Charsets.UTF_8))
+
+        /**
+         * 流式响应：body 由 [bodyStream] 边读边写，不整块驻留内存（用于 APK 安装包等大文件）。
+         * [contentLength] 为远端声明的长度，未知时传 null，代理层会改用分块传输编码。
+         */
+        fun stream(
+            status: Int,
+            headers: List<Pair<String, String>>,
+            source: InputStream,
+            contentLength: Long?,
+        ): Response = Response(status, headers.toMutableList(), ByteArray(0), source, contentLength)
+    }
+}
+
+/** 静态资源提供者（安卓侧从 assets/public 提供，单测侧用内存 Map）。 */
+interface StaticProvider {
+    fun serve(path: String): StaticFile?
+}
+
+class StaticFile(val contentType: String, val body: ByteArray)
+
+/** TTS 音色条目（与 server.py TTS_VOICES 结构一致）。 */
+data class TtsVoice(val id: String, val name: String, val gender: String, val tags: List<String>)
+
+/** TTS 合成失败类别：超时 / 引擎异常。 */
+enum class TtsFailKind { TIMEOUT, ENGINE }
+
+/** 合成结果（引擎内部用 CountDownLatch 把异步合成同步化）。 */
+sealed class TtsOutcome {
+    class Success(val wav: ByteArray) : TtsOutcome()
+    class Failure(val kind: TtsFailKind) : TtsOutcome()
+}
+
+/**
+ * TTS 合成引擎抽象（纯 Kotlin，JVM 单测可注入 fake；APK 版实现为转发站点 edge-tts）。
+ * 路由层只依赖此接口，引擎不可用时统一走 503 降级，由前端回退 system 引擎。
+ */
+interface TtsEngine {
+    /**
+     * 引擎能力是否可用（非阻塞查询，绝不等待模型加载）。
+     *
+     * 3.0.4 起 AndroidTtsEngine 懒加载：只要模型没有「加载失败」即为可用，
+     * 真正的加载发生在首次 synthesize() 或显式 preload()。
+     * 未就绪时 /api/tts 返回 503、/api/tts/status 返回 ok:false。
+     */
+    fun isReady(): Boolean
+
+    /**
+     * 设备上可用的音色。空列表表示由路由层回退到内置音色表。
+     * 原生实现返回系统真实音色（离线优先），前端音色面板据此渲染。
+     */
+    fun voices(): List<TtsVoice> = emptyList()
+
+    /** 合成语音，返回音频字节（内部阻塞至转发完成或超时）。 */
+    fun synthesize(text: String, voice: String, rate: Float): TtsOutcome
+
+    /**
+     * 幂等触发后台预加载（默认空操作，兼容单测中的 fake 引擎）。
+     * 3.0.5 起主进程实现为「向 :tts 独立进程投递 preload」，本进程不加载任何模型。
+     */
+    fun preload() {}
+
+    /** 模型是否已就绪（仅用于 /api/tts/preload 回报，默认 false）。 */
+    fun isModelLoaded(): Boolean = false
+
+    /** 最近一次成功合成的 MIME；复合引擎可能返回本地 WAV 或云端 MP3。 */
+    fun audioContentType(): String = "audio/wav"
+}
+
+/**
+ * 路由层 —— 完整复刻 server.py 的全部 /api/… 行为：
+ *
+ * GET  /api/status          登录态
+ * GET  /api/sync            增量同步（WP REST 优先，HTML 回退）
+ * GET  /api/tts/status      TTS 能力探测
+ * GET  /api/rebirth-code    当前账号转生码（JSON 优先，HTML 回退，24h 缓存）
+ * GET  /api/article/<id>    单篇正文
+ * GET  /api/author/<key>    作者资料 + 文章
+ * POST /api/login           登录（转发 jwt-auth/v1/token，JWT 仅存内存，HttpOnly Cookie 会话）
+ * POST /api/tts             Android 原生 TextToSpeech 合成（WAV 字节流，引擎不可用返回 503 降级）
+ * POST /api/avatar          头像刷新（b2/v1/getUserInfo）
+ * POST /api/logout          登出
+ * POST /api/call            b2/v1/<endpoint> 通用转发；wp/ 端点直连站点 WP REST 透传（需登录态）
+ * 其余 GET                  静态文件
+ */
+class Router(
+    private val remote: RemoteFetcher,
+    private val sessions: Sessions = Sessions(),
+    private val staticProvider: StaticProvider,
+    private val ttsEngine: TtsEngine? = null,
+    /** 当前安装包版本（由 ProxyServer 从 PackageManager 读取，用于「检查更新」兜底）。 */
+    private val appVersionName: String = "",
+    private val appVersionCode: Int = 0,
+    /** 应用上下文，用于 save-apk 落盘路径与 install 调起系统安装器。 */
+    private val context: Context? = null,
+) {
+
+    fun handle(req: Request): Response {
+        return try {
+            route(req)
+        } catch (e: Exception) {
+            // 兜底：任何路由内部异常以 500 返回，不中断连接
+            Response.errorJson("local proxy error: ${e.message ?: e.javaClass.simpleName}", 500)
+        } catch (t: Throwable) {
+            // 兜底：OutOfMemoryError 等 Error 不属于 Exception，旧 catch 拦不住会导致
+            // 代理工作线程未捕获异常 → 进程闪退。开屏同步链路在低配设备上可能触发 OOM，
+            // 这里兜底返回 500，前端降级跳过，绝不因单个同步任务崩溃整个 App。
+            Response.errorJson("local proxy error: ${t.javaClass.simpleName}", 500)
+        }
+    }
+
+    private fun route(req: Request): Response {
+        val sid = sessions.cookieSid(req.headers["cookie"])
+        return when (req.method) {
+            "GET" -> when {
+                req.path == "/api/status" -> handleStatus(sid)
+                req.path == "/api/sync" -> handleSync(req.query)
+                req.path == "/api/tts/status" -> handleTtsStatus()
+                req.path == "/api/rebirth-code" -> handleRebirthCode(sid)
+                req.path == "/api/app/version" -> handleAppVersion()
+                req.path == "/api/app/download" -> handleAppDownload()
+                req.path == "/api/app/save-apk" -> handleSaveApk()
+                req.path == "/api/app/install" -> handleInstall()
+                ARTICLE_RE.matches(req.path) -> handleArticle(ARTICLE_RE.matchEntire(req.path)!!.groupValues[1])
+                AUTHOR_RE.matches(req.path) -> handleAuthor(AUTHOR_RE.matchEntire(req.path)!!.groupValues[1])
+                req.path.startsWith("/api/") -> Response.errorJson("不支持的 GET 接口", 404)
+                else -> serveStatic(req.path)
+            }
+            "POST" -> when (req.path) {
+                "/api/login" -> handleLogin(req)
+                "/api/tts" -> handleTts(req)
+                "/api/tts/cloud" -> handleTtsCloud(req)
+                "/api/tts/cloud/config" -> handleTtsCloudConfig(req)
+                "/api/tts/preload" -> handleTtsPreload()
+                "/api/avatar" -> handleAvatar(sid)
+                "/api/logout" -> handleLogout(sid)
+                "/api/call" -> handleCall(req, sid)
+                "/api/wp" -> handleWp(req, sid)
+                else -> Response.errorJson("不支持的接口", 404)
+            }
+            else -> Response.errorJson("不支持的请求方法", 501)
+        }
+    }
+
+    // ---------- helpers ----------
+
+    private fun serveStatic(path: String): Response {
+        val f = staticProvider.serve(path)
+            ?: return Response.plain("Not found", 404)
+        return Response(200, mutableListOf("Content-Type" to f.contentType), f.body)
+    }
+
+    /** 对齐 server.py 的 read_body：JSON 优先，其余按 form 解析（丢弃空值、重复键取首个）。 */
+    private fun parseBody(req: Request): JSONObject {
+        if (req.body.isEmpty()) return JSONObject()
+        val ctype = req.headers["content-type"] ?: ""
+        val raw = String(req.body, Charsets.UTF_8)
+        if (ctype.contains("application/json")) {
+            return try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        }
+        val out = JSONObject()
+        for (pair in raw.split("&")) {
+            if (pair.isEmpty()) continue
+            val idx = pair.indexOf('=')
+            val kRaw = if (idx >= 0) pair.substring(0, idx) else pair
+            val vRaw = if (idx >= 0) pair.substring(idx + 1) else ""
+            val k = try { URLDecoder.decode(kRaw, "UTF-8") } catch (_: Exception) { kRaw }
+            val v = try { URLDecoder.decode(vRaw, "UTF-8") } catch (_: Exception) { vRaw }
+            if (v.isEmpty()) continue
+            if (!out.has(k)) out.put(k, v)
+        }
+        return out
+    }
+
+    private fun parseQuery(query: String): Map<String, List<String>> {
+        val out = HashMap<String, MutableList<String>>()
+        if (query.isEmpty()) return out
+        for (pair in query.split("&")) {
+            if (pair.isEmpty()) continue
+            val idx = pair.indexOf('=')
+            val kRaw = if (idx >= 0) pair.substring(0, idx) else pair
+            val vRaw = if (idx >= 0) pair.substring(idx + 1) else ""
+            val k = try { URLDecoder.decode(kRaw, "UTF-8") } catch (_: Exception) { kRaw }
+            val v = try { URLDecoder.decode(vRaw, "UTF-8") } catch (_: Exception) { vRaw }
+            out.getOrPut(k) { mutableListOf() }.add(v)
+        }
+        return out
+    }
+
+    private fun obj(block: JSONObject.() -> Unit): JSONObject = JSONObject().apply(block)
+
+    // ---------- GET routes ----------
+
+    private fun handleStatus(sid: String?): Response {
+        val entry = sessions.get(sid)
+        return Response.json(obj {
+            put("ok", entry != null)
+            put("user", entry?.user ?: JSONObject.NULL)
+            put("expiresAt", entry?.let { isoOf(it.expiresAt) } ?: JSONObject.NULL)
+            // 云端 TTS 配置回显（不含 apiKey），便于部署后运行时切换域名
+            val engine = ttsEngine
+            if (engine is CompositeTtsEngine) {
+                put("ttsCloud", JSONObject(engine.cloudSnapshot()))
+            }
+        })
+    }
+
+    /** 秒级时间戳 → 本地时区 ISO8601（给前端显示「有效期至 …」）。 */
+    private fun isoOf(epochSeconds: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+        return fmt.format(Date(epochSeconds * 1000))
+    }
+
+    /**
+     * GET /api/rebirth-code：读取当前账号的转生码。
+     *
+     * 站点把转生码渲染在公开用户页（/users/<slug>），但 getUserInfo 不一定返回 link。
+     * 因此链路为：JSON 自定义字段 → getUserInfo 里的主页链接 → 从 user_nicename 等字段
+     * 拼主页链接 → 用户主页 HTML 正则 → getUserInvList 兜底。24h 本地缓存，失败可用过期值。
+     */
+    private fun handleRebirthCode(sid: String?): Response {
+        val entry = sessions.get(sid)
+            ?: return Response.errorJson("请先登录", 401)
+        val cached = readRebirthCache(sid)
+        return try {
+            val now = System.currentTimeMillis()
+            if (cached != null && now - cached.second <= REBIRTH_CACHE_TTL_MS) {
+                return Response.json(obj {
+                    put("ok", true)
+                    put("code", cached.first)
+                    put("cached", true)
+                })
+            }
+
+            val (_, info) = remote.requestRemote("b2/v1/getUserInfo", emptyMap(), entry.token)
+            var code = findRebirthCodeInInfo(info)
+            if (code.isEmpty()) {
+                // 去重保序：优先站点明确给出的链接，其次按用户标识拼出的主页。
+                val links = LinkedHashSet<String>()
+                findRebirthProfileLinkInInfo(info).let { if (it.isNotEmpty()) links.add(it) }
+                deriveRebirthProfileKeys(info).forEach { key ->
+                    links.add(SiteConfig.SITE + "/users/" + urlEncodeComponent(key))
+                }
+                for (link in links) {
+                    val (status, html) = remote.httpGet(link)
+                    if (status == 200 && html.isNotEmpty()) {
+                        code = parseRebirthCodeFromHtml(html)
+                        if (code.isNotEmpty()) break
+                    }
+                }
+            }
+            // 最后一跳：站点邀请/转生列表接口（若登录账号有权限）。
+            if (code.isEmpty()) {
+                val (_, inv) = remote.requestRemote("b2/v1/getUserInvList", emptyMap(), entry.token)
+                code = findRebirthCodeInInfo(inv)
+            }
+
+            if (code.isNotEmpty()) {
+                writeRebirthCache(sid, code, now)
+                Response.json(obj {
+                    put("ok", true)
+                    put("code", code)
+                    put("cached", false)
+                })
+            } else if (cached != null && cached.first.isNotEmpty()) {
+                Response.json(obj {
+                    put("ok", true)
+                    put("code", cached.first)
+                    put("cached", true)
+                    put("stale", true)
+                })
+            } else {
+                Response.json(obj {
+                    put("ok", false)
+                    put("reason", "not_found")
+                    put("message", "暂时取不到转生码，请确认账号已登录或点击重试")
+                })
+            }
+        } catch (_: OutOfMemoryError) {
+            staleOrRebirthError(cached, "内存不足，暂时取不到转生码")
+        } catch (t: Throwable) {
+            staleOrRebirthError(cached, t.message?.takeIf { it.isNotBlank() } ?: "暂时取不到转生码")
+        }
+    }
+
+    /** 异常兜底：有旧值优先用 stale，否则仍以 HTTP 200 返回可消费的错误信封。 */
+    private fun staleOrRebirthError(cached: Pair<String, Long>?, message: String): Response =
+        if (cached != null && cached.first.isNotEmpty()) {
+            Response.json(obj {
+                put("ok", true)
+                put("code", cached.first)
+                put("cached", true)
+                put("stale", true)
+            })
+        } else {
+            Response.json(obj {
+                put("ok", false)
+                put("reason", "error")
+                put("message", message)
+            })
+        }
+
+    /** 从 getUserInfo / getUserInvList 的白名单字段读取转生码（严禁把 body.code 当转生码）。 */
+    private fun findRebirthCodeInInfo(info: Any?): String {
+        for (node in rebirthInfoNodes(info)) {
+            for (key in REBIRTH_CODE_KEYS) {
+                val value = node.opt(key)
+                if (value == null || value == JSONObject.NULL) continue
+                val text = value.toString().trim()
+                if (REBIRTH_CODE_RE.matches(text)) return text
+            }
+        }
+        return ""
+    }
+
+    /** 站点用户主页 URL（/users/ 或 /author/，兼容 http/https/协议相对）。 */
+    private fun findRebirthProfileLinkInInfo(info: Any?): String {
+        for (node in rebirthInfoNodes(info)) {
+            // 直接从链接类字段取
+            for (key in REBIRTH_LINK_KEYS) {
+                val value = node.opt(key) ?: continue
+                val match = REBIRTH_PROFILE_URL_RE.find(value.toString().trim()) ?: continue
+                return "https://www.talkghost.com/" + match.groupValues[1] + "/" + match.groupValues[2]
+            }
+        }
+        return ""
+    }
+
+    /**
+     * 从 getUserInfo 的用户标识拼主页 slug。站点 B2 主题真实字段为 user_nicename / nicename；
+     * 不用 display_name（可能含中文与空格），数字 id 仅在没有 slug 时兜底。
+     */
+    private fun deriveRebirthProfileKeys(info: Any?): List<String> {
+        val nodes = rebirthInfoNodes(info)
+        val slugs = LinkedHashSet<String>()
+        val numericIds = LinkedHashSet<String>()
+        for (key in REBIRTH_SLUG_KEYS) {
+            for (node in nodes) {
+                val value = node.opt(key) ?: continue
+                val text = value.toString().trim()
+                if (REBIRTH_SLUG_RE.matches(text)) slugs.add(text)
+            }
+        }
+        if (slugs.isEmpty()) {
+            for (key in arrayOf("user_id", "id", "author_id")) {
+                for (node in nodes) {
+                    val value = node.opt(key) ?: continue
+                    val text = value.toString().trim()
+                    if (text.isNotEmpty() && REBIRTH_SLUG_RE.matches(text)) numericIds.add(text)
+                }
+            }
+        }
+        return (slugs + numericIds).toList()
+    }
+
+    /** 在根/data/user_data/user 等任意嵌套层收集候选容器，最多递归 4 层。 */
+    private fun rebirthInfoNodes(info: Any?): List<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        fun walk(node: Any?, depth: Int) {
+            if (depth > 4) return
+            when (node) {
+                is JSONObject -> {
+                    out.add(node)
+                    for (key in node.keys()) walk(node.opt(key), depth + 1)
+                }
+                is JSONArray -> {
+                    for (i in 0 until minOf(node.length(), 12)) walk(node.opt(i), depth + 1)
+                }
+            }
+        }
+        walk(info, 0)
+        return out
+    }
+
+    /** 转生码在站点用户页有两处：.user-handle > b 与 .user-info-code 内的 b。 */
+    private fun parseRebirthCodeFromHtml(html: String): String {
+        val normalized = html.replace("&nbsp;", " ").replace('\u00A0', ' ')
+        for (regex in REBIRTH_HTML_PATTERNS) {
+            val match = regex.find(normalized) ?: continue
+            val code = match.groupValues.getOrNull(1).orEmpty()
+            if (code.isNotEmpty()) return code
+        }
+        return ""
+    }
+
+    /**
+     * 读取 (code, 写入时刻毫秒)；无缓存、字段损坏或属于其他会话时返回 null。
+     * owner 用 sid 而非 token：token 属敏感凭据，不写入普通偏好存储。
+     */
+    private fun readRebirthCache(sid: String?): Pair<String, Long>? {
+        val ctx = context ?: return null
+        val owner = sid.orEmpty()
+        if (owner.isEmpty()) return null
+        return try {
+            val prefs = ctx.getSharedPreferences(REBIRTH_PREFS, Context.MODE_PRIVATE)
+            if (prefs.getString(REBIRTH_PREF_OWNER, "").orEmpty() != owner) return null
+            val code = prefs.getString(REBIRTH_PREF_CODE, "").orEmpty().trim()
+            val at = prefs.getLong(REBIRTH_PREF_AT, 0L)
+            if (code.isEmpty() || at <= 0L) null else code to at
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 写缓存失败不影响本次返回（例如存储已满）。 */
+    private fun writeRebirthCache(sid: String?, code: String, at: Long) {
+        val ctx = context ?: return
+        val owner = sid.orEmpty()
+        if (owner.isEmpty()) return
+        try {
+            ctx.getSharedPreferences(REBIRTH_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(REBIRTH_PREF_OWNER, owner)
+                .putString(REBIRTH_PREF_CODE, code)
+                .putLong(REBIRTH_PREF_AT, at)
+                .apply()
+        } catch (_: Throwable) {
+            // 缓存是加速项，不因持久化失败阻断主流程
+        }
+    }
+
+    private fun handleSync(query: String): Response {
+        val qs = parseQuery(query)
+        val after = qs["after"]?.firstOrNull()?.trim() ?: ""
+        val limit = (qs["limit"]?.firstOrNull()?.trim()?.toIntOrNull() ?: 20).coerceIn(1, 50)
+        val (mode, posts) = SiteSync.doSync(remote, after, limit)
+        return Response.json(obj {
+            put("ok", true)
+            put("mode", mode)
+            put("updatedAt", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
+            put("count", posts.size)
+            put("posts", JSONArray(posts))
+        })
+    }
+
+    private fun handleArticle(id: String): Response {
+        val (status, html) = remote.httpGet(SiteConfig.SITE + "/" + id + ".html")
+        if (status != 200 || html.isEmpty()) {
+            return Response.errorJson("文章抓取失败，请稍后重试", 502)
+        }
+        val p = ArticleParser()
+        p.parse(html)
+        val article = obj {
+            put("id", id)
+            put("title", p.title)
+            put("url", SiteConfig.SITE + "/" + id + ".html")
+            put("date", p.date)
+            put("paragraphs", JSONArray(p.paragraphs.take(400)))
+            put("images", JSONArray(p.images.distinct().take(12)))
+            for (k in ArticleParser.AUTHOR_FIELDS) put(k, p.author.optString(k))
+        }
+        return Response.json(obj {
+            put("ok", true)
+            put("article", article)
+        })
+    }
+
+    private fun handleAuthor(key: String): Response {
+        var author = SiteSync.fetchAuthorRest(remote, key)
+        val posts = mutableListOf<JSONObject>()
+        if (author != null) {
+            // WP REST 拉作者文章（author 含 wp_id 时；当前 server.py 生效版不带 wp_id，此分支保留结构等价）
+            val wpId = author.optString("wp_id")
+            if (wpId.isNotEmpty()) {
+                val (status, data) = remote.requestRemote(
+                    "wp/v2/posts?author=" + urlEncodeComponent(wpId) + "&per_page=20&orderby=date&order=desc",
+                    null, null,
+                )
+                if (status == 200 && data is JSONArray) {
+                    val users = SiteSync.fetchWpUsers(remote)
+                    val cats = SiteSync.fetchWpCategories(remote)
+                    for (i in 0 until data.length()) {
+                        val raw = data.optJSONObject(i) ?: continue
+                        if (raw.isNull("id")) continue
+                        posts.add(SiteSync.normalizeWpPost(raw, users, cats))
+                    }
+                }
+                // WP REST 拿不到 B2 自定义头像：用其最新文章的详情页补真实头像
+                if (author.optString("author_avatar").isEmpty() && posts.isNotEmpty()) {
+                    val (st, html) = remote.httpGet(posts[0].optString("url"))
+                    if (st == 200 && html.isNotEmpty()) {
+                        val ap = ArticleParser()
+                        ap.parse(html)
+                        if (ap.author.optString("author_avatar").isNotEmpty()) {
+                            author.put("author_avatar", ap.author.optString("author_avatar"))
+                        }
+                        if (author.optString("author").isEmpty() && ap.author.optString("author").isNotEmpty()) {
+                            author.put("author", ap.author.optString("author"))
+                        }
+                    }
+                }
+            }
+        } else {
+            // 回退：抓取 B2 用户页的静态部分（og:title 名称、.user-bio 简介）
+            val (st, html) = remote.httpGet(SiteConfig.SITE + "/users/" + urlEncodeComponent(key))
+            if (st != 200 || html.isEmpty()) {
+                return Response.errorJson("未找到该作者", 404)
+            }
+            var name = ""
+            val mTitle = OG_TITLE_RE.find(html)
+            if (mTitle != null) {
+                name = mTitle.groupValues[1]
+                    .replace("的基本信息", "")
+                    .replace(" _ 中国灵异网", "")
+                    .trim()
+            }
+            var bio = ""
+            val mBio = USER_BIO_RE.find(html)
+            if (mBio != null) {
+                bio = JsonUtil.stripTags(mBio.groupValues[1])
+            }
+            author = JSONObject()
+            author.put("author", name.ifEmpty { key })
+            author.put("author_id", key)
+            author.put("author_avatar", "")
+            author.put("author_url", SiteConfig.SITE + "/users/" + urlEncodeComponent(key))
+            author.put("author_bio", bio)
+            author.put("wp_id", "")
+        }
+        val capped = if (posts.size > 50) posts.subList(0, 50) else posts
+        return Response.json(obj {
+            put("ok", true)
+            put("author", author)
+            put("posts", JSONArray(capped))
+        })
+    }
+
+    // ---------- POST routes ----------
+
+    private fun handleLogin(req: Request): Response {
+        val body = parseBody(req)
+        val username = body.optString("username").trim()
+        val password = body.optString("password")
+        if (username.isEmpty() || password.isEmpty()) {
+            return Response.errorJson("请输入账号和密码", 400)
+        }
+        // 密码只出现在本次转发请求中，不落盘、不写日志
+        val (status, res) = remote.requestRemote(
+            "jwt-auth/v1/token",
+            linkedMapOf("username" to username, "password" to password),
+            null,
+        )
+        val token = (res as? JSONObject)?.optString("token") ?: ""
+        if (status == 200 && token.isNotEmpty()) {
+            val jr = res as JSONObject
+            val sid = sessions.newSid()
+            val user = obj {
+                put("id", jr.optString("user_id").ifEmpty { jr.optString("user_nicename") })
+                put("name", jr.optString("user_display_name").ifEmpty { username })
+                put("email", jr.optString("user_email"))
+                put("avatar", "")
+                // 用户资料展示字段（与 server.py /api/login 对齐，缺失时给空值）
+                put("cover", "")
+                put("signature", "")
+                put("desc", "")
+                put("user_title", "")
+                put("verify", JSONObject.NULL)
+                put("b2zy_badges", JSONArray())
+                put("lv", JSONObject.NULL)
+            }
+            // 登录成功后拉取用户资料以同步头像与资料字段（失败不影响登录）
+            val (_, info) = remote.requestRemote("b2/v1/getUserInfo", emptyMap(), token)
+            if (info is JSONObject) {
+                val data = info.opt("data")
+                val avatar = JsonUtil.findAvatar(info).ifEmpty { JsonUtil.findAvatar(data) }
+                if (avatar.isNotEmpty()) user.put("avatar", avatar)
+                val ud = (data as? JSONObject)?.optJSONObject("user_data")
+                if (ud != null) {
+                    val name = ud.optString("display_name")
+                        .ifEmpty { ud.optString("nickname") }
+                        .ifEmpty { ud.optString("user_nicename") }
+                    if (name.isNotEmpty()) user.put("name", name)
+                    val email = ud.optString("user_email")
+                    if (email.isNotEmpty()) user.put("email", email)
+                }
+                // 同步背景图/简介/头衔/认证状态/徽章/等级（对齐 server.py _pick_profile_fields：
+                // data 与 data.user_data 合并探测，字符串缺失给空串，verify/lv 原样透传，徽章非数组给空数组）
+                pickProfileFields(info).forEach { (k, v) -> user.put(k, v) }
+            }
+            val now = System.currentTimeMillis() / 1000
+            sessions.put(sid, Sessions.Entry(token, user, now))
+            val expiresAt = isoOf(now + Sessions.TTL)
+            return Response.json(
+                obj {
+                    put("ok", true)
+                    put("user", user)
+                    put("expiresAt", expiresAt)
+                },
+                200,
+                listOf(
+                    "Set-Cookie" to "tg_session=$sid; Path=/; Max-Age=${Sessions.COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax",
+                ),
+            )
+        }
+        val msg = if (res is JSONObject && res.has("message")) res.optString("message") else "登录失败"
+        val code = if (status in 400..499) status else 401
+        return Response.json(obj { put("ok", false); put("message", msg) }, code)
+    }
+
+    /**
+     * 对齐 server.py _pick_profile_fields：从 getUserInfo 响应中提取登录展示用资料字段。
+     * data 与 data.user_data 合并探测（user_data 优先）；字符串类缺失给空串，
+     * verify/lv 原样透传（缺失为 JSON null），b2zy_badges 非数组给空数组。
+     * 每个字段支持多组候选键名（见 PROFILE_FIELD_CANDIDATES），覆盖 B2 主题常见字段变体。
+     */
+    private fun pickProfileFields(info: JSONObject): Map<String, Any> {
+        val merged = JSONObject()
+        val dataObj = info.opt("data") as? JSONObject
+        if (dataObj != null) {
+            for (k in dataObj.keys()) merged.put(k, dataObj.opt(k))
+        }
+        val ud = dataObj?.optJSONObject("user_data")
+        if (ud != null) {
+            for (k in ud.keys()) merged.put(k, ud.opt(k))
+        }
+        val out = LinkedHashMap<String, Any>()
+        // 字符串类字段：多候选键，取第一个非空字符串
+        for ((target, candidates) in PROFILE_FIELD_CANDIDATES) {
+            var found = ""
+            for (key in candidates) {
+                val v = merged.opt(key)
+                if (v != null && v != JSONObject.NULL) {
+                    val s = v.toString().trim()
+                    if (s.isNotEmpty()) { found = s; break }
+                }
+            }
+            out[target] = found
+        }
+        // 认证状态：多候选键
+        var verifyVal: Any = JSONObject.NULL
+        for (key in PROFILE_VERIFY_KEYS) {
+            val v = merged.opt(key)
+            if (v != null && v != JSONObject.NULL) { verifyVal = v; break }
+        }
+        out["verify"] = verifyVal
+        // 徽章：多候选键
+        var badgesVal: Any = JSONArray()
+        for (key in PROFILE_BADGE_KEYS) {
+            val v = merged.opt(key)
+            if (v is JSONArray && v.length() > 0) { badgesVal = v; break }
+        }
+        out["b2zy_badges"] = badgesVal
+        // 等级：多候选键
+        var lvVal: Any = JSONObject.NULL
+        for (key in PROFILE_LV_KEYS) {
+            val v = merged.opt(key)
+            if (v != null && v != JSONObject.NULL) { lvVal = v; break }
+        }
+        out["lv"] = lvVal
+        return out
+    }
+
+    private fun handleAvatar(sid: String?): Response {
+        val entry = sessions.get(sid)
+            ?: return Response.errorJson("请先登录", 401)
+        val (_, info) = remote.requestRemote("b2/v1/getUserInfo", emptyMap(), entry.token)
+        var avatar = ""
+        if (info is JSONObject) {
+            val data = info.opt("data")
+            avatar = JsonUtil.findAvatar(info).ifEmpty { JsonUtil.findAvatar(data) }
+        }
+        if (sid != null && avatar.isNotEmpty()) {
+            entry.user.put("avatar", avatar)
+        }
+        return Response.json(obj {
+            put("ok", avatar.isNotEmpty())
+            put("avatar", avatar)
+        })
+    }
+
+    private fun handleLogout(sid: String?): Response {
+        sessions.remove(sid)
+        return Response.json(
+            obj { put("ok", true) },
+            200,
+            listOf("Set-Cookie" to "tg_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"),
+        )
+    }
+
+    private fun handleCall(req: Request, sid: String?): Response {
+        val body = parseBody(req)
+        val endpoint = body.optString("endpoint").trim()
+        body.remove("endpoint")
+        val validChars = endpoint.all { it.isLetterOrDigit() || it == '_' || it == '/' || it == '-' }
+        if (endpoint.isEmpty() || !validChars) {
+            return Response.json(obj {
+                put("ok", false)
+                put("status", 400)
+                put("message", "接口名不合法")
+                put("reason", "param")
+            }, 400)
+        }
+        // 与 server.py 一致：只读接口允许匿名访问，其余接口必须持有会话。
+        val entry = sessions.get(sid)
+        if (entry == null && endpoint !in ANON_ENDPOINTS) {
+            return Response.json(obj {
+                put("ok", false)
+                put("status", 401)
+                put("message", "请先登录")
+                put("reason", "auth")
+            }, 401)
+        }
+        // wp/ 端点直连站点 WP REST（wp/v2/posts 发帖、wp/v2/comments 评论等写操作透传，
+        // 鉴权沿用登录态 JWT Bearer，与 server.py /api/wp 的转发方式一致）
+        val path = if (endpoint.startsWith("wp/")) endpoint else "b2/v1/" + endpoint
+        val (status, res) = remote.requestRemote(path, JsonUtil.jsonObjectToMap(body), entry?.token ?: "")
+        val out = normalizeCallResult(status, res)
+        // 除登录失效外，HTTP 始终回 200，避免前端 request() 把业务失败误当成传输错误。
+        return Response.json(out, if (!out.optBoolean("ok") && out.optString("reason") == "auth") 401 else 200)
+    }
+
+    /** POST /api/wp：WP REST 评论通道，GET 仅传查询参数，POST 传表单负载。 */
+    private fun handleWp(req: Request, sid: String?): Response {
+        val entry = sessions.get(sid)
+            ?: return Response.json(obj {
+                put("ok", false)
+                put("status", 401)
+                put("message", "请先登录")
+                put("reason", "auth")
+            }, 401)
+        val body = parseBody(req)
+        val path = body.optString("path").trim()
+        if (!WP_COMMENT_PATH_RE.matches(path)) {
+            return Response.json(obj {
+                put("ok", false)
+                put("status", 400)
+                put("message", "接口路径不合法")
+                put("reason", "param")
+            }, 400)
+        }
+        val method = body.optString("method", "GET").trim().uppercase(Locale.US)
+        val payload = body.optJSONObject("body")
+        val (status, res) = if (method == "GET") {
+            val query = if (payload == null) "" else formEncode(JsonUtil.jsonObjectToMap(payload))
+            // requestRemote 仅以 data == null 判定 GET，空 Map 会被错误地转为 POST。
+            val target = if (query.isEmpty()) path else "$path?$query"
+            remote.requestRemote(target, null, entry.token)
+        } else {
+            val data = if (payload == null) emptyMap() else JsonUtil.jsonObjectToMap(payload)
+            remote.requestRemote(path, data, entry.token)
+        }
+        if (status == 502) {
+            return Response.json(obj {
+                put("ok", false)
+                put("status", 502)
+                put("message", "转发失败")
+            }, 502)
+        }
+        val reason = classifySiteError(status, res)
+        if (reason == "auth") {
+            return Response.json(obj {
+                put("ok", false)
+                put("status", 401)
+                put("message", "请先登录")
+                put("reason", "auth")
+            }, 401)
+        }
+        val msg = if (res is JSONObject) {
+            firstNonEmptyMessage(res, "message", "error") ?: ""
+        } else {
+            ""
+        }
+        return Response.json(obj {
+            put("ok", status in 200..299)
+            put("status", status)
+            put("data", res)
+            put("message", msg)
+        }, 200)
+    }
+
+    /**
+     * 对齐 server.py normalize_call_result：解包站点内层 data，保留 HTTP 状态，
+     * 仅在失败时补充 message 与非空 reason。auth 响应不包含 data。
+     */
+    private fun normalizeCallResult(status: Int, res: Any?): JSONObject {
+        val reason = classifySiteError(status, res)
+        if (reason == "auth") {
+            return obj {
+                put("ok", false)
+                put("status", 401)
+                put("message", "请先登录")
+                put("reason", "auth")
+            }
+        }
+        var ok = status == 200 && reason != "moderated"
+        if (ok && res is JSONObject) {
+            val siteStatus: Any? = res.opt("status")
+            val statusIsSuccess = siteStatus == null || siteStatus == JSONObject.NULL ||
+                (siteStatus is Number && (siteStatus.toDouble() == 0.0 || siteStatus.toDouble() == 200.0))
+            if (!statusIsSuccess || isPythonTruthy(res.opt("errors"))) ok = false
+        }
+        val data = if (res is JSONObject && res.has("data")) res.opt("data") else res
+        // 站点 IPvote 接口失败时直接返回裸 false / 0，不能当成业务失败之外的成功。
+        // 否则前端点赞会「乐观成功」但站点没记上，用户体感就是点赞失效。
+        // 空字符串是合法的空评论 HTML，不能算失败。
+        val scalarFailed = (data is Boolean && !data) ||
+            (data is Number && data.toDouble() == 0.0)
+        if (scalarFailed) ok = false
+        return obj {
+            put("ok", ok)
+            put("status", status)
+            put("data", data)
+            if (!ok) {
+                put("message", firstNonEmptyMessage(res as? JSONObject, "message", "error")
+                    ?: if (scalarFailed) "站点未接受本次操作，请重试" else "请求失败")
+                if (reason.isNotEmpty()) put("reason", reason)
+                else if (scalarFailed) put("reason", "param")
+            }
+        }
+    }
+
+    /**
+     * 对齐 server.py classify_site_error：审核文案优先于鉴权，再按 HTTP 状态归类。
+     * 仅检查外层 message/error/code 及内层 data.message/data.error。
+     */
+    private fun classifySiteError(status: Int, res: Any?): String {
+        var message = ""
+        var code = ""
+        if (res is JSONObject) {
+            message = firstNonEmptyMessage(res, "message", "error") ?: ""
+            code = if (res.opt("code") == null || res.opt("code") == JSONObject.NULL) "" else res.opt("code")?.toString().orEmpty()
+            val inner = res.opt("data") as? JSONObject
+            if (message.isEmpty() && inner != null) {
+                message = firstNonEmptyMessage(inner, "message", "error") ?: ""
+            }
+        }
+        val text = "$message $code"
+        return when {
+            MODERATED_PAT.containsMatchIn(text) -> "moderated"
+            // comment_error 常带空 message + 403，实际是参数/频率问题，不是登录失效；
+            // 误判成 auth 会让前端评论兼容链直接停止，用户以为「评论发不出去」。
+            code == "comment_error" && !AUTH_PAT.containsMatchIn(text) -> "param"
+            code == "invitation_error" && !AUTH_PAT.containsMatchIn(text) &&
+                !MODERATED_PAT.containsMatchIn(text) -> "param"
+            status == 401 || status == 403 || AUTH_PAT.containsMatchIn(text) -> "auth"
+            status == 400 || status == 422 -> "param"
+            else -> ""
+        }
+    }
+
+    /** 按 Python `a or b or ""` 的语义取首个真值消息，不把 JSON null 转成字符串。 */
+    private fun firstNonEmptyMessage(body: JSONObject?, vararg keys: String): String? {
+        if (body == null) return null
+        for (key in keys) {
+            val value: Any? = body.opt(key)
+            if (isPythonTruthy(value)) return value.toString()
+        }
+        return null
+    }
+
+    /** 与 Python 真值规则一致：null、false、数值 0、空字符串/数组/对象均为假。 */
+    private fun isPythonTruthy(value: Any?): Boolean = when (value) {
+        null, JSONObject.NULL -> false
+        is Boolean -> value
+        is Number -> value.toDouble() != 0.0
+        is String -> value.isNotEmpty()
+        is JSONArray -> value.length() > 0
+        is JSONObject -> value.length() > 0
+        else -> true
+    }
+
+    // ---------- TTS ----------
+
+    /** 对齐 server.py send_tts_error：{ok:false, status, message, reason}。 */
+    private fun ttsError(status: Int, reason: String, message: String): Response =
+        Response.json(obj {
+            put("ok", false)
+            put("status", status)
+            put("message", message)
+            put("reason", reason)
+        }, status)
+
+    /** 主 /api/tts：本地和云端都不可用，通知前端立即切系统语音。 */
+    private fun ttsAllEnginesFailed(): Response =
+        Response.json(obj {
+            put("ok", false)
+            put("status", 503)
+            put("reason", "tts_all_engines_failed")
+            put("message", "本地与云端语音均不可用，已切换系统语音")
+            put("engine", "none")
+        }, 503)
+
+    /** 对齐 server.py send_mp3：音频字节流 + X-TTS-Key / X-TTS-Cache 头。 */
+    private fun ttsAudio(
+        wav: ByteArray,
+        key: String,
+        cacheState: String,
+        contentType: String = "audio/wav",
+    ): Response {
+        val headers = mutableListOf<Pair<String, String>>(
+            "Content-Type" to contentType,
+            "Cache-Control" to "public, max-age=604800, immutable",
+            "X-TTS-Key" to key,
+            "X-TTS-Cache" to cacheState,
+        )
+        return Response(200, headers, wav)
+    }
+
+    /**
+     * tts 参数校验（对齐 server.py tts_validate）：成功给 (text, voice, rate)，
+     * 失败给 (reason, message)。text 非空、≤TTS_MAX_CHARS、无控制字符；
+     * voice 须在 12 音色白名单；rate 在 0.5–2.0。
+     */
+    private fun ttsValidate(body: JSONObject): TtsParams {
+        val text = body.optString("text").trim()
+        val voice = body.optString("voice").trim()
+        val rawRate: Any? = if (body.has("rate")) body.opt("rate") else 1
+        if (text.isEmpty()) return TtsParams(reason = "text_empty", message = "文本不能为空")
+        if (text.length > TTS_MAX_CHARS) {
+            return TtsParams(reason = "text_too_long", message = "文本超过 $TTS_MAX_CHARS 字上限")
+        }
+        if (CTRL_RE.containsMatchIn(text)) return TtsParams(reason = "text_control", message = "文本包含不可见控制字符")
+        if (voice.isEmpty()) return TtsParams(reason = "voice_missing", message = "缺少 voice 参数")
+        if (voice !in TTS_VOICE_IDS) {
+            return TtsParams(reason = "voice_invalid", message = "voice 不在白名单（共 ${TTS_VOICES.size} 个）")
+        }
+        val rate = try {
+            rawRate?.toString()?.toFloatOrNull()
+        } catch (_: Exception) {
+            null
+        }
+        if (rate == null) return TtsParams(reason = "rate_invalid", message = "rate 必须是数字")
+        if (rate < TTS_RATE_MIN || rate > TTS_RATE_MAX) {
+            return TtsParams(reason = "rate_range", message = "rate 必须在 $TTS_RATE_MIN–$TTS_RATE_MAX 之间")
+        }
+        return TtsParams(text = text, voice = voice, rate = rate)
+    }
+
+    /** 校验结果：ok 时 text/voice/rate 有效，否则 reason/message 有效。 */
+    private data class TtsParams(
+        val text: String = "",
+        val voice: String = "",
+        val rate: Float = 0f,
+        val reason: String = "",
+        val message: String = "",
+    ) {
+        val ok: Boolean get() = reason.isEmpty()
+    }
+
+    /** 缓存键：sha1(voice|rate|text)，与 server.py tts_cache_key / player.js hashKey 一致。 */
+    private fun ttsCacheKey(text: String, voice: String, rate: Float): String {
+        val raw = "$voice|" + "%.2f".format(Locale.US, rate) + "|$text"
+        val digest = MessageDigest.getInstance("SHA-1").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    /** 缓存条目保存 MIME：本地 WAV 与云端 MP3 可共用同一个前端缓存键。 */
+    private data class CachedAudio(val bytes: ByteArray, val contentType: String)
+
+    /** 内存 LRU 缓存（键 = sha1(voice|rate|text)，上限 40 条，对齐 player.js CACHE_MAX）。 */
+    private val ttsCache = LinkedHashMap<String, CachedAudio>(16, 0.75f, true)
+
+    private fun ttsCacheGet(key: String): CachedAudio? = synchronized(ttsCache) {
+        val v = ttsCache.remove(key)
+        if (v != null) ttsCache[key] = v // accessOrder=true：命中提升
+        v
+    }
+
+    private fun ttsCachePut(key: String, audio: CachedAudio) = synchronized(ttsCache) {
+        ttsCache[key] = audio
+        if (ttsCache.size > TTS_CACHE_MAX) {
+            val eldest = ttsCache.entries.first().key
+            ttsCache.remove(eldest)
+        }
+    }
+
+    /** 并发合成槽位（对齐 server.py _tts_slots：上限 2，拿槽超时 503 busy）。 */
+    private val ttsSlots = Semaphore(TTS_SLOTS)
+
+    /**
+     * POST /api/tts/preload：登录成功后由前端 fire-and-forget 触发。
+     *
+     * 只投递加载指令并立即返回，绝不等待 63MB 模型加载完成；
+     * 3.0.5 起引擎在 :tts 独立进程执行，主进程完全不触碰模型。
+     * 非 Android 引擎（单测 fake）无预加载能力，默认空操作返回 ok:true。
+     */
+    private fun handleTtsPreload(): Response {
+        val engine = ttsEngine
+        if (engine is CompositeTtsEngine) {
+            // 本地可用只投递 :tts 预加载；本地不可用则只发一次云端 health 探测。
+            engine.preload()
+        } else if (engine != null && engine.isReady()) {
+            engine.preload()
+        }
+        return Response.json(obj {
+            put("ok", true)
+            put("loading", engine != null && !engine.isModelLoaded())
+            put("engine", if (engine is CompositeTtsEngine) engine.statusFields()["engine"] ?: "none" else "local")
+        })
+    }
+
+    /** POST /api/tts：校验 → 内存缓存 → 并发槽位 → 合成 → 返回 WAV 字节流。 */
+    private fun handleTts(req: Request): Response {
+        val engine = ttsEngine
+        if (engine == null) return ttsAllEnginesFailed()
+        if (engine is CompositeTtsEngine &&
+            engine.statusFields()["cloudConfigured"] != true
+        ) {
+            return ttsError(503, "tts_not_configured", "云端 TTS 未配置，请检查 tts-cloud.json")
+        }
+        if (!engine.isReady()) {
+            // 引擎还没就绪（模型在加载 / 健康探测未回）≠ 所有引擎确证不可用：
+            // 回可重试的 503 engine，让前端按 FAIL_LIMIT 重试，别一发就把用户踢到系统语音。
+            return ttsError(503, "engine", "语音引擎正在准备，请重试")
+        }
+        val p = ttsValidate(parseBody(req))
+        if (!p.ok) return ttsError(400, p.reason, p.message)
+        val key = ttsCacheKey(p.text, p.voice, p.rate)
+        val cached = ttsCacheGet(key)
+        if (cached != null) return ttsAudio(cached.bytes, key, "hit", cached.contentType)
+        val acquired = ttsSlots.tryAcquire(TTS_SLOT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        if (!acquired) return ttsError(503, "busy", "语音合成排队超时，请重试")
+        try {
+            // 双重检查（对齐 server.py：等槽位期间可能已被同键请求合成并缓存）
+            val again = ttsCacheGet(key)
+            if (again != null) return ttsAudio(again.bytes, key, "hit", again.contentType)
+            val outcome = engine.synthesize(p.text, p.voice, p.rate)
+            val audio = when (outcome) {
+                is TtsOutcome.Success -> outcome.wav
+                is TtsOutcome.Failure -> {
+                    // 完全依据引擎自己的记账，不再用 cloudUsable() 做外部推断：
+                    // 「确证全灭」才允许前端切系统语音，「没真正试过」只是可重试。
+                    val reason = (engine as? CompositeTtsEngine)?.lastFailureReason()
+                    if (reason == "tts_all_engines_failed") return ttsAllEnginesFailed()
+                    if (reason == "tts_not_attempted") {
+                        return ttsError(503, "engine", "语音引擎正在准备，请重试")
+                    }
+                    // 引擎尝试过但偶发失败（云端超时 / 本地超时）：保留可重试语义，
+                    // 避免冷启动 503 被前端永久拉黑。
+                    return if (outcome.kind == TtsFailKind.TIMEOUT) {
+                        ttsError(504, "timeout", "云端语音合成超时，请重试")
+                    } else {
+                        ttsError(503, "engine", "云端语音暂时不可用，请重试")
+                    }
+                }
+            }
+            if (audio.isEmpty()) return ttsError(500, "engine", "语音合成返回空音频")
+            val contentType = engine.audioContentType()
+            ttsCachePut(key, CachedAudio(audio, contentType))
+            return ttsAudio(audio, key, "miss", contentType)
+        } finally {
+            ttsSlots.release()
+        }
+    }
+
+    /**
+     * POST /api/tts/cloud：强制走云端合成，绕过本地引擎。
+     * 契约与 /api/tts 完全一致（body 相同、返回音频字节流），LOW 档与联调使用。
+     */
+    private fun handleTtsCloud(req: Request): Response {
+        val engine = ttsEngine
+        if (engine !is CompositeTtsEngine) {
+            return ttsError(501, "not_implemented", "当前引擎不支持云端合成")
+        }
+        val p = ttsValidate(parseBody(req))
+        if (!p.ok) return ttsError(400, p.reason, p.message)
+        val key = ttsCacheKey(p.text, p.voice, p.rate)
+        val cached = ttsCacheGet(key)
+        if (cached != null) return ttsAudio(cached.bytes, key, "hit", cached.contentType)
+        val acquired = ttsSlots.tryAcquire(TTS_SLOT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        if (!acquired) return ttsError(503, "busy", "语音合成排队超时，请重试")
+        try {
+            val again = ttsCacheGet(key)
+            if (again != null) return ttsAudio(again.bytes, key, "hit", again.contentType)
+            val outcome = engine.cloudSynthesize(p.text, p.voice, p.rate)
+            val bytes = when (outcome) {
+                is TtsOutcome.Success -> outcome.wav
+                is TtsOutcome.Failure -> {
+                    return if (outcome.kind == TtsFailKind.TIMEOUT) {
+                        ttsError(504, "timeout", "云端语音合成超时，请重试")
+                    } else {
+                        ttsError(500, "engine", "云端语音合成失败，请检查网络后重试")
+                    }
+                }
+            }
+            if (bytes.isEmpty()) return ttsError(500, "engine", "云端返回空音频")
+            ttsCachePut(key, CachedAudio(bytes, "audio/mpeg"))
+            return ttsAudio(bytes, key, "miss", "audio/mpeg")
+        } finally {
+            ttsSlots.release()
+        }
+    }
+
+    /** POST /api/tts/cloud/config：运行时配置云端域名 / apiKey（仅本机代理可达）。 */
+    private fun handleTtsCloudConfig(req: Request): Response {
+        val engine = ttsEngine
+        if (engine !is CompositeTtsEngine) {
+            return ttsError(501, "not_implemented", "当前引擎不支持云端配置")
+        }
+        val body = parseBody(req)
+        val url = body.optString("url").trim()
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            return ttsError(400, "url_invalid", "url 必须是 http(s) 地址")
+        }
+        engine.configureCloud(url, body.optString("apiKey"), body.optBoolean("enabled", true))
+        return Response.json(obj {
+            put("ok", true)
+            put("ttsCloud", JSONObject(engine.cloudSnapshot()))
+        })
+    }
+
+    /** GET /api/tts/status：能力探测（core.js 据此选择音色与是否可用）。 */
+    private fun handleTtsStatus(): Response {
+        val engine = ttsEngine
+        if (engine == null) {
+            return Response.json(obj {
+                put("ok", false)
+                put("engine", "none")
+                put("reason", "tts_all_engines_failed")
+                put("message", "语音服务不可用")
+                put("voices", JSONArray())
+            })
+        }
+
+        // 3.0.9：原生侧只剩云端引擎。未配置时明确报错，绝不返回假音色。
+        if (engine is CompositeTtsEngine) {
+            val fields = engine.statusFields()
+            val cloudConfigured = fields["cloudConfigured"] == true
+            val cloudAvailable = fields["cloudAvailable"] == true
+            val base = obj {
+                put("engine", "none")
+                put("tier", fields["tier"] ?: "unknown")
+                put("cloudAvailable", cloudAvailable)
+                put("cloudConfigured", cloudConfigured)
+                put("cloudOnly", true)
+                put("localAvailable", false)
+                put("modelState", fields["modelState"] ?: "removed")
+                put("localError", fields["localError"] ?: "offline_engine_removed")
+                put("ttsCloud", JSONObject(engine.cloudSnapshot()))
+                put("voices", JSONArray())
+            }
+            if (!cloudConfigured) {
+                base.put("ok", false)
+                base.put("reason", "tts_not_configured")
+                base.put("message", "云端 TTS 未配置：请在 tts-cloud.json 填入可用的云端服务地址（必要时含 apiKey）后重装 App")
+                return Response.json(base)
+            }
+            if (!cloudAvailable || !engine.isReady()) {
+                base.put("ok", false)
+                base.put("reason", if (fields["lastFailureReason"] == "tts_all_engines_failed")
+                    "tts_all_engines_failed" else "tts_unavailable")
+                base.put("message", "云端语音服务暂不可用，请检查网络与 tts-cloud.json 配置")
+                return Response.json(base)
+            }
+            val voices = JSONArray()
+            for (v in TTS_VOICES) {
+                voices.put(obj {
+                    put("id", v.id)
+                    put("name", v.name)
+                    put("gender", v.gender)
+                    put("tags", JSONArray(v.tags))
+                })
+            }
+            base.put("ok", true)
+            base.put("version", 1)
+            base.put("maxChars", TTS_MAX_CHARS)
+            base.put("engine", "cloud")
+            base.put("cached", synchronized(ttsCache) { ttsCache.size })
+            base.put("voices", voices)
+            return Response.json(base)
+        }
+
+        // 非原生实现（单测 FakeTts）保持原有契约。
+        if (!engine.isReady()) {
+            return Response.json(obj {
+                put("ok", false)
+                put("engine", "none")
+                put("reason", "engine_loading")
+                put("message", "语音引擎正在准备，请稍后重试")
+                put("voices", JSONArray())
+            })
+        }
+        val voices = JSONArray()
+        for (v in engine.voices().ifEmpty { TTS_VOICES }) {
+            voices.put(obj {
+                put("id", v.id)
+                put("name", v.name)
+                put("gender", v.gender)
+                put("tags", JSONArray(v.tags))
+            })
+        }
+        return Response.json(obj {
+            put("ok", true)
+            put("version", 1)
+            put("maxChars", TTS_MAX_CHARS)
+            put("cached", synchronized(ttsCache) { ttsCache.size })
+            put("voices", voices)
+            put("engine", "local")
+        })
+    }
+    // ---------- App 版本 / 云更新 ----------
+
+    /** 内置版本文件（assets/public/update/version.json，随 web 层一起打包）。 */
+    private fun bundledVersionJson(): JSONObject? {
+        val f = staticProvider.serve("/update/version.json") ?: return null
+        return try {
+            JSONObject(String(f.body, Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun installedVersionJson(): JSONObject = JSONObject()
+        .put("version", appVersionName.ifEmpty { "0.0.0" })
+        .put("versionCode", appVersionCode)
+        .put("changelog", JSONArray())
+        .put("apkUrl", "")
+
+    /**
+     * 解析「当前最新版本」：
+     * 1. 以打包时内置的 version.json 为底；
+     * 2. 若其中声明了 remoteUrl，则拉云端 version.json 覆盖（真正的云更新：改云端即可推送，无需重装）；
+     * 3. 版本号不得低于本机已安装版本（防止内置文件落后于安装包）。
+     */
+    private fun resolveVersion(): JSONObject {
+        val cached = versionCache
+        if (cached != null && System.currentTimeMillis() - versionCacheAt < VERSION_TTL_MS) return cached
+
+        val local = bundledVersionJson()
+        var meta = local ?: installedVersionJson()
+        val remoteUrl = local?.optString("remoteUrl", "") ?: ""
+        if (remoteUrl.startsWith("http")) {
+            try {
+                val (status, body) = remote.requestRemote(remoteUrl, null, null)
+                if (status in 200..299 && body is JSONObject) {
+                    val merged = JSONObject(meta.toString())
+                    val keys = body.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        merged.put(k, body.get(k))
+                    }
+                    meta = merged
+                }
+            } catch (_: Exception) {
+                // 云端不可达：继续用内置信息，保证「检查更新」不报错
+            }
+        }
+        if (meta.optInt("versionCode", 0) < appVersionCode) {
+            meta.put("version", appVersionName.ifEmpty { meta.optString("version") })
+            meta.put("versionCode", appVersionCode)
+        }
+        // 远端安装包走本地代理下载：WebView 里跨域 fetch 会被 CORS 拦，
+        // 同源的 /api/app/download 由原生直连才下载得下来
+        if (meta.optString("apkUrl", "").startsWith("http")) {
+            meta.put("downloadUrl", "/api/app/download")
+        }
+        versionCache = meta
+        versionCacheAt = System.currentTimeMillis()
+        return meta
+    }
+
+    /** GET /api/app/version：检查更新真源（前端 update.js 消费）。 */
+    private fun handleAppVersion(): Response = Response.json(resolveVersion())
+
+    /**
+     * GET /api/app/download：把远端 APK 以流式转发成本源下载流，规避 WebView 跨域，
+     * 且不把整个安装包读进内存（旧实现一次性 requestBinary 会因 ~195MB OOM 闪退）。
+     */
+    private fun handleAppDownload(): Response {
+        val apkUrl = resolveVersion().optString("apkUrl", "")
+        if (!apkUrl.startsWith("http")) return Response.errorJson("安装包暂未上传", 404)
+        // 流式打开远端安装包：只拿响应体流，边下载边转发，内存占用恒定
+        val (status, stream) = remote.openBinaryStream(apkUrl, null, null)
+        if (status !in 200..299 || stream.input == null) {
+            return Response.errorJson("安装包下载失败（HTTP $status）", 502)
+        }
+        return Response.stream(
+            200,
+            mutableListOf(
+                "Content-Type" to "application/vnd.android.package-archive",
+                "Cache-Control" to "no-store",
+            ),
+            stream.input!!,
+            stream.contentLength,
+        )
+    }
+
+    /**
+     * GET /api/app/save-apk：流式下载远端 APK，边写盘边转发给客户端。
+     *
+     * - 缓存复用：若 cacheDir/apk/talkghost-<version>.apk 已存在且大小与 version.json 一致，
+     *   直接返回 JSON {ok:true, name, size, cached:true}，前端无需重新下载。
+     * - 新下载：打开远端二进制流，FileWritingInputStream 边读远端边写文件，
+     *   ProxyServer 边读该流边转发给客户端（XHR onprogress 拿进度），内存占用恒定 256KB。
+     * - 流正常结束时 FileWritingInputStream 保留文件；异常中断时删除残缺文件。
+     */
+    private fun handleSaveApk(): Response {
+        val ctx = context ?: return Response.errorJson("原生上下文不可用", 500)
+        val meta = resolveVersion()
+        val apkUrl = meta.optString("apkUrl", "")
+        if (!apkUrl.startsWith("http")) return Response.errorJson("安装包暂未上传", 404)
+
+        val version = meta.optString("version", "unknown")
+        val apkDir = File(ctx.cacheDir, "apk")
+        if (!apkDir.exists()) apkDir.mkdirs()
+        val apkFile = File(apkDir, "talkghost-$version.apk")
+        val expectedSize = meta.optLong("size", 0L)
+
+        // 缓存复用：文件已存在且大小与 version.json 一致
+        if (apkFile.exists() && expectedSize > 0 && apkFile.length() == expectedSize) {
+            return Response.json(obj {
+                put("ok", true)
+                put("name", apkFile.name)
+                put("size", apkFile.length())
+                put("cached", true)
+            })
+        }
+
+        // 清理不完整的旧缓存（前次下载失败残留）
+        if (apkFile.exists() && (expectedSize <= 0 || apkFile.length() != expectedSize)) {
+            try { apkFile.delete() } catch (_: Exception) { }
+        }
+
+        // 新下载：打开远端流
+        val (status, stream) = remote.openBinaryStream(apkUrl, null, null)
+        if (status !in 200..299 || stream.input == null) {
+            return Response.errorJson("安装包下载失败（HTTP $status）", 502)
+        }
+
+        val fileOut = try {
+            FileOutputStream(apkFile)
+        } catch (e: Exception) {
+            stream.input?.close()
+            return Response.errorJson("无法创建本地缓存文件", 500)
+        }
+
+        val teeStream = FileWritingInputStream(stream.input!!, fileOut, apkFile)
+        return Response.stream(
+            200,
+            mutableListOf(
+                "Content-Type" to "application/vnd.android.package-archive",
+                "Cache-Control" to "no-store",
+            ),
+            teeStream,
+            stream.contentLength,
+        )
+    }
+
+    /**
+     * GET /api/app/install：调起系统安装器安装已下载的 APK。
+     *
+     * 校验 cacheDir/apk/talkghost-<version>.apk 存在且大小与 version.json 一致后，
+     * 通过 FileProvider 授权 URI，发起 ACTION_VIEW Intent 调起系统安装器。
+     */
+    private fun handleInstall(): Response {
+        val ctx = context ?: return Response.errorJson("原生上下文不可用", 500)
+        val meta = resolveVersion()
+        val version = meta.optString("version", "unknown")
+        val expectedSize = meta.optLong("size", 0L)
+
+        val apkFile = File(ctx.cacheDir, "apk/talkghost-$version.apk")
+        if (!apkFile.exists()) {
+            return Response.errorJson("安装包尚未下载，请先下载", 404)
+        }
+        if (expectedSize > 0 && Math.abs(apkFile.length() - expectedSize) > APK_SIZE_TOLERANCE) {
+            return Response.errorJson("安装包文件不完整，请重新下载", 500)
+        }
+
+        // FileProvider 授权 URI（Manifest 已注册，file_paths.xml 已授权 cache-path）
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", apkFile)
+        val installIntent = Intent(Intent.ACTION_VIEW)
+        installIntent.setDataAndType(uri, "application/vnd.android.package-archive")
+        // 0x10000000 = FLAG_ACTIVITY_NEW_TASK：ctx 来自 applicationContext（非 Activity），
+        // targetSdk>=29 时从非 Activity Context 启动 Activity 必须带此标志，否则抛
+        // AndroidRuntimeException 被下方 catch 吞掉返回 500 → 安装永远失败。
+        // 0x1 = FLAG_GRANT_READ_PERMISSION，授予系统安装器读取 FileProvider URI 的权限。
+        installIntent.addFlags(0x10000000 or 0x1)
+        try {
+            ctx.startActivity(installIntent)
+            return Response.json(obj { put("ok", true) })
+        } catch (e: Exception) {
+            return Response.errorJson("无法调起系统安装器：${e.message ?: e.javaClass.simpleName}", 500)
+        }
+    }
+
+    /** 远端版本信息缓存（5 分钟内不重复请求云端）。 */
+    @Volatile
+    private var versionCache: JSONObject? = null
+
+    @Volatile
+    private var versionCacheAt = 0L
+
+    companion object {
+        private val ARTICLE_RE = Regex("/api/article/(\\d+)")
+        // \w 为 ASCII 语义（与未编码路径下 Python \w 的实际匹配面一致：字母/数字/下划线）
+        private val AUTHOR_RE = Regex("/api/author/([\\w-]+)")
+        // B2 用户页静态信息（对齐 server.py 回退解析）
+        private val OG_TITLE_RE = Regex("""<meta property="og:title" content="([^"]+)"""")
+        private val USER_BIO_RE = Regex("""<p class="user-bio"[^>]*>([\s\S]{0,2000}?)</p>""")
+
+        /** server.py ANON_ENDPOINTS：未登录也可读取的站点接口。 */
+        private val ANON_ENDPOINTS = setOf("getPostVote", "getCommentList", "getNewComments", "getStreamList")
+        private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
+        private val AUTH_PAT = Regex("请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")
+        private val WP_COMMENT_PATH_RE = Regex("^wp/v2/comments(/[\\w-]+)?$")
+
+        /** 转生码本地缓存（24h）；字段名与前端无耦合。 */
+        private const val REBIRTH_PREFS = "tg_rebirth"
+        private const val REBIRTH_PREF_CODE = "code"
+        private const val REBIRTH_PREF_AT = "at"
+        /** 额外记录缓存所属会话，避免切换账号后显示上一个账号的转生码。 */
+        private const val REBIRTH_PREF_OWNER = "owner"
+        private const val REBIRTH_CACHE_TTL_MS = 24L * 60 * 60 * 1000
+        /** 严禁把裸 "code" 列为候选：站点 body.code 是状态码，不是转生码。 */
+        private val REBIRTH_CODE_KEYS = arrayOf(
+            "rebirth_code", "reincarnation_code", "zhuan_sheng_code", "zhuan_sheng",
+            "zs_code", "rebirthCode", "reincarnationCode", "rebirthNo",
+            "invitation_code", "invite_code", "invitationCode", "inviteCode",
+            "invite_num", "invitation_num",
+        )
+        private val REBIRTH_LINK_KEYS = arrayOf(
+            "link", "user_link", "user_url", "url", "home", "homepage", "profile_url", "author_url",
+        )
+        /** 从 user_nicename / nicename 等字段拼站点用户主页 slug。 */
+        private val REBIRTH_SLUG_KEYS = arrayOf(
+            "user_nicename", "nicename", "user_login", "slug", "nickname", "display_name", "name",
+        )
+        private val REBIRTH_CODE_RE = Regex("^\\d{3,8}$")
+        private val REBIRTH_SLUG_RE = Regex("^[A-Za-z0-9_-]{2,64}$")
+        private val REBIRTH_PROFILE_URL_RE =
+            Regex("""(?:https?:)?//(?:www\.)?talkghost\.com/(users|author)/([^/?#\s]+)""")
+        /** 站点真实结构优先，后面几层兼容主题改版后的包裹标签。 */
+        private val REBIRTH_HTML_PATTERNS = listOf(
+            Regex("""转生码\s*[：:]\s*<b>\s*(\d{1,8})\s*</b>"""),
+            Regex("""转生码[\s\S]{0,240}?<b>\s*(\d{3,8})\s*</b>"""),
+            Regex("""user-info-title[^>]*>\s*转生码[\s\S]{0,240}?<b>\s*(\d{3,8})\s*</b>"""),
+            Regex("""邀请码\s*[：:]\s*<b>\s*(\d{1,8})\s*</b>"""),
+            Regex("""转生码\s*[：:][\s\S]{0,200}?(\d{3,8})"""),
+        )
+
+        // ---------- TTS 常量（对齐 server.py） ----------
+
+        /** 单次合成文本上限（对齐 TTS_MAX_CHARS）。 */
+        private const val TTS_MAX_CHARS = 600
+
+        /**
+         * 安装包大小比对容差（字节）。
+         *
+         * 原先用「磁盘长度 != version.json 的 size 就判不完整」，只要远端 size 与实际包有几十 KB
+         * 偏差（改一行 changelog、重新签名都会变），用户就会在下载完 195MB 之后永远装不上，
+         * 而且提示是「文件不完整，请重新下载」——重下多少次都一样，等于把更新通道焊死。
+         * 这里只用来识别「明显被截断」，256KB 的容差对 195MB 的包足够，也不会放过真实的截断。
+         */
+        private const val APK_SIZE_TOLERANCE = 256L * 1024L
+
+        private const val TTS_RATE_MIN = 0.5f
+        private const val TTS_RATE_MAX = 2.0f
+
+        /**
+         * 并发合成槽位上限：3.0.5 由 2 降为 1。
+         * 两个并发 generate() 会在 :tts 进程里同时占用两套 native 推理缓冲，
+         * 是低配机 native OOM 的重要放大因素；串行合成可把 native 峰值压到最低。
+         */
+        private const val TTS_SLOTS = 1
+        private const val TTS_SLOT_TIMEOUT_SECONDS = 5L
+
+        /** 内存缓存上限（对齐 player.js CACHE_MAX）。 */
+        private const val TTS_CACHE_MAX = 40
+
+        /** 远端版本信息缓存时长。 */
+        private const val VERSION_TTL_MS = 5 * 60 * 1000L
+
+        /** 控制字符（对齐 server.py _TTS_CTRL_RE：\x00-\x08\x0b\x0c\x0e-\x1f）。 */
+        private val CTRL_RE = Regex("[\u0000-\u0008\u000B\u000C\u000E-\u001F]")
+
+        /** 12 个中文音色（与 server.py TTS_VOICES 对齐）。 */
+        private val TTS_VOICES: List<TtsVoice> = listOf(
+            TtsVoice("zh-CN-XiaoxiaoNeural", "晓晓", "女", listOf("女声")),
+            TtsVoice("zh-CN-XiaoyiNeural", "晓伊", "女", listOf("女声")),
+            TtsVoice("zh-CN-YunxiNeural", "云希", "男", listOf("男声")),
+            TtsVoice("zh-CN-YunjianNeural", "云间", "男", listOf("男声")),
+            TtsVoice("zh-CN-YunxiaNeural", "云夏", "男", listOf("男声")),
+            TtsVoice("zh-CN-YunyangNeural", "云扬", "男", listOf("男声")),
+            TtsVoice("zh-CN-liaoning-XiaobeiNeural", "小北", "女", listOf("女声", "方言")),
+            TtsVoice("zh-CN-shaanxi-XiaoniNeural", "小妮", "女", listOf("女声", "方言")),
+            TtsVoice("zh-HK-HiuMaanNeural", "晓曼", "女", listOf("女声", "粤语")),
+            TtsVoice("zh-HK-WanLungNeural", "云龙", "男", listOf("男声", "粤语")),
+            TtsVoice("zh-TW-HsiaoChenNeural", "晓臻", "女", listOf("女声", "台湾")),
+            TtsVoice("zh-TW-YunJheNeural", "云哲", "男", listOf("男声", "台湾")),
+        )
+        private val TTS_VOICE_IDS = TTS_VOICES.map { it.id }.toSet()
+
+        /**
+         * 登录资料字段候选键（对齐 server.py _PROFILE_FIELD_CANDIDATES）。
+         * 每个目标字段支持多组候选键名，覆盖 B2 主题不同版本的字段命名差异。
+         */
+        private val PROFILE_FIELD_CANDIDATES = mapOf(
+            "cover" to listOf("cover", "cover_image", "user_cover", "background", "bg_image", "user_bg"),
+            "signature" to listOf("signature", "user_signature", "sign_text"),
+            "desc" to listOf("desc", "description", "bio", "intro", "user_desc", "user_description",
+                "user_bio", "user_intro"),
+            "user_title" to listOf("user_title", "title", "rank_title", "user_rank_title", "group_title"),
+        )
+        private val PROFILE_VERIFY_KEYS = listOf("verify", "verified", "is_verify", "is_verified", "auth_status")
+        private val PROFILE_BADGE_KEYS = listOf("b2zy_badges", "badges", "user_badges", "user_b2zy_badges")
+        private val PROFILE_LV_KEYS = listOf("lv", "level", "user_level", "user_lv")
+    }
+}
+
+/**
+ * Tee 输入流：读取远端流的同时将数据写入文件，实现「边下载边落盘」。
+ *
+ * ProxyServer 的 writeStreamingResponse 从本流读取数据写 socket（转发给客户端拿进度），
+ * 本类在每次 read() 时同时将字节写入文件输出流。内存占用恒定（单个缓冲区）。
+ *
+ * 流正常结束（read 返回 -1）时：刷新并关闭文件流，保留文件。
+ * 流异常中断（远端断流 / 客户端断开 / 写盘失败）时：关闭文件流并删除残缺文件，
+ * 避免下次启动误用不完整的 APK。
+ */
+private class FileWritingInputStream(
+    private val remote: InputStream,
+    private val fileOut: FileOutputStream,
+    private val apkFile: File,
+) : InputStream() {
+
+    /** 是否已完整读取到流末尾（read 返回 -1）。 */
+    @Volatile
+    private var completed = false
+
+    override fun read(): Int {
+        val b = remote.read()
+        if (b >= 0) {
+            fileOut.write(b)
+        } else {
+            completed = true
+        }
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = remote.read(b, off, len)
+        if (n > 0) {
+            fileOut.write(b, off, n)
+        } else if (n < 0) {
+            completed = true
+        }
+        return n
+    }
+
+    override fun available(): Int = remote.available()
+
+    override fun close() {
+        try {
+            if (completed) {
+                // 正常完成：刷新并关闭文件流，保留 APK 文件
+                fileOut.flush()
+                fileOut.close()
+            } else {
+                // 异常中断：关闭文件流并删除残缺文件
+                fileOut.close()
+                try { apkFile.delete() } catch (_: Exception) { }
+            }
+        } catch (_: IOException) {
+            // 关闭异常：确保文件流关闭
+            try { fileOut.close() } catch (_: Exception) { }
+        }
+        try { remote.close() } catch (_: IOException) { }
+    }
+}

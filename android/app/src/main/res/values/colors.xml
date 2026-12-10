@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 品牌色：与 web 层 CSS 变量 accent / bg 对齐 -->
+    <color name="colorPrimary">#C6403C</color>
+    <color name="colorPrimaryDark">#0C0D0F</color>
+    <color name="colorAccent">#E87770</color>
+
+    <!-- 应用底色：启动图 / 状态栏 / 导航栏统一用暗底，避免冷启动白闪 -->
+    <color name="tg_bg">#0C0D0F</color>
+    <color name="tg_bg_stale">#15171B</color>
+</resources>
