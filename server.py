@@ -54,6 +54,19 @@ ANON_ENDPOINTS = frozenset({
 
 # 站点用这些文案表达「未登录」，统一归一成 401 auth
 _AUTH_PAT = re.compile(r"请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")
+# 「会话已过期」类文案：站点在 token 过期时回 comment_error +「登录已过期，请重新登录」，
+# 该句不含「请先登录/未登录」，旧 _AUTH_PAT 匹配不到 → 真过期会被误判成 forbidden。
+# 与 _AUTH_PAT 同等参与 auth 文案判定，但**仍只在本次带了 token 时才判 auth**
+# （匿名请求拿到这句话只是站点通用提示，绝不能触发登出）。
+_EXPIRED_PAT = re.compile(
+    r"登录已过期|登录过期|会话已过期|请重新登录|重新登录|登录失效|登录状态.{0,4}失效"
+    r"|token.{0,6}(?:失效|过期|无效)",
+    re.IGNORECASE,
+)
+# 「明确表示会话失效」的站点 code 白名单：只有这些 code 可单独判 auth。
+# 刻意不含 user_error / circle_error / rest_forbidden —— 站点在参数丢失、
+# 无权访问某条动态时也会返回它们，据此登出会把已登录用户踢下线。
+_AUTH_CODES = frozenset({"need_login", "not_logged_in", "login_required", "session_expired"})
 # 这些是业务提示（审核/频率），不能误判成登录问题
 _MODERATED_PAT = re.compile(r"审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
 
@@ -404,8 +417,18 @@ def parse_json(raw: str):
         return {"raw": raw[:200000]}
 
 
-def classify_site_error(status: int, payload: object) -> str:
-    """把站点错误归一成 auth / moderated / param / ''（唯一判定点，与前端 §4.6 对齐）。"""
+def classify_site_error(status: int, payload: object, has_token: bool = True) -> str:
+    """把站点错误归一成 auth / moderated / param / forbidden / ''（唯一判定点）。
+
+    与 `Router.classifySiteError`（Android 本地代理）保持同一套判定，否则桌面/PWA
+    调试通道与 App 的登录语义会不一致。
+
+    auth（会话过期）判定被**刻意收窄**（真机反馈「点个赞就被踢下线」）：
+      - HTTP 401 → 一定是会话失效，判 auth；
+      - 站点 403 / 文案含「请先登录 / 登录已过期 / 请重新登录」→ **只有本次带了 token**
+        才判 auth；匿名请求被要求登录属于正常业务失败，判 forbidden，绝不触发登出；
+      - user_error / circle_error / rest_forbidden 不单独作为 auth 依据。
+    """
     msg = ""
     code = ""
     if isinstance(payload, dict):
@@ -415,22 +438,34 @@ def classify_site_error(status: int, payload: object) -> str:
         if isinstance(inner, dict):
             msg = msg or str(inner.get("message") or inner.get("error") or "")
     text = msg + " " + code
+    authish = bool(_AUTH_PAT.search(msg) or _EXPIRED_PAT.search(msg) or code in _AUTH_CODES)
     if _MODERATED_PAT.search(text):
         return "moderated"
-    if status in (401, 403) or _AUTH_PAT.search(text):
+    # comment_error / invitation_error 常带 403，实际是参数/频率问题；
+    # 但文案明确要求（重新）登录时仍走 auth 分支（token 过期就是这个 code）。
+    if code == "comment_error" and not authish:
+        return "param"
+    if code == "invitation_error" and not authish:
+        return "param"
+    if status == 401:
         return "auth"
+    if authish:
+        return "auth" if has_token else "forbidden"
+    if status == 403:
+        return "forbidden"
     if status in (400, 422):
         return "param"
     return ""
 
 
-def normalize_call_result(status: int, payload: object) -> dict:
+def normalize_call_result(status: int, payload: object, has_token: bool = True) -> dict:
     """`/api/call` 响应归一：站点 b2/v1 正常时直接返回业务体，错误时返回 {code,message}。
 
     登录类错误统一成 401 + 「请先登录」；业务体原样放进 data（前端只关心 data）。
+    has_token 决定「站点要求登录」是否算会话过期（匿名请求不得触发前端登出）。
     """
     body = payload
-    reason = classify_site_error(status, body)
+    reason = classify_site_error(status, body, has_token)
     if reason == "auth":
         return {"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}
 
@@ -458,6 +493,10 @@ def normalize_call_result(status: int, payload: object) -> dict:
             inner = body.get("data")
             if not msg and isinstance(inner, dict):
                 msg = str(inner.get("message") or inner.get("error") or "")
+        # 匿名请求被站点要求登录（reason=forbidden）时，原文「请先登录 / 登录已过期」
+        # 会让已登录用户以为账号掉了；换成中性文案（status / reason 语义不变）。
+        if reason == "forbidden" and msg and (_AUTH_PAT.search(msg) or _EXPIRED_PAT.search(msg)):
+            msg = "操作没有成功，请稍后重试"
         out["message"] = msg or "请求失败"
         if reason:
             out["reason"] = reason
@@ -1355,7 +1394,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}, 401)
                 return
             status, res = request_remote("b2/v1/" + endpoint, body, token)
-            out = normalize_call_result(status, res)
+            # has_token：本次是否真的带了登录令牌。匿名请求被站点要求登录只是业务失败，
+            # 判成 auth 会让前端广播 tg:auth-lost → 静默登出（与 Router.kt 同一套语义）。
+            out = normalize_call_result(status, res, bool(token))
             self.send_json(out, 200 if out["ok"] else (401 if out.get("reason") == "auth" else 200))
             return
 
@@ -1378,7 +1419,7 @@ class Handler(BaseHTTPRequestHandler):
             if status == 502:
                 self.send_json({"ok": False, "status": 502, "message": "转发失败"}, 502)
                 return
-            reason = classify_site_error(status, res)
+            reason = classify_site_error(status, res, bool(token))
             if reason == "auth":
                 self.send_json({"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}, 401)
                 return

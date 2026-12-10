@@ -106,6 +106,70 @@ object JsonUtil {
     }
 
     /**
+     * JSON 对象 → PHP 风格的 form 参数对（顺序稳定，与 Qs.stringify 语义一致）。
+     *
+     * 站点 b2/v1 写接口读的是 PHP `$_POST`，只认 application/x-www-form-urlencoded，
+     * 发 JSON 会把参数整包丢掉（点赞/发帖/加圈因此「点了没反应」）。
+     * 展开规则对齐 qs 的 PHP 数组语法：
+     *   {"img":{"url":"a","id":1}} → img[url]=a&img[id]=1
+     *   {"tags":["a","b"]}         → tags[]=a&tags[]=b
+     *   {"ok":true}                → ok=true（保持前端 JSON 语义，不改成 1/0）
+     *   {"x":null} / 空容器        → x=（保留键，避免站点报「缺少参数」时看不出差别）
+     *
+     * @param o 原始 JSON body
+     * @returns List<Pair<键, 原始值>>（调用方负责 URL 编码）
+     */
+    fun toFormPairs(o: JSONObject?): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        if (o == null) return out
+
+        fun walk(name: String, value: Any?, depth: Int) {
+            // 递归深度保护：站点接口最多两层嵌套，超过按字符串处理，避免异常数据栈溢出
+            if (depth > 6) {
+                out.add(name to jsonValueToString(value))
+                return
+            }
+            when (value) {
+                null, JSONObject.NULL -> out.add(name to "")
+                is JSONObject -> {
+                    val keys = mutableListOf<String>()
+                    val it = value.keys()
+                    while (it.hasNext()) keys.add(it.next())
+                    if (keys.isEmpty()) {
+                        out.add(name to "")
+                        return
+                    }
+                    for (k in keys) walk("$name[$k]", value.opt(k), depth + 1)
+                }
+                is JSONArray -> {
+                    if (value.length() == 0) {
+                        out.add(name to "")
+                        return
+                    }
+                    for (i in 0 until value.length()) walk("$name[]", value.opt(i), depth + 1)
+                }
+                is Boolean -> out.add(name to if (value) "true" else "false")
+                else -> out.add(name to jsonValueToString(value))
+            }
+        }
+
+        val keys = mutableListOf<String>()
+        val it = o.keys()
+        while (it.hasNext()) keys.add(it.next())
+        for (k in keys) walk(k, o.opt(k), 0)
+        return out
+    }
+
+    /**
+     * JSON 对象 → 可直接写进请求体的 form 字符串（键值都做 URL 编码）。
+     * 空对象返回空串（仍以 POST 发出，不退回 GET）。
+     */
+    fun toFormBody(o: JSONObject?): String =
+        toFormPairs(o).joinToString("&") { (k, v) ->
+            urlEncodeComponent(k) + "=" + urlEncodeComponent(v)
+        }
+
+    /**
      * URL-safe Base64（无填充），替代 Python secrets.token_urlsafe(24)：
      * 24 随机字节 → 32 字符。手写实现以兼容 minSdk 24（java.util.Base64 需 API 26）。
      */

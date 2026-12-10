@@ -1,0 +1,374 @@
+%% TalkGhost v3.1.0 · 数据结构与接口
+%% 对应 docs/arch-v3.1.md §3
+%% 说明：Data/Signal 为纯数据结构；Store/Module 为服务类（含 __init__ / 关键方法）
+
+classDiagram
+    direction LR
+
+    %% ======================= 诊断日志 =======================
+    class DiagSnapshot {
+        +int schema
+        +string traceId
+        +string parentTraceId
+        +Build build
+        +DeviceInfo device
+        +RuntimeInfo runtime
+        +AuthInfo auth
+        +RouteInfo route
+        +DiagError[] errors
+        +HttpRecord[] http
+        +ActionRecord[] actions
+        +MetaInfo meta
+        +__init__(schema, traceId, parentTraceId)
+        +toJSON() JSONObject
+        +sanitize() DiagSnapshot
+    }
+    class Build {
+        +string appVersion
+        +int versionCode
+        +string assetBuild
+        +string proxyVersion
+    }
+    class DeviceInfo {
+        +string model
+        +string osVersion
+        +string webviewVersion
+        +string screen
+        +string lang
+    }
+    class RuntimeInfo {
+        +string platform
+        +string theme
+        +bool online
+        +bool proxyOk
+        +string apiBase
+    }
+    class AuthInfo {
+        +bool loggedIn
+        +int userId
+        +bool tokenPresent
+        +int tokenLen
+    }
+    class RouteInfo {
+        +string tab
+        +string layer
+        +string readerTopicId
+        +string articleId
+    }
+    class DiagError {
+        +string fingerprint
+        +string name
+        +string message
+        +string stack
+        +string source
+        +int repeatCount
+        +long ts
+        +key() string
+        +merge(other) void
+    }
+    class HttpRecord {
+        +string endpoint
+        +string method
+        +int status
+        +int ms
+        +bool ok
+        +int retry
+        +string errorReason
+        +string traceId
+    }
+    class ActionRecord {
+        +long ts
+        +string action
+        +string targetId
+    }
+    class MetaInfo {
+        +bool diagEnabled
+        +int cacheSize
+        +float fontScale
+        +bool crashGuardFired
+    }
+    class DiagReceipt {
+        +bool ok
+        +string receiptId
+        +string path
+        +int bytes
+        +string sha256
+        +string remoteUrl
+    }
+    class DiagStore {
+        -Context ctx
+        -File dir
+        -int maxBytes
+        -int maxAgeDays
+        +__init__(ctx)
+        +write(DiagSnapshot) DiagReceipt
+        +list() string[]
+        +read(string) DiagSnapshot
+        +prune() void
+        +sanitize(JSONObject) JSONObject
+        -atomicWrite(File, string) bool
+        -appendIndex(DiagReceipt) void
+    }
+    class DiagUploader {
+        -string presignUrl
+        -File queueDir
+        +__init__(presignUrl, queueDir)
+        +upload(File) string
+        +retryQueue() int
+    }
+    class DiagModule {
+        +string traceId
+        +string parentTraceId
+        +bool enabled
+        -DiagError[] ring
+        -HttpRecord[] http
+        -ActionRecord[] actions
+        +init() void
+        +log(event) void
+        +ring() DiagError[]
+        +snapshot() DiagSnapshot
+        +report() Promise~DiagReceipt~
+        +preview() string
+        +clear() void
+        +crashGuard() void
+        -newTraceId() string
+        -fingerprint(err) string
+        -trim() void
+    }
+
+    %% ======================= 徽章 =======================
+    class BadgeModel {
+        +int lv
+        +string verifyText
+        +string verifyIconClass
+        +string verifyColor
+        +string titleText
+        +string titleBg
+        +string titleFg
+        +string ipArea
+        +string desc
+        +string[] b2zy
+        +isEmpty() bool
+    }
+    class BadgeColors {
+        +map~string,BadgeColor~ verify
+        +map~string,BadgeColor~ title
+        +string[] lv
+        +BadgeColor fallbackVerify
+        +BadgeColor fallbackTitle
+        +BadgeColor fallbackLv
+        +resolve(BadgeModel) BadgeResolved
+    }
+    class BadgeColor {
+        +string bg
+        +string fg
+        +string border
+    }
+    class BadgeResolved {
+        +BadgeColor verify
+        +BadgeColor title
+        +BadgeColor lv
+        +bool verifyFromInline
+        +bool titleFromInline
+    }
+    class BadgeModule {
+        +BadgeColors COLORS
+        +resolve(fields) BadgeModel
+        +html(fields, opts) string
+        -inlineStyle(fields) BadgeColor
+        -mapByClass(cls, table) BadgeColor
+    }
+
+    %% ======================= 灵异圈 / 发帖 =======================
+    class TopicCard {
+        +string topic_id
+        +string title
+        +string content
+        +string[] images
+        +Author author
+        +int vote
+        +bool vote_set
+        +int comment_count
+        +string circle_name
+        +string type
+        +long time
+        +string coverUrl() string
+    }
+    class Author {
+        +string id
+        +string name
+        +string avatar
+        +string verify
+        +string user_title
+        +string verify_icon
+        +int lv
+    }
+    class FeedView {
+        +TopicCard[] list
+        +TopicCard[] view
+        +Set~string~ coverSeen
+        +int paged
+        +int pages
+        +bool loaded
+        +bool locked
+        +string segment
+        +resetDedupe() void
+        +visible() TopicCard[]
+        +origIndex(string) int
+    }
+    class CircleModule {
+        +FeedView feed
+        +TopicCard openTopic
+        +__init__()
+        +mount(root) void
+        +update() void
+        +loadFeed(reset) Promise
+        +loadSegment(seg) Promise
+        +switchSegment(seg) void
+        +renderBody() void
+        +fbCardHtml(t, idx) string
+        +visibleFeed() TopicCard[]
+        +patchVoteCard(idx) void
+        +openTopicDetail(rawId, index) void
+        +loadTopicDetail(id) Promise
+        +renderTopicLayer() void
+        +loadComments(reset, force) Promise
+        +renderComments() void
+        +renderCommentsError() void
+        +submitReply() void
+        +vote(topicId, idx) void
+        +voteDetail() void
+        +prependTopic(optimistic) void
+        +replaceLocal(localId, real) void
+        +removeTopic(id) void
+        +bind() void
+    }
+    class ComposeModel {
+        +string title
+        +string body
+        +string cat
+        +bool submitting
+        +string mode
+        +bool valid() bool
+        +toPayload(circle) JSONObject
+    }
+    class ComposeModule {
+        +ComposeModel model
+        +__init__()
+        +mount(root) void
+        +update() void
+        +submit() Promise
+        +reset() void
+        +isDirty() bool
+        -validate() bool
+        -onChip(cat) void
+    }
+
+    %% ======================= 他人资料 =======================
+    class AuthorPublic {
+        +string id
+        +string name
+        +string avatar
+        +BadgeModel badge
+        +string ipArea
+        +string desc
+        +bool loaded
+        +string error
+        +string mode
+        +isForbidden() bool
+    }
+    class AuthorLayer {
+        +string currentUserId
+        +map~string,Promise~ cache
+        +__init__()
+        +openByKey(key) void
+        +openById(userId, seed) void
+        +render(AuthorPublic) void
+        +isCurrent(userId) bool
+        -fetchPublic(userId) Promise
+    }
+
+    %% ======================= API / 路由 =======================
+    class ApiModule {
+        +call(endpoint, params, opts) Promise
+        +get(path, opts) Promise
+        +post(path, body, opts) Promise
+        +status() Promise
+        +login(user, pass) Promise
+        +logout() Promise
+        +rebirthCode(force) Promise
+        +author(key) Promise
+        +userPublic(id) Promise
+        +diagReport(snapshot) Promise
+        +wp(opts) Promise
+        -classify(env) string
+        -noteAuthLost() void
+    }
+    class Router {
+        +handle(req) Response
+        -route(req) Response
+        -handleStatus(sid) Response
+        -handleSync(query) Response
+        -handleRebirthCode(sid, qs) Response
+        -handleAuthor(key) Response
+        -handleCall(req, sid) Response
+        -handleWp(req, sid) Response
+        -handleDiag(req) Response
+        -handleAppVersion() Response
+        -resolveVersion() JSONObject
+    }
+    class DiagEndpoint {
+        +POST /api/diag
+        +request DiagSnapshot
+        +response Envelope~DiagReceipt~
+        +auth none
+        +limit 512KB
+    }
+
+    %% ======================= 关系 =======================
+    DiagSnapshot *-- Build
+    DiagSnapshot *-- DeviceInfo
+    DiagSnapshot *-- RuntimeInfo
+    DiagSnapshot *-- AuthInfo
+    DiagSnapshot *-- RouteInfo
+    DiagSnapshot *-- MetaInfo
+    DiagSnapshot *-- "0..200" DiagError
+    DiagSnapshot *-- "0..100" HttpRecord
+    DiagSnapshot *-- "0..20" ActionRecord
+
+    DiagModule ..> DiagSnapshot : 组装
+    DiagModule ..> ApiModule : diagReport()
+    ApiModule ..> Router : POST /api/diag
+    Router ..> DiagStore : write()
+    DiagStore ..> DiagReceipt : 生成回执
+    DiagStore ..> DiagSnapshot : 脱敏落盘
+    Router ..> DiagUploader : P1 二次投递
+    DiagEndpoint ..> Router : 路由注册
+
+    BadgeModule ..> BadgeModel : resolve()
+    BadgeModule ..> BadgeColors : 取色
+    BadgeColors ..> BadgeColor
+    BadgeModule ..> BadgeResolved : html() 取值依据
+    AuthorPublic *-- BadgeModel
+    Author *-- BadgeModel : 补齐后挂载
+    TopicCard *-- Author
+
+    CircleModule *-- FeedView
+    CircleModule *-- TopicCard : openTopic
+    CircleModule ..> BadgeModule : html()（作者行/详情/评论行）
+    CircleModule ..> ApiModule : call()
+    ComposeModule ..> CircleModule : prependTopic / replaceLocal / removeTopic
+    ComposeModule ..> ApiModule : insertCircleTopic
+    ComposeModule *-- ComposeModel
+
+    AuthorLayer ..> ApiModule : userPublic()
+    AuthorLayer ..> BadgeModule : html()（作者层徽章行）
+    AuthorLayer *-- AuthorPublic
+
+    %% ======================= 备注 =======================
+    note for DiagSnapshot "traceId 格式: tg31-<yyyymmddhhmmss>-<assetBuild>-<4位hex>\n例: tg31-20260107143012-30100-9f3c\n手动上报时新建，旧会话 id 作为 parentTraceId"
+    note for DiagStore "路径: filesDir/diag/<traceId>.json\n索引: index.ndjson\n保留: 7 天 / 1MB FIFO\n原子写: .tmp → rename\n脱敏: 删 token/password/cookie/authorization/code"
+    note for BadgeColors "取值优先级:\n1) 站点内联 style 色 → 直接采用\n2) verify_icon / user_title 的 class → 同名映射\n3) 都取不到 → fallback（--jade / --line-strong）\n禁止: 自造文案、自造图标、0/—/空串冒充"
+    note for FeedView "coverSeen 是模块级 Set：\n同一封面 URL 全流只出现一次\n相邻两卡封面必不相同\n无封面条目: foryou 段尾补位(首字块)，其余段丢弃"
+    note for CircleModule "禁止改动（3.0.18 四项修复载体）:\nloadComments / normalizeComment / applyDetail /\nloadTopicDetail / safeOrderBy / handleCommentsFailure /\nsubmitReply(force=true) / vote & voteDetail 回滚语义"
+    note for ComposeModule "发帖落库目标 = insertCircleTopic（圈子动态）\n不用 createPost（WP 文章，信息流同源不同表 → 假成功）\n失败必须 removeTopic + 明示「未真正发布」"

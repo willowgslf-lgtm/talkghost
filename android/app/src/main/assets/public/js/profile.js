@@ -42,6 +42,8 @@
   let rebirthBusy = false;
   /** 已取到的转生码；重绘账号区时复用，避免刷新页面后又显示「—」。 */
   let rebirthCode = '';
+  /** 取不到当前值时的提示文案（重绘时复用；空串表示还没请求过）。 */
+  let rebirthHint = '';
 
   /* ==========================================================================
    * 个人主页背景图样式（动态注入，避免与 styles.css 并行改动冲突）
@@ -450,7 +452,7 @@
     const rebirth = session.ok
       ? '<div class="tg-account__sub tg-account__rebirth" data-action="rebirth" role="button" tabindex="0" ' +
         'title="点击重新获取并复制转生码">' +
-        '转生码 <span data-el="rebirth-code">' + esc(rebirthCode || '—') + '</span></div>'
+        '转生码 <span data-el="rebirth-code">' + esc(rebirthCode || rebirthHint || '—') + '</span></div>'
       : '';
     const badges = badgesHTML(p);
     const head = badges
@@ -494,7 +496,9 @@
 
   /**
    * 请求转生码并回填账号区。
-   * @param {boolean} auto 自动请求时不显示「获取中」，避免开屏闪文案
+   * @param {boolean} auto 自动请求时不显示「获取中」，避免开屏闪文案；
+   *   同时决定是否强制刷新：自动拉取可吃代理 30 分钟缓存，
+   *   用户手动点击必须 force（否则永远拿到缓存里的旧码 = 「转生码和网站不一致」）
    */
   function fetchRebirthCode(auto) {
     if (rebirthBusy || !root || !TG.api || typeof TG.api.rebirthCode !== 'function') {
@@ -504,20 +508,33 @@
     if (!auto) {
       setRebirthValue('获取中…');
     }
-    return Promise.resolve(TG.api.rebirthCode()).then(function (env) {
+    return Promise.resolve(TG.api.rebirthCode(!auto)).then(function (env) {
       if (!root) return;
-      if (env && env.ok && env.data) {
-        const code = String(env.data);
+      // env.data 是 {code, stale, cached}：只有「本次真的取到」或「命中新鲜缓存」才展示
+      const payload = (env && env.data && typeof env.data === 'object') ? env.data : {};
+      const code = payload.code ? String(payload.code) : '';
+      if (env && env.ok && code && payload.stale !== true) {
         rebirthCode = code;
+        rebirthHint = '';
         setRebirthValue(code);
         // 自动拉取只展示，不偷偷写剪贴板；点击时才复制（3.0.9 修复）
         if (!auto) copyRebirthCode(code);
         return;
       }
-      setRebirthValue('获取失败，点击重试');
+      // stale：拿到的只是本地旧值，绝不当作当前转生码展示（站点即真源）
+      rebirthCode = '';
+      if (payload.stale === true) {
+        rebirthHint = '可能已过期，点此重新获取';
+        setRebirthValue(rebirthHint);
+      } else {
+        rebirthHint = '获取失败，点击重试';
+        setRebirthValue(rebirthHint);
+      }
       if (!auto && env && env.message) TG.toast(env.message, 'warn');
     }).catch(function () {
-      setRebirthValue('获取失败，点击重试');
+      rebirthCode = '';
+      rebirthHint = '获取失败，点击重试';
+      setRebirthValue(rebirthHint);
     }).then(function () {
       rebirthBusy = false;
     });
@@ -702,9 +719,13 @@
     root = container || root;
     if (!root) return;
     injectCoverStyle();
-    // 进入「我的」Tab：距上次拉取 >60 秒则自动刷新（PRD §6.4 时机 1）
+    // 进入「我的」Tab：距上次拉取 >60 秒则自动刷新（PRD §6.4 时机 1）。
+    // 本地状态不是「已签到」时必须强制回源：用户很可能刚在网站签完就切回 App，
+    // 仍在 60 秒节流窗口内，只吃缓存就会一直显示未签到（真机已复现）。
     if (TG.social && TG.social.mission) {
-      TG.social.mission.maybeRefresh().then(function () {
+      const vm = TG.state.get('mission');
+      const trustCache = !!(vm && vm.signed === true);
+      TG.social.mission.maybeRefresh(!trustCache).then(function () {
         if (root && TG.state.get('tab') === 'me') {
           fetchProfileIfNeeded();
           update();
@@ -843,6 +864,7 @@
     rebirthAutoRequested = false;
     rebirthBusy = false;
     rebirthCode = '';
+    rebirthHint = '';
     // 登出 / 会话失效：清除背景图、清空持久化资料
     if (!session || !session.ok) {
       clearPersistedProfile();

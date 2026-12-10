@@ -11,8 +11,8 @@
  *   TG.social.comments.open(id)       → 打开评论层（层 30）
  *   TG.social.comments.submit(id, content)     → Promise<Envelope>
  *   TG.social.mission.refresh(force)  → Promise<missionVM|null>
- *   TG.social.mission.sign()          → Promise<Envelope>
- *   TG.social.mission.maybeRefresh()  → 按六种时机里的「进 Tab >60s / 跨日」自动刷新
+ *   TG.social.mission.sign()          → Promise<Envelope>（站点回「已签到」时返回 ok:true + alreadySigned）
+ *   TG.social.mission.maybeRefresh(force) → 进 Tab / 跨日自动刷新；force=true 无条件回源
  *   TG.social.feed.hotComments(n)     → Promise<Array> 今夜热评
  */
 (function (TG) {
@@ -749,10 +749,45 @@
     return null;
   }
 
+  /**
+   * 站点布尔字段归一。
+   * 兼容 true/false、1/0、"1"/"0"、"true"/"false"（大小写与首尾空格不限）
+   * 以及 yes/no / Y/N / on/off 这类主题改写后的取值。
+   * **判断不出来必须返回 null**：绝不能用 false 冒充「未签到」
+   * （§4.4 禁止用 0 表示未知，否则用户网站已签、App 仍显示未签到）。
+   * @param {*} value
+   * @returns {boolean|null}
+   */
   function boolOf(value) {
-    if (value === true || value === 1 || value === '1' || value === 'true') return true;
-    if (value === false || value === 0 || value === '0' || value === 'false') return false;
+    if (value === true || value === 1) return true;
+    if (value === false || value === 0) return false;
+    if (typeof value === 'string') {
+      const s = value.trim().toLowerCase();
+      if (s === '1' || s === 'true' || s === 'yes' || s === 'y' || s === 'on' || s === '已签到') return true;
+      if (s === '0' || s === 'false' || s === 'no' || s === 'n' || s === 'off' || s === '未签到') return false;
+      return null;
+    }
     return null;
+  }
+
+  /**
+   * 把站点日期值归一成 'YYYY-MM-DD'（用于「今天签过没有」的判定）。
+   * 支持秒级时间戳、毫秒级时间戳、'YYYY-MM-DD'、'YYYY-MM-DD HH:mm:ss'。
+   * 解析不出来返回 ''（调用方据此判定为「未知」，不当作 false）。
+   * @param {*} value
+   * @returns {string}
+   */
+  function dayOf(value) {
+    if (value === null || value === undefined || value === '') return '';
+    if (typeof value === 'number') {
+      const n = value > 1e11 ? Math.floor(value / 1000) : value;
+      if (!(n > 0)) return '';
+      const d = new Date(n * 1000);
+      return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    }
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(value).trim());
+    if (!m) return '';
+    return m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
   }
 
   /** 站点把签到字段包在 payload.mission 里，这里统一取出「真正的 mission 对象」。 */
@@ -763,21 +798,55 @@
     return payload || {};
   }
 
+  /**
+   * 判定「今天是否已签到」。
+   * 真机现象：用户已在网站签到，App 仍显示未签到（点了才提示重复）。
+   * 原因是站点字段名不止一种，旧实现只认 mission.signed / is_sign / today_signed。
+   * 这里按「布尔字段 → 日期字段 → 今日明细 → 本地缓存」四层依次判定，
+   * 任何一层给不出结论就继续往下，全部判不出来返回 null（未知，不冒充 false）。
+   * @param {Object} payload getUserMission 的 data
+   * @param {Object|null} cached 本地缓存 vm
+   * @returns {boolean|null}
+   */
   function signedOf(payload, cached) {
     const mission = missionOf(payload);
-    const tk = mission.tk || (missionOf(payload) && payload && payload.tk) || {};
+    const tk = mission.tk || (payload && payload.tk) || {};
+    const data = (payload && payload.data && typeof payload.data === 'object') ? payload.data : {};
     const candidates = [
       mission.signed,
       mission.is_sign,
+      mission.isSign,
+      mission.signed_today,
       mission.today_signed,
+      mission.todaySigned,
+      mission.sign_status,
+      tk.signed,
       tk.is_sign,
+      tk.today_signed,
       payload && payload.signed,
       payload && payload.is_sign,
-      payload && payload.data && payload.data.signed
+      payload && payload.today_signed,
+      data.signed,
+      data.is_sign,
+      data.today_signed
     ];
     for (let i = 0; i < candidates.length; i += 1) {
       const b = boolOf(candidates[i]);
       if (b !== null) return b;
+    }
+    // 日期型判定：站点可能只在「签到日期」字段里体现今天签过。
+    // 只把「等于今天」当作已签，日期不等时不返回 false（该字段也可能表示上次/下次签到，不能反推）。
+    const today = U.today();
+    const dateCandidates = [
+      mission.sign_date,
+      mission.signed_date,
+      mission.last_sign_date,
+      tk.sign_date,
+      tk.signed_date,
+      tk.last_sign_date
+    ];
+    for (let i = 0; i < dateCandidates.length; i += 1) {
+      if (dayOf(dateCandidates[i]) === today) return true;
     }
     // 今日签到明细：站点用 mission_today_list 记当天签到记录，有记录即已签
     const todayList = (payload && payload.mission_today_list) || (payload && payload.today_list) ||
@@ -952,11 +1021,17 @@
     return refreshing;
   }
 
-  /** 进 Tab >60s / 跨日时自动刷新（由 profile/app 调用）。 */
-  function maybeRefresh() {
+  /**
+   * 自动刷新（进 Tab >60s / 跨日时）。
+   * @param {boolean} [force] true = 无条件回源（进「我的」Tab 且本地状态不可信时使用）。
+   *   真机现象「网站已签、App 仍显示未签到」的根因就是这里只吃 60 秒节流的本地缓存：
+   *   用户在网站签完立刻回 App，还在节流窗口内，界面就一直是未签到。
+   */
+  function maybeRefresh(force) {
     if (TG.state.get('demo')) return Promise.resolve(TG.state.get('mission'));
     const session = TG.state.get('session');
     if (!session || !session.ok) return Promise.resolve(null);
+    if (force) return refreshMission(true);
     const vm = TG.state.get('mission') || TG.store.get('mission', null);
     const at = vm ? (Date.parse(String(vm.fetchedAt || '')) || 0) : 0;
     const crossDay = !!(vm && vm.date && vm.date !== U.today());
@@ -982,10 +1057,17 @@
     }
     return TG.api.call('userMission', {}).then(function (env) {
       if (!env.ok) {
-        const msg = env.message || '签到失败，请重试';
-        // 站点回「今日已签到」：本地也标记为已签，别让按钮一直停在「立刻签到」
-        if (/已签|已经签到|重复签到/.test(msg)) {
+        const msg = String(env.message || '');
+        // 站点回「今日已签到 / 重复签到」：这不是失败，直接把状态改成已签到并明说，
+        // 不能让界面停在「立刻签到」让用户反复点。
+        if (/已签|已经签到|重复签到|签到过|already/i.test(msg) || env.reason === 'already_signed') {
           markSignedLocally();
+          TG.toast('今天已经签过了', 'info');
+          return { ok: true, alreadySigned: true, status: env.status, data: env.data, message: '今天已经签过了', reason: '' };
+        }
+        if (!msg) {
+          TG.toast('签到失败，请重试', 'warn');
+          return { ok: false, status: env.status, message: '签到失败，请重试', reason: env.reason };
         }
         TG.toast(msg, 'warn');
         return env;

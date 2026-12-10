@@ -17,12 +17,17 @@ interface RemoteFetcher {
     fun requestRemote(path: String, data: Map<String, String>?, token: String?): Pair<Int, Any>
 
     /**
-     * 以 POST + JSON body 转发到站点 b2/v1 接口，返回 (status, 解析后的 JSON)。
+     * 以 POST 转发到站点 b2/v1 接口，返回 (status, 解析后的 JSON)。
      *
      * 站点 b2/v1 端点只接受 POST：GET 会被 WP 兜底路由成 404 HTML 页面，
      * 前端拿到 HTML 必然解析失败（表现为灵异圈/评论/点赞全挂）。
      * 该入口与 [requestRemote] 的 "data == null → GET" 隐式分支解耦，保证 b2/v1 恒为 POST。
-     * 默认实现仅为兼容测试用 fake；真实实现 [HttpRemoteClient] 覆盖为标准 JSON POST。
+     *
+     * 请求体编码必须是 application/x-www-form-urlencoded（见 [JsonUtil.toFormBody]）：
+     * 站点主题自身所有 b2/v1 调用都是 `$http.post(url, Qs.stringify(data))`，
+     * 后端走 PHP `$_POST`；发 JSON 时参数会被整包丢弃（实测同一组 topic_id/index
+     * 用 form 与 JSON 分别请求，站点回到完全不同的业务分支），写操作因此永远「没生效」。
+     * 默认实现仅为兼容测试用 fake；真实实现 [HttpRemoteClient] 覆盖为 form 编码 POST。
      */
     fun requestRemoteJson(path: String, body: JSONObject, token: String?): Pair<Int, Any> =
         requestRemote(path, JsonUtil.jsonObjectToMap(body), token)
@@ -106,8 +111,15 @@ class HttpRemoteClient : RemoteFetcher {
     }
 
     /**
-     * b2/v1 专用：强制 POST + application/json 请求体，保留 JWT Bearer 透传。
-     * 空参数也要发 "{}"，与站点实测可用的 curl -X POST -d '{}' 完全一致。
+     * b2/v1 专用：强制 POST + application/x-www-form-urlencoded 请求体，保留 JWT Bearer 透传。
+     *
+     * 为什么必须是 form 而不是 JSON（2026-12-10 实测）：
+     *   topicVote form  `topic_id=131334&index=0` → 403 circle_error「请先登录」
+     *   topicVote JSON  `{"topic_id":131334,"index":0}` → 403 user_error「操作频次过高」
+     * 同一参数两种编码走到完全不同的业务分支，说明站点写接口读的是 PHP `$_POST`，
+     * JSON body 不被解析 → 参数整包丢失 → 点赞/发帖/加圈一直「没生效」。
+     * 站点主题自己的调用都是 `Qs.stringify`，这里与之一致（嵌套对象用 `a[b]=` 语法）。
+     * 空参数也发空 body 的 POST（与 curl -X POST 一致），不退化成 GET。
      */
     override fun requestRemoteJson(path: String, body: JSONObject, token: String?): Pair<Int, Any> {
         val url = if (path.startsWith("http")) path else SiteConfig.REST + path.trimStart('/')
@@ -118,13 +130,13 @@ class HttpRemoteClient : RemoteFetcher {
             conn.readTimeout = 25000
             conn.setRequestProperty("User-Agent", SiteConfig.UA)
             conn.setRequestProperty("Accept", "application/json")
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
             // 必须在 getOutputStream() 之前设置 Authorization：一旦写出请求体连接即建立，
             // 之后再 setRequestProperty 会抛 IllegalStateException("Already connected")，
             // 导致登录态下所有带参数的 b2/v1 调用（postVote/commentSubmit/getCommentList）直接失败。
             if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
             conn.doOutput = true
-            val payload = body.toString().ifEmpty { "{}" }
+            val payload = JsonUtil.toFormBody(body)
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val raw = readBody(conn, code)

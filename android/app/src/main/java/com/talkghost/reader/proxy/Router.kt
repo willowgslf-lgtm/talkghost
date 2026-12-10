@@ -129,7 +129,7 @@ interface TtsEngine {
  * GET  /api/status          登录态
  * GET  /api/sync            增量同步（WP REST 优先，HTML 回退）
  * GET  /api/tts/status      TTS 能力探测
- * GET  /api/rebirth-code    当前账号转生码（JSON 优先，HTML 回退，24h 缓存）
+ * GET  /api/rebirth-code    当前账号转生码（JSON 优先，HTML 回退，30 分钟缓存，?force=1 强制刷新）
  * GET  /api/article/<id>    单篇正文
  * GET  /api/author/<key>    作者资料 + 文章
  * POST /api/login           登录（转发 jwt-auth/v1/token，JWT 仅存内存，HttpOnly Cookie 会话）
@@ -172,7 +172,7 @@ class Router(
                 req.path == "/api/status" -> handleStatus(sid)
                 req.path == "/api/sync" -> handleSync(req.query)
                 req.path == "/api/tts/status" -> handleTtsStatus()
-                req.path == "/api/rebirth-code" -> handleRebirthCode(sid)
+                req.path == "/api/rebirth-code" -> handleRebirthCode(sid, parseQuery(req.query))
                 req.path == "/api/app/version" -> handleAppVersion()
                 req.path == "/api/app/download" -> handleAppDownload()
                 req.path == "/api/app/save-apk" -> handleSaveApk()
@@ -284,18 +284,25 @@ class Router(
      *
      * 站点把转生码渲染在公开用户页（/users/<slug>），但 getUserInfo 不一定返回 link。
      * 因此链路为：JSON 自定义字段 → getUserInfo 里的主页链接 → 从 user_nicename 等字段
-     * 拼主页链接 → 用户主页 HTML 正则 → getUserInvList 兜底。24h 本地缓存，失败可用过期值。
+     * 拼主页链接 → 用户主页 HTML 正则 → getUserInvList 兜底。30 分钟本地缓存（?force=1 强制刷新），失败可用过期值。
      */
-    private fun handleRebirthCode(sid: String?): Response {
+    private fun handleRebirthCode(sid: String?, qs: Map<String, List<String>> = emptyMap()): Response {
         val entry = sessions.get(sid)
             ?: return Response.errorJson("请先登录", 401)
+        // 用户手动点「重新获取并复制转生码」时必须绕过缓存：缓存会把刷新也挡住，
+        // 用户看到的就是「过了一天还是旧值」。自动拉取仍可吃缓存。
+        val forceFlag = (qs["force"]?.firstOrNull() ?: qs["refresh"]?.firstOrNull() ?: "").trim()
+        val force = forceFlag == "1" || forceFlag.equals("true", ignoreCase = true) ||
+            forceFlag.equals("yes", ignoreCase = true)
         val cached = readRebirthCache(sid)
         return try {
             val now = System.currentTimeMillis()
-            if (cached != null && now - cached.second <= REBIRTH_CACHE_TTL_MS) {
+            val hit = cached
+            if (hit != null && shouldUseRebirthCache(force, hit, now)) {
+                val code = hit.first
                 return Response.json(obj {
                     put("ok", true)
-                    put("code", cached.first)
+                    put("code", code)
                     put("cached", true)
                 })
             }
@@ -331,12 +338,8 @@ class Router(
                     put("cached", false)
                 })
             } else if (cached != null && cached.first.isNotEmpty()) {
-                Response.json(obj {
-                    put("ok", true)
-                    put("code", cached.first)
-                    put("cached", true)
-                    put("stale", true)
-                })
+                // 本次没取到新码：旧值只能作为「可能已过期」的提示返回，绝不冒充当前值
+                Response.json(staleRebirthEnvelope(cached, "暂时取不到最新的转生码，可能已过期，请点击重试"))
             } else {
                 Response.json(obj {
                     put("ok", false)
@@ -351,22 +354,39 @@ class Router(
         }
     }
 
-    /** 异常兜底：有旧值优先用 stale，否则仍以 HTTP 200 返回可消费的错误信封。 */
+    /**
+     * 异常 / 降级兜底：一律以 HTTP 200 返回可消费的错误信封。
+     * 有旧值时**不冒充成功**（客户原则：站点即真源，绝不拿过期缓存冒充当前值）：
+     * 返回 ok:false + stale:true + 旧码，前端据此显示「可能已过期，点此重试」，
+     * 而不是把旧码当成当前转生码展示。
+     */
     private fun staleOrRebirthError(cached: Pair<String, Long>?, message: String): Response =
-        if (cached != null && cached.first.isNotEmpty()) {
-            Response.json(obj {
-                put("ok", true)
-                put("code", cached.first)
+        Response.json(staleRebirthEnvelope(cached, message))
+
+    /**
+     * 装配「取不到最新转生码」的信封（抽成纯函数便于单测；真机路径依赖 SharedPreferences）。
+     * @param cached (旧码, 写入时刻)，无缓存为 null
+     * @param message 失败原因文案
+     */
+    internal fun staleRebirthEnvelope(cached: Pair<String, Long>?, message: String): JSONObject {
+        val hit = cached
+        return if (hit != null && hit.first.isNotEmpty()) {
+            obj {
+                put("ok", false)
+                put("code", hit.first)
                 put("cached", true)
                 put("stale", true)
-            })
+                put("reason", "stale")
+                put("message", message.ifBlank { "暂时取不到最新的转生码，可能已过期，请点击重试" })
+            }
         } else {
-            Response.json(obj {
+            obj {
                 put("ok", false)
                 put("reason", "error")
                 put("message", message)
-            })
+            }
         }
+    }
 
     /** 从 getUserInfo / getUserInvList 的白名单字段读取转生码（严禁把 body.code 当转生码）。 */
     private fun findRebirthCodeInInfo(info: Any?): String {
@@ -785,7 +805,7 @@ class Router(
         } else {
             remote.requestRemoteJson(path, body, entry?.token ?: "")
         }
-        val out = normalizeCallResult(status, res)
+        val out = normalizeCallResult(status, res, !entry?.token.isNullOrEmpty())
         // 除登录失效外，HTTP 始终回 200，避免前端 request() 把业务失败误当成传输错误。
         return Response.json(out, if (!out.optBoolean("ok") && out.optString("reason") == "auth") 401 else 200)
     }
@@ -827,7 +847,7 @@ class Router(
                 put("message", "转发失败")
             }, 502)
         }
-        val reason = classifySiteError(status, res)
+        val reason = classifySiteError(status, res, !entry.token.isNullOrEmpty())
         if (reason == "auth") {
             return Response.json(obj {
                 put("ok", false)
@@ -852,9 +872,10 @@ class Router(
     /**
      * 对齐 server.py normalize_call_result：解包站点内层 data，保留 HTTP 状态，
      * 仅在失败时补充 message 与非空 reason。auth 响应不包含 data。
+     * @param hasToken 本次请求是否真的带了登录令牌（用于收窄 auth 判定，见 [classifySiteError]）
      */
-    private fun normalizeCallResult(status: Int, res: Any?): JSONObject {
-        val reason = classifySiteError(status, res)
+    private fun normalizeCallResult(status: Int, res: Any?, hasToken: Boolean = true): JSONObject {
+        val reason = classifySiteError(status, res, hasToken)
         if (reason == "auth") {
             return obj {
                 put("ok", false)
@@ -882,8 +903,16 @@ class Router(
             put("status", status)
             put("data", data)
             if (!ok) {
-                put("message", firstNonEmptyMessage(res as? JSONObject, "message", "error")
-                    ?: if (scalarFailed) "站点未接受本次操作，请重试" else "请求失败")
+                val siteMsg = firstNonEmptyMessage(res as? JSONObject, "message", "error")
+                    ?: if (scalarFailed) "站点未接受本次操作，请重试" else "请求失败"
+                // 匿名请求被站点要求登录（reason=forbidden）时，站点原文「请先登录 / 登录已过期」
+                // 会让已登录用户以为账号掉了；换成中性文案，status / reason 语义保持不变。
+                val authLikeMsg = AUTH_PAT.containsMatchIn(siteMsg) || EXPIRED_PAT.containsMatchIn(siteMsg)
+                put("message", if (reason == "forbidden" && authLikeMsg) {
+                    "操作没有成功，请稍后重试"
+                } else {
+                    siteMsg
+                })
                 if (reason.isNotEmpty()) put("reason", reason)
                 else if (scalarFailed) put("reason", "param")
             }
@@ -893,8 +922,20 @@ class Router(
     /**
      * 对齐 server.py classify_site_error：审核文案优先于鉴权，再按 HTTP 状态归类。
      * 仅检查外层 message/error/code 及内层 data.message/data.error。
+     *
+     * auth（会话过期）判定被**刻意收窄**（2026-12-10 真机反馈「点个赞就被踢下线」）：
+     *   - HTTP 401 → 一定是会话失效，判 auth；
+     *   - 站点 403 / 文案含「请先登录」→ **只有本次请求确实带了 token** 才判 auth。
+     *     匿名请求被站点要求登录属于正常业务失败，若判成 auth 会让前端 api.js 收到 401
+     *     后广播 tg:auth-lost → 静默登出，已登录用户平白被踢下线；
+     *   - code（user_error / circle_error / rest_forbidden）**不单独**作为 auth 依据：
+     *     站点在参数丢失、无权访问某条动态时也会用这些 code + 「请先登录」文案，
+     *     与真实过期无法区分，只能靠「有没有带 token」来判。
+     * @param status HTTP 状态码
+     * @param res 解析后的响应体
+     * @param hasToken 本次请求是否携带了登录令牌
      */
-    private fun classifySiteError(status: Int, res: Any?): String {
+    private fun classifySiteError(status: Int, res: Any?, hasToken: Boolean = true): String {
         var message = ""
         var code = ""
         if (res is JSONObject) {
@@ -906,14 +947,20 @@ class Router(
             }
         }
         val text = "$message $code"
+        // 文案型「要求登录 / 已过期」只看 message；code 里的 user_error 等不算（见上方说明）
+        val authish = AUTH_PAT.containsMatchIn(message) || EXPIRED_PAT.containsMatchIn(message) ||
+            code in AUTH_CODES
         return when {
             MODERATED_PAT.containsMatchIn(text) -> "moderated"
-            // comment_error 常带空 message + 403，实际是参数/频率问题，不是登录失效；
-            // 误判成 auth 会让前端评论兼容链直接停止，用户以为「评论发不出去」。
-            code == "comment_error" && !AUTH_PAT.containsMatchIn(text) -> "param"
-            code == "invitation_error" && !AUTH_PAT.containsMatchIn(text) &&
-                !MODERATED_PAT.containsMatchIn(text) -> "param"
-            status == 401 || status == 403 || AUTH_PAT.containsMatchIn(text) -> "auth"
+            // comment_error / invitation_error 常带 403，实际是参数/频率问题；
+            // 但若文案明确要求（重新）登录，仍要走 auth 分支（token 过期就是这个 code）。
+            code == "comment_error" && !authish -> "param"
+            code == "invitation_error" && !authish && !MODERATED_PAT.containsMatchIn(text) -> "param"
+            status == 401 -> "auth"
+            // 文案明确要求登录/已过期：只有带了 token 才算会话过期；匿名请求属于业务失败（绝不登出）
+            authish -> if (hasToken) "auth" else "forbidden"
+            // 403 但文案没提登录：权限/参数问题，不是会话过期，同样不得登出
+            status == 403 -> "forbidden"
             status == 400 || status == 422 -> "param"
             else -> ""
         }
@@ -1470,33 +1517,79 @@ class Router(
         private val USER_BIO_RE = Regex("""<p class="user-bio"[^>]*>([\s\S]{0,2000}?)</p>""")
 
         /**
-         * 未登录也可读取的站点接口（对齐 server.py ANON_ENDPOINTS）。
+         * 未登录也可读取的站点接口（对齐 server.py ANON_ENDPOINTS 与 js/api.js READ_ONLY_ENDPOINTS）。
          * 全部经 curl 实测匿名 POST（https://www.talkghost.com/wp-json/b2/v1/<endpoint>）：
-         *   getTopicList / getAllCircleData / getCircleTopCats / getDataByTopicId → 200 JSON
+         *   getTopicList / getAllCircleData / getCircleTopCats / getDataByTopicId / getTopicCommentList
+         *     → 200 JSON
          *   getPostVote / getCommentList / getNewComments / getStreamList → 200（既有白名单）
          * getTopicList 是灵异圈动态流：若不在白名单，未登录会话点击「灵异圈」会被
          * handleCall 直接回 401 → 前端 noteAuthLost 广播 → 误登出 + 动态流为空。
-         * 不加白名单的读取接口（实测匿名 403，勿加入）：
-         *   getTopicCommentList（circle_error 参数错误）、getCircleDataByCircleIds、
-         *   getUserPublicData（user_error）。这些接口未登录时由前端提示「需登录」。
+         * getTopicCommentList 是动态详情的评论列表（实测 2026-12-10）：
+         *   body topicId=131334&paged=1&orderBy=DESC → 200，返回 3 条真实评论；
+         *   body topicId=b2ad129437p1i0&paged=1&orderBy=DESC → 200，同样返回真实评论。
+         * 即该接口匿名可读。之前把它排除在白名单外时观察到的 403「circle_error 参数错误」，
+         * 真实原因是前端当时传了站点不认的 orderBy='new'（现已在 circle.js 的
+         * safeOrderBy 里收敛成 ASC/DESC），**与匿名无关，勿再据此把它排除**。
+         * 不加入白名单的读取接口（实测匿名仍需登录，故不加入）：
+         *   getCircleDataByCircleIds、getUserPublicData（user_error）。
          */
         private val ANON_ENDPOINTS = setOf(
             "getPostVote", "getCommentList", "getNewComments", "getStreamList",
             "getAllCircleData", "getCircleTopCats", "getDataByTopicId",
-            "getTopicList",
+            "getTopicList", "getTopicCommentList",
         )
         private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
         private val AUTH_PAT = Regex("请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")
+        /**
+         * 「会话已过期」类文案（实测：站点在 token 过期时回
+         * `{"code":"comment_error","message":"登录已过期，请重新登录","data":{"status":403}}`）。
+         * 这句话既不含「请先登录」也不含「未登录」，旧 AUTH_PAT 匹配不到，
+         * 真过期会被误判成 forbidden —— 用户拿不到重新登录引导，比修复前更糟。
+         * 与 AUTH_PAT 同等参与 auth 文案判定，但**仍然只在本次带了 token 时才判 auth**
+         * （匿名请求拿到这句话只是站点的通用提示，绝不能触发登出）。
+         */
+        private val EXPIRED_PAT = Regex(
+            "登录已过期|登录过期|会话已过期|请重新登录|重新登录|登录失效|登录状态.{0,4}失效|" +
+                "token.{0,6}(?:失效|过期|无效)",
+            RegexOption.IGNORE_CASE,
+        )
+        /**
+         * 「明确表示会话失效」的站点 code 白名单：只有这些 code 可单独判 auth。
+         * 刻意不含 user_error / circle_error / rest_forbidden —— 站点在参数丢失、
+         * 无权访问某条动态时也会返回它们，据此登出会把已登录用户踢下线。
+         */
+        private val AUTH_CODES = setOf("need_login", "not_logged_in", "login_required", "session_expired")
         private val WP_COMMENT_PATH_RE = Regex("^wp/v2/comments(/[\\w-]+)?$")
 
-        /** 转生码本地缓存（24h）；字段名与前端无耦合。 */
+        /** 转生码本地缓存字段名（与前端无耦合）。 */
         private const val REBIRTH_PREFS = "tg_rebirth"
         private const val REBIRTH_PREF_CODE = "code"
         private const val REBIRTH_PREF_AT = "at"
         /** 额外记录缓存所属会话，避免切换账号后显示上一个账号的转生码。 */
         private const val REBIRTH_PREF_OWNER = "owner"
-        private const val REBIRTH_CACHE_TTL_MS = 24L * 60 * 60 * 1000
-        /** 严禁把裸 "code" 列为候选：站点 body.code 是状态码，不是转生码。 */
+        /**
+         * 缓存有效期 30 分钟（原 24 小时）。
+         * 转生码会随站点变动（复活/转生一次就变），24h 缓存会让用户看到「和网站不一致」。
+         * 自动拉取用缓存省流量，用户手动点击走 ?force=1 直接绕过。
+         */
+        internal const val REBIRTH_CACHE_TTL_MS = 30L * 60 * 1000
+
+        /**
+         * 是否可以直接用本地缓存的转生码。
+         * 单独抽成纯函数：force 必须无条件跳过缓存（这是「刷新也拿旧码」的根因所在），
+         * 也便于单测锁定该行为（真机路径依赖 SharedPreferences，JVM 单测里没有 Context）。
+         * @param force 前端是否要求强制刷新
+         * @param cached (code, 写入时刻毫秒)，无缓存为 null
+         * @param now 当前时刻毫秒
+         */
+        internal fun shouldUseRebirthCache(force: Boolean, cached: Pair<String, Long>?, now: Long): Boolean =
+            !force && cached != null && now - cached.second <= REBIRTH_CACHE_TTL_MS
+
+        /**
+         * 转生码候选字段（客户已核对：App 显示的 8167 与网站主页一致，故解析逻辑保持原样，
+         * 不再做「转生码 / 邀请码」分层，避免改动已验证正确的取值行为）。
+         * 严禁把裸 "code" 列为候选：站点 body.code 是状态码，不是转生码。
+         */
         private val REBIRTH_CODE_KEYS = arrayOf(
             "rebirth_code", "reincarnation_code", "zhuan_sheng_code", "zhuan_sheng",
             "zs_code", "rebirthCode", "reincarnationCode", "rebirthNo",
@@ -1514,7 +1607,7 @@ class Router(
         private val REBIRTH_SLUG_RE = Regex("^[A-Za-z0-9_-]{2,64}$")
         private val REBIRTH_PROFILE_URL_RE =
             Regex("""(?:https?:)?//(?:www\.)?talkghost\.com/(users|author)/([^/?#\s]+)""")
-        /** 站点真实结构优先，后面几层兼容主题改版后的包裹标签。 */
+        /** 站点真实结构优先，后面几层兼容主题改版后的包裹标签（客户已核对 8167，保持原样）。 */
         private val REBIRTH_HTML_PATTERNS = listOf(
             Regex("""转生码\s*[：:]\s*<b>\s*(\d{1,8})\s*</b>"""),
             Regex("""转生码[\s\S]{0,240}?<b>\s*(\d{3,8})\s*</b>"""),

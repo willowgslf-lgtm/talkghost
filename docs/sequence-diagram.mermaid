@@ -1,0 +1,247 @@
+%% TalkGhost v3.1.0 · 关键调用链路（完整版）
+%% 对应 docs/arch-v3.1.md §4
+%% 参与者全部使用设计文档中已定义的类 / 模块 / 函数名
+
+sequenceDiagram
+    autonumber
+    actor U as 用户(375x812)
+    participant APP as app.js
+    participant V as views.js
+    participant UI as ui.js
+    participant C as circle.js
+    participant CP as compose.js
+    participant BD as badge.js
+    participant DG as diag.js
+    participant API as api.js
+    participant OV as overlays.js
+    participant PR as profile.js
+    participant R as Router.kt
+    participant DS as DiagStore.kt
+    participant RF as RemoteFetcher.kt
+    participant S as talkghost.com
+
+    %% =====================================================================
+    %% 链路 0：启动 + Tab 切换（含新增 compose 屏幕）
+    %% =====================================================================
+    rect rgb(240,242,245)
+    Note over APP,S: 链路 0 · 冷启动与 Tab 切换
+    APP->>UI: TG.ui.init()
+    APP->>APP: TG.boot.missing()（缺模块则 fatal 不白屏）
+    APP->>APP: TG.prefs.apply()（light/dark）
+    APP->>UI: TG.ui.topbar(TOPBAR[tab])（brand 分支含 site-mark + #i-site-logo）
+    APP->>V: TG.views.mount('discover')
+    V->>V: mounted = {discover,library,saved,me,circle,compose}
+    V->>V: activate(tab)：遍历 Object.keys(mounted) 逐个 toggle is-active
+    APP->>UI: TG.ui.tabbar(TABBAR_ALIAS[tab] || tab)  %% saved → me 高亮
+    APP->>DG: TG.diag.init()（traceId = tg31-<ts>-30100-<hex4>）
+    U->>APP: 点底栏第 4 格（data-tab=compose）
+    APP->>V: go('compose') → TG.views.mount('compose')
+    V->>CP: TG.compose.mount(#screen-compose)
+    CP-->>U: 邮件式布局：主题 / 发丝线 / 正文 / 发丝线 / 工具行 / 4 chip
+    end
+
+    %% =====================================================================
+    %% 链路 1：点赞 —— 乐观更新 + 局部重绘 + 快照回滚
+    %% =====================================================================
+    rect rgb(231,243,255)
+    Note over U,S: 链路 1 · 点赞（≤100ms 首帧，失败 ≤1 次提示）
+    U->>C: tap .fb-card-actions[data-action=circle-vote][data-id][data-index]
+    C->>C: view = feed.view[index]; 校验 topicKey(view.topic_id) === topicKey(data-id)
+    C->>C: snap = {vote_set: view.vote_set, vote: view.vote}  %% 快照，不做增量回滚
+    C->>C: view.vote_set = !snap.vote_set; view.vote = max(0, snap.vote + (snap.vote_set ? -1 : +1))
+    C->>UI: patchVoteCard(index)（只改该卡图标 class + <span> 计数，不重建列表）
+    UI-->>U: 图标转 --fb-blue + 计数变化（帧差 ≤6 帧）
+    C->>API: TG.api.call('topicVote', {topic_id: view.topic_id, index: view.origIndex})
+    API->>R: POST /api/call  {endpoint:'topicVote', params}
+    R->>RF: requestRemoteJson(b2/v1/topicVote, Bearer)
+    RF->>S: POST /wp-json/b2/v1/topicVote
+    alt 200 且业务成功
+        S-->>RF: {code:0, data:{...}}
+        RF-->>R: JSONObject
+        R-->>API: {code:0, ok:true, data}
+        API-->>C: ok
+        C->>DG: log({endpoint:'topicVote', status:200, ms, ok:true})
+        Note over C: 不再重绘（避免二次视觉跳动）
+    else 业务失败 / 网络失败 / 403
+        S-->>RF: 非 200 或 code!=0
+        RF-->>R: error
+        R-->>API: {code:<n>, ok:false, message, reason}
+        API-->>C: ok:false / reject
+        C->>DG: log({endpoint:'topicVote', status, ok:false, errorReason})
+        C->>C: view.vote_set = snap.vote_set; view.vote = snap.vote  %% 精确还原
+        C->>UI: patchVoteCard(index)
+        UI-->>U: 图标复原 + TG.toast('点赞失败，请重试','warn')（≤1 次）
+        Note over C,API: 写接口 401 仍走会话过期；但本分支只还原状态，<br/>不主动触发 noteAuthLost，避免「点个赞被登出」
+    end
+    end
+
+    %% =====================================================================
+    %% 链路 2：进详情 —— 先渲染已知 + 详情/评论并行 + 过期丢弃
+    %% =====================================================================
+    rect rgb(247,248,250)
+    Note over U,L2: 链路 2 · 打开动态详情（≤200ms 可读，5s 内重复进入请求数=0）
+    participant L2 as #layer-circle
+    U->>C: tap .fb-card-title / .fb-media（data-action=circle-open）
+    C->>C: id = normalizeTopicId(data-id); key = topicKey(id)
+    alt key === '' 或 '0'
+        C->>UI: TG.toast('这条动态已失效，请刷新后重试','warn'); return
+    end
+    C->>C: idx = num(data-index); card = feed.view[idx]
+    C->>C: same = card && topicKey(card.topic_id) === key ? card : null   %% 绝不盲信下标
+    C->>C: openTopic = same ? topicFromCard(same, id) : createOpenTopic(id)  %% 全字段默认值
+    C->>C: comments.list=[]; paged=0; pages=1; error=''; seq+=1; locked=false
+    C->>L2: renderTopicLayer()（作者名「加载中…」/ 标题即刻可见）
+    C->>UI: TG.ui.stack.push('circle')  %% lockScroll 保留原滚动位
+    U-->>L2: ≤200ms 可读（有列表缓存时）
+    par 详情补齐（幂等，匿名可读）
+        C->>API: call('getDataByTopicId', {topic_id: id})
+        Note right of C: 参数名必须是 topic_id；<br/>传 topicId 站点返回空数组 []
+        API->>R: POST /api/call
+        R->>RF: b2/v1/getDataByTopicId
+        RF->>S: POST
+        S-->>RF: 完整动态对象（topic_id/date/title/content/author/meta）
+        RF-->>R-->>API-->>C: {ok:true, data}
+        C->>C: pickDetail(res)（兼容 data 上抽一层 / 空数组）
+        C->>C: applyDetail(raw)（只覆盖有值字段，绝不清空成 0）
+        C->>L2: renderTopicLayer()（保留已加载评论，不清骨架）
+    and 评论首屏
+        C->>API: call('getTopicCommentList', {topicId: openTopic.topic_id, paged:1, orderBy: safeOrderBy()})
+        Note right of C: orderBy ∈ {ASC,DESC} 白名单（'new' 恒 403）<br/>topicId 原样透传（非数字 ID 不得 num()→0 串帖）
+        API->>R: POST /api/call
+        R->>RF: b2/v1/getTopicCommentList
+        RF->>S: POST
+        alt 200
+            S-->>RF: {list:[{comment_ID,comment_content,comment_author,__date,parent,child_comments}], pages}
+            RF-->>R-->>API-->>C: {ok:true, data}
+            C->>C: seq !== comments.seq ? 丢弃 : isCurrentTopic(key) ? 继续 : 丢弃
+            C->>C: comments.list = list.map(normalizeComment).filter(Boolean)
+            C->>L2: renderComments()（含一级二级回复；pages=0 不显示「加载更多」）
+        else 403 / 500 / 网络
+            S-->>RF: error
+            RF-->>R-->>API-->>C: {ok:false, message, reason}
+            C->>DG: log({endpoint:'getTopicCommentList', status, ok:false})
+            C->>C: handleCommentsFailure(commentErrorText(res))
+            C->>L2: renderCommentsError()（'评论加载失败' + 重新加载按钮）
+            Note over C,L2: 禁止静默 return 把骨架屏留在屏幕上
+        end
+    end
+    U->>L2: 点「重新加载」
+    L2->>C: data-action=circle-comments-retry → loadComments(true, force=true)
+    end
+
+    %% =====================================================================
+    %% 链路 3：发帖 —— 乐观置顶 + 真实落库 + 失败撤回
+    %% =====================================================================
+    rect rgb(251,240,208)
+    Note over U,S: 链路 3 · 发帖（≤300ms 置顶，失败必须明示未发布）
+    U->>CP: 输入主题 + 正文，选 1 个 chip，点顶栏「发布故事」（.cp-publish）
+    CP->>CP: title = 去空白压缩；body = trim
+    alt title 为空
+        CP->>UI: TG.toast('请先填写主题','warn'); focus(#cpTitle); return
+    else body 为空
+        CP->>UI: TG.toast('写点正文再发布吧','warn'); focus(#cpBody); return
+    end
+    CP->>CP: optimistic = {id:'local-'+Date.now(), title, content, cat, author:{name:'我'}, time:now, images:[]}
+    CP->>C: TG.circle.prependTopic(optimistic)
+    C->>C: feed.list.unshift(optimistic); resetDedupe(); renderBody(); mainScroll.scrollTop = 0
+    C-->>U: ≤300ms 新卡置顶（作者「我」/时间「刚刚」/首字占位/正文摘要 80 字截断）
+    CP->>UI: TG.toast('已发布到灵异圈')
+    CP->>APP: TG.app.go('circle')
+    CP->>API: call('insertCircleTopic', {type:'say', circle: currentCircle, title, content})
+    API->>R: POST /api/call
+    R->>RF: b2/v1/insertCircleTopic
+    RF->>S: POST
+    alt 200 且 code=0
+        S-->>RF: {code:0, data:{topic_id}}
+        RF-->>R-->>API-->>CP: {ok:true, data:{topic_id}}
+        CP->>C: replaceLocal('local-<ts>', realTopic)
+        CP->>C: loadFeed(true)（静默校正；服务端未返回时保留乐观项）
+        CP->>CP: reset()（清空标题/正文，chip 回默认）
+        CP->>DG: log({endpoint:'insertCircleTopic', status:200, ok:true})
+    else 失败（未登录 / 站点拒收 / 网络）
+        S-->>RF: error
+        RF-->>R-->>API-->>CP: {ok:false, message, reason}
+        CP->>DG: log({endpoint:'insertCircleTopic', status, ok:false})
+        CP->>C: removeTopic('local-<ts>')（撤回乐观项 + 重绘）
+        CP->>UI: TG.toast('发布失败：'+reason+'，本次内容未真正发布','warn')
+        Note over CP: 禁止静默当成功；草稿保留在内存，不跳回信息流
+    end
+    end
+
+    %% =====================================================================
+    %% 链路 4：一键上报日志
+    %% =====================================================================
+    rect rgb(253,236,236)
+    Note over U,ST: 链路 4 · 诊断日志（本地回执可反查，无网入队不静默上传）
+    U->>PR: 我的 → 设置 → 诊断日志
+    PR->>DG: TG.diag.openPanel()
+    DG-->>U: traceId（大字可复制）/ 最近错误条数 / 构建标记 30100 / [查看内容]
+    U->>DG: tap「一键上报」
+    DG->>DG: parentTraceId = 当前会话 id; traceId = newTraceId()
+    DG->>DG: snapshot = {schema:1, traceId, parentTraceId, build, device, runtime, auth, route, errors[≤200], http[≤100], actions[≤20], meta}
+    DG->>DG: sanitize()：删 token/password/passwd/cookie/authorization/code 字段；正文只留 id
+    DG->>API: TG.api.diagReport(snapshot)
+    API->>R: POST /api/diag（不鉴权：故障者可能登不进）
+    alt 代理可用
+        R->>DS: DiagStore.write(snapshot)
+        DS->>DS: JSONObject 再脱敏 → 原子写 filesDir/diag/<traceId>.json.tmp → rename
+        DS->>DS: index.ndjson 追加 {traceId,bytes,sha256,at,versionCode}
+        DS->>DS: prune(7 天 / 1MB, FIFO)
+        DS-->>R: DiagReceipt{receiptId:'dg-30100-<sfx>-<ts>', path, bytes, sha256}
+        R-->>API: {code:0, message:'ok', data:receipt}
+        API-->>DG: ok
+        DG-->>U: toast('已上报 · 回执 '+receiptId)（回执可复制）
+        opt COS 已配置（update/diag.json，P1）
+            R->>R: DiagUploader.upload(file, presign)  %% PUT，5s 超时
+            alt 上传成功
+                R->>DS: 回执补 remoteUrl = cos://<bucket>/talkghost/diag/<vc>/<date>/<traceId>.json
+            else 上传失败
+                R->>DS: 落 queue/，回执 remoteUrl = ''（UI 显示「已存本地」）
+            end
+        end
+    else 请求体非法 / 落盘失败 / 代理不可用
+        R-->>API: {code:<n>, message:'中文可读', data:null}
+        API-->>DG: ok:false / reject
+        DG->>DG: 入待发队列 tg_diag_queue（≤5 份）+ 本地留存
+        DG-->>U: 「已存本地待重试（N 条待上报）」
+        Note over DG: 联网后只提示「有 N 条待上报」，<br/>不静默自动上传（PRD 5.2）
+    end
+    U->>DG: 关闭「自动留存」
+    DG->>DG: diagEnabled = false（只停自动记录；手动上报仍可用）
+    end
+
+    %% =====================================================================
+    %% 链路 5：他人公开资料层
+    %% =====================================================================
+    rect rgb(241,243,245)
+    Note over U,S: 链路 5 · 作者层（payload 优先，缺字段才补齐，401/403 不阻断返回）
+    U->>C: tap .fb-ava / .fb-meta b（信息流作者区）
+    C->>OV: TG.overlays.openAuthorById(author.id, {name, avatar, verify, user_title, lv, verify_icon})
+    OV->>OV: 占位渲染：头像 72 + 昵称 + 徽章行（BD.html(fields)），资料区骨架
+    OV->>UI: TG.ui.stack.push('author')（右侧压栈，关闭保留原滚动位）
+    alt payload 已含全部展示字段（nickname/avatar/badges/ipArea/desc）
+        OV->>BD: TG.badge.html(fields, {site:'author'})
+        BD-->>OV: 同值同色徽章串
+        OV-->>U: 直接完整渲染（零额外请求，满足 P1-4）
+    else payload 缺字段
+        OV->>API: TG.api.userPublic(id)（同一作者 10 分钟内不重复请求）
+        API->>R: GET /api/author/<user-key>
+        R->>RF: 站点用户主页 HTML
+        RF->>S: GET https://www.talkghost.com/users/<slug>
+        alt 200 可解析
+            S-->>RF: HTML（user_title / verify / verify_icon / lv / desc / ip_area）
+            RF-->>R: 解析为 JSON
+            R-->>API-->>OV: {ok:true, data}
+            OV->>BD: TG.badge.html(parsed, {site:'author'})
+            OV-->>U: 徽章行 + 资料行（IP 归属 / 简介 2 行截断+展开）
+            Note over OV: 他人转生码永不请求、永不展示
+        else 401 / 403
+            R-->>API-->>OV: {ok:false, reason:'forbidden'}
+            OV-->>U: 「资料仅本人可见」（不阻断返回；不触发 noteAuthLost）
+        else 网络失败
+            OV-->>U: 昵称+头像保留 + 「加载失败，重试」（绝不显示猜测值）
+        end
+    end
+    U->>OV: 关闭
+    OV->>OV: isCurrentAuthor(id) 校验失败 → 迟到的补齐响应整包丢弃（防跨账号串值）
+    end

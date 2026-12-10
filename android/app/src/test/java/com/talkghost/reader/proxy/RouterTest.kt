@@ -301,6 +301,296 @@ class RouterTest {
         assertEquals(4, remote.postCalls.size)
     }
 
+    /**
+     * 回归：getTopicCommentList 必须允许匿名访问。
+     * 用户真机现象是「已登录却提示请先登录之后再查看评论」：JWT 只存在内存里，
+     * App 进程重建/令牌过期后 sessions 为空，而该接口当时不在 ANON_ENDPOINTS，
+     * handleCall 直接回 401 → 前端 commentErrorText 把 401 渲染成「请先登录」。
+     * 站点实测匿名 POST 该接口返回 200（当初的 403 是 orderBy='new' 非法导致）。
+     */
+    @Test
+    fun callTopicCommentListAnonymous() {
+        val remote = FakeRemote()
+        remote.postHandler = { path, _, _ ->
+            when (path) {
+                "b2/v1/getTopicCommentList" -> 200 to JSONObject()
+                    .put("status", 200)
+                    .put(
+                        "data",
+                        JSONObject()
+                            .put("list", JSONArray().put(JSONObject().put("comment_ID", "101602")))
+                            .put("pages", 1),
+                    )
+                else -> 200 to JSONObject().put("status", 200).put("data", JSONObject().put("ok", true))
+            }
+        }
+        val r = router(remote)
+
+        // 无 Cookie（sessions 为空）：不再 401，而是转发到上游并拿到真实评论
+        val res = r.handle(
+            req(
+                "POST",
+                "/api/call",
+                body = """{"endpoint":"getTopicCommentList","topicId":131334,"paged":1,"orderBy":"DESC"}""",
+            ),
+        )
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertTrue(out.getBoolean("ok"))
+        assertEquals(200, out.getInt("status"))
+        assertEquals("101602", (out.getJSONObject("data").getJSONArray("list").get(0) as JSONObject).optString("comment_ID"))
+
+        val call = remote.postCalls.last()
+        assertEquals("b2/v1/getTopicCommentList", call.path)
+        assertEquals("", call.token)
+        val params = call.data!!
+        assertEquals("131334", params["topicId"])
+        assertEquals("DESC", params["orderBy"])
+        assertEquals("1", params["paged"])
+        assertFalse(params.containsKey("endpoint"))
+
+        // 非数字动态 ID 必须原样透传：前端 num() 清零会让站点返回别的动态的评论（串帖）
+        val res2 = r.handle(
+            req(
+                "POST",
+                "/api/call",
+                body = """{"endpoint":"getTopicCommentList","topicId":"b2ad129437p1i0","paged":1,"orderBy":"DESC"}""",
+            ),
+        )
+        assertEquals(200, res2.status)
+        assertEquals("b2ad129437p1i0", remote.postCalls.last().data!!["topicId"])
+
+        // 写操作仍必须持有会话（本次修复不能顺带放开写接口）
+        val res3 = r.handle(req("POST", "/api/call", body = """{"endpoint":"commentSubmit"}"""))
+        assertEquals(401, res3.status)
+        assertEquals("auth", JSONObject(String(res3.body, Charsets.UTF_8)).getString("reason"))
+    }
+
+    /**
+     * 回归：匿名请求被站点要求登录时，不得当成「会话过期」。
+     * 真机现象是「点个赞就被踢下线」：站点在参数丢失 / 无权访问某条动态时也返回
+     * 403「请先登录」，旧逻辑一律归一成 401 auth → 前端 api.js 广播 tg:auth-lost → 静默登出。
+     * 现在只有「HTTP 401」或「确实带了 token」才判 auth；匿名请求按业务失败返回。
+     */
+    @Test
+    fun upstream403LoginTextWithoutTokenIsNotAuth() {
+        val remote = FakeRemote()
+        remote.postHandler = { _, _, _ ->
+            403 to JSONObject().put("code", "circle_error").put("message", "请先登录")
+        }
+        val r = router(remote)
+        // 白名单接口 → 匿名也会转发上游，因而能拿到这个 403
+        val res = r.handle(
+            req("POST", "/api/call", body = """{"endpoint":"getTopicCommentList","topicId":131334}"""),
+        )
+        // 不再伪装成 HTTP 401（前端 request() 只在 401 上广播登出）
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertFalse(out.getBoolean("ok"))
+        assertEquals(403, out.getInt("status"))
+        assertFalse("匿名请求不得被判成 auth", out.optString("reason") == "auth")
+        assertEquals("forbidden", out.optString("reason"))
+        // 「请先登录」不能让已登录用户以为账号掉了，代理要换中性文案
+        assertEquals("操作没有成功，请稍后重试", out.optString("message"))
+        // 真实上游调用已被发出（token 为空）
+        assertEquals("", remote.postCalls.last().token)
+    }
+
+    /** 对照组：同一个 403「请先登录」带上 token 时，仍然按会话过期处理（真过期要能登出）。 */
+    @Test
+    fun upstream403LoginTextWithTokenIsAuth() {
+        val remote = FakeRemote()
+        val r = router(remote)
+        val sid = loginFor(r, remote)
+        remote.postHandler = { _, _, _ ->
+            403 to JSONObject().put("code", "user_error").put("message", "请先登录")
+        }
+        val res = r.handle(
+            req("POST", "/api/call", body = """{"endpoint":"topicVote","topic_id":131334}""", cookie = "tg_session=$sid"),
+        )
+        assertEquals(401, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertFalse(out.getBoolean("ok"))
+        assertEquals("auth", out.getString("reason"))
+    }
+
+    /** 对照：403 但文案没提登录（权限/参数问题）时，即使带了 token 也不得判成会话过期。 */
+    @Test
+    fun upstream403WithoutLoginTextIsNotAuthEvenWithToken() {
+        val remote = FakeRemote()
+        val r = router(remote)
+        val sid = loginFor(r, remote)
+        remote.postHandler = { _, _, _ ->
+            403 to JSONObject().put("code", "circle_error").put("message", "无权访问该动态")
+        }
+        val res = r.handle(
+            req("POST", "/api/call", body = """{"endpoint":"topicVote","topic_id":131334}""", cookie = "tg_session=$sid"),
+        )
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertFalse(out.getBoolean("ok"))
+        assertEquals(403, out.getInt("status"))
+        assertFalse("403 无登录文案不得判成 auth", out.optString("reason") == "auth")
+    }
+
+    /**
+     * 登录语义判定矩阵（6 个场景，与 server.py 的 classify_site_error 移植用例一一对应）。
+     * 关键补丁：站点 token 过期时回 `comment_error` +「登录已过期，请重新登录」，
+     * 这句不含「请先登录/未登录」，必须靠 EXPIRED_PAT 才认得出来，否则真过期会被判成
+     * forbidden → 用户拿不到重新登录引导。
+     * 统一用白名单接口 getTopicCommentList，保证匿名/登录两条路径都会真的转发上游。
+     */
+    @Test
+    fun authDetectionMatrix() {
+        val loginText = JSONObject()
+            .put("code", "circle_error").put("message", "请先登录")
+            .put("data", JSONObject().put("status", 403))
+        val expiredText = JSONObject()
+            .put("code", "comment_error").put("message", "登录已过期，请重新登录")
+            .put("data", JSONObject().put("status", 403))
+        val permText = JSONObject()
+            .put("code", "circle_error").put("message", "无权访问该动态")
+
+        // 1) 无 token + 403「请先登录」→ forbidden，HTTP 200，不触发登出
+        val anonLogin = callOnce(403, loginText, withSession = false)
+        assertEquals(200, anonLogin.first)
+        assertFalse(anonLogin.second.getBoolean("ok"))
+        assertEquals(403, anonLogin.second.getInt("status"))
+        assertEquals("forbidden", anonLogin.second.optString("reason"))
+        assertEquals("操作没有成功，请稍后重试", anonLogin.second.optString("message"))
+
+        // 2) 有 token + 403「请先登录」→ auth，HTTP 401
+        val authedLogin = callOnce(403, loginText, withSession = true)
+        assertEquals(401, authedLogin.first)
+        assertEquals("auth", authedLogin.second.optString("reason"))
+
+        // 3) 有 token + 403「登录已过期，请重新登录」→ auth，HTTP 401（本次补的关键场景）
+        val authedExpired = callOnce(403, expiredText, withSession = true)
+        assertEquals(401, authedExpired.first)
+        assertEquals("auth", authedExpired.second.optString("reason"))
+        assertEquals(401, authedExpired.second.getInt("status"))
+
+        // 4) 无 token + 403「登录已过期」→ forbidden，不登出
+        val anonExpired = callOnce(403, expiredText, withSession = false)
+        assertEquals(200, anonExpired.first)
+        assertEquals("forbidden", anonExpired.second.optString("reason"))
+
+        // 5) HTTP 401 → auth（真过期）
+        val http401 = callOnce(401, JSONObject().put("message", ""), withSession = true)
+        assertEquals(401, http401.first)
+        assertEquals("auth", http401.second.optString("reason"))
+
+        // 6) 403 + 文案不含登录语义 → forbidden（带了 token 也不登出）
+        val perm = callOnce(403, permText, withSession = true)
+        assertEquals(200, perm.first)
+        assertEquals(403, perm.second.getInt("status"))
+        assertEquals("forbidden", perm.second.optString("reason"))
+    }
+
+    /** 让站点返回 (siteStatus, siteBody)，返回 (代理 HTTP 状态, 代理 JSON)。 */
+    private fun callOnce(siteStatus: Int, siteBody: JSONObject, withSession: Boolean): Pair<Int, JSONObject> {
+        val remote = FakeRemote()
+        val r = router(remote)
+        val cookie = if (withSession) "tg_session=" + loginFor(r, remote) else null
+        remote.postHandler = { _, _, _ -> siteStatus to siteBody }
+        val res = r.handle(
+            req(
+                "POST",
+                "/api/call",
+                body = """{"endpoint":"getTopicCommentList","topicId":131334,"paged":1,"orderBy":"DESC"}""",
+                cookie = cookie,
+            ),
+        )
+        return res.status to JSONObject(String(res.body, Charsets.UTF_8))
+    }
+
+    /**
+     * 回归：转生码必须支持强制刷新（?force=1 / ?refresh=1）。
+     * 用户手动点「重新获取并复制转生码」走的仍是同一个 GET，旧实现被 24h 缓存挡住，
+     * 于是永远显示 24 小时前的旧码 —— 用户体感就是「转生码和网站不一致」。
+     */
+    @Test
+    fun rebirthCodeForceRefreshBypassesCache() {
+        val remote = FakeRemote()
+        val r = router(remote)
+        val sid = loginFor(r, remote)
+        var infoCalls = 0
+        // 每次 getUserInfo 返回不同的码，模拟站点侧转生码已变
+        remote.postHandler = { path, _, _ ->
+            if (path.startsWith("b2/v1/getUserInfo")) {
+                infoCalls += 1
+                200 to JSONObject().put(
+                    "data",
+                    JSONObject().put("user_data", JSONObject().put("rebirth_code", (100 + infoCalls).toString())),
+                )
+            } else {
+                200 to JSONObject()
+            }
+        }
+
+        val plain = JSONObject(
+            String(r.handle(req("GET", "/api/rebirth-code", cookie = "tg_session=$sid")).body, Charsets.UTF_8),
+        )
+        assertTrue(plain.getBoolean("ok"))
+        assertEquals("101", plain.getString("code"))
+
+        // ?force=1 → 跳过缓存，重新解析出新码
+        val forced = JSONObject(
+            String(
+                r.handle(req("GET", "/api/rebirth-code", query = "force=1", cookie = "tg_session=$sid")).body,
+                Charsets.UTF_8,
+            ),
+        )
+        assertTrue(forced.getBoolean("ok"))
+        assertEquals("102", forced.getString("code"))
+        assertFalse(forced.optBoolean("cached", false))
+
+        // ?refresh=1 是同一语义的别名
+        val refreshed = JSONObject(
+            String(
+                r.handle(req("GET", "/api/rebirth-code", query = "refresh=1", cookie = "tg_session=$sid")).body,
+                Charsets.UTF_8,
+            ),
+        )
+        assertEquals("103", refreshed.getString("code"))
+        assertEquals(3, infoCalls)
+
+        // 核心逻辑单测：force 必须无条件跳过缓存（JVM 单测没有 Context，缓存层不生效，
+        // 所以这里直接锁住「是否可用缓存」这个纯函数）
+        val now = 1_700_000_000_000L
+        val fresh = "123456" to (now - 60_000L) // 1 分钟前写入
+        val tooOld = "123456" to (now - Router.REBIRTH_CACHE_TTL_MS - 1)
+        assertTrue("未 force 且缓存新鲜时应命中缓存", Router.shouldUseRebirthCache(false, fresh, now))
+        assertFalse("force 必须跳过缓存", Router.shouldUseRebirthCache(true, fresh, now))
+        assertFalse("缓存过期不应命中", Router.shouldUseRebirthCache(false, tooOld, now))
+        assertFalse("无缓存不应命中", Router.shouldUseRebirthCache(false, null, now))
+        assertEquals(30L * 60 * 1000, Router.REBIRTH_CACHE_TTL_MS)
+    }
+
+    /**
+     * 回归：拿不到最新转生码时，旧值不得冒充当前值。
+     * 旧实现返回 {ok:true, code:<旧码>, stale:true}，前端只取 code → 把过期码当当前值展示。
+     * 现在统一走 staleRebirthEnvelope：ok:false + stale:true + 旧码，前端据此显示「可能已过期」。
+     */
+    @Test
+    fun staleRebirthEnvelopeDoesNotPretendSuccess() {
+        val r = router(FakeRemote())
+        val stale = r.staleRebirthEnvelope("8167" to 1_700_000_000_000L, "暂时取不到最新的转生码")
+        assertFalse("stale 旧值不得伪装成成功", stale.getBoolean("ok"))
+        assertTrue("必须带 stale 标记供前端区分", stale.getBoolean("stale"))
+        assertTrue(stale.getBoolean("cached"))
+        assertEquals("stale", stale.getString("reason"))
+        assertEquals("8167", stale.getString("code"))
+        assertTrue(stale.getString("message").isNotEmpty())
+
+        // 没有任何旧值时：只有错误信封，不能带 code
+        val none = r.staleRebirthEnvelope(null, "暂时取不到转生码")
+        assertFalse(none.getBoolean("ok"))
+        assertEquals("error", none.getString("reason"))
+        assertFalse(none.has("code"))
+        assertFalse(none.has("stale"))
+    }
+
     @Test
     fun callAuthNormalized() {
         val remote = FakeRemote()

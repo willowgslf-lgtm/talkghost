@@ -16,13 +16,18 @@
  *   getCircleTopCats     圈子分类        {circle_id}
  *   getAllCircleData     圈子列表        {tag, paged}
  *   getTopicList         动态流          {paged, circle_id, type, order_by, role, file, author}
- *   getDataByTopicId     动态详情        {topic_id}
+ *   getDataByTopicId     动态详情        {topic_id}（参数名是 topic_id，传 topicId 站点返回 []）
  *   topicVote            点赞            {topic_id, index}
  *   getTopicCommentList  评论列表        {topicId, paged, orderBy}（orderBy 仅 ASC|DESC）
  *   commentSubmit        提交评论        {comment_post_ID, comment, comment_parent}
  *   insertCircleTopic    发布动态        {type, circle, title, content}
  *   joinCircle           加入圈子        {circle_id}
  *   getCurrentUserCircleData  当前用户圈子数据 {}
+ *
+ * 读写语义：以上的「读」接口（getTopicList / getDataByTopicId / getTopicCommentList 等）
+ * 站点均允许匿名访问（实测 2026-12-10 匿名 POST 全部 200），本地代理 Router.kt 的
+ * ANON_ENDPOINTS 与 api.js 的 READ_ONLY_ENDPOINTS 必须与之一致，否则已登录用户
+ * 在 App 进程重建（JWT 只在内存）后会被代理回 401，误显示「请先登录」。
  */
 (function (TG) {
   'use strict';
@@ -55,15 +60,23 @@
   let currentCircle = 0;
   /** 动态流：{list, paged, pages, locked, loaded} */
   const feed = { list: [], paged: 0, pages: 1, locked: false, loaded: false };
-  /** 当前打开的动态详情。 */
+  /**
+   * 当前打开的动态详情。
+   * 字段一律预先声明并带默认值：从「作者页 / 相关故事」等没有列表索引的入口进来时，
+   * 详情层会先用占位对象渲染，再靠 getDataByTopicId 补全，
+   * 期间绝不出现 undefined（否则渲染成「匿名」「(无正文)」「undefined 条评论」）。
+   */
   let openTopic = null;
   /**
    * 评论列表状态。
-   * locked 是「请求在途」标记；lockTopic 记录这次在途请求属于哪条动态。
+   * locked 是「请求在途」标记；lockTopic 记录这次在途请求属于哪条动态（字符串键，
+   * 因为站点存在 b2ad129437p1i0 这类非数字 topic_id）。
    * 用户快速关闭详情再打开另一条动态时必须靠 lockTopic 丢弃过期响应，
    * 否则上一条动态的响应会把 locked 占住，新详情永远停在骨架屏。
+   * seq 是请求序号：提交评论后强制重拉第一页时用它废弃更早的在途响应，
+   * 避免「提交成功但列表不刷新 / 被旧响应覆盖」。
    */
-  const comments = { list: [], paged: 0, pages: 1, locked: false, lockTopic: 0, error: '' };
+  const comments = { list: [], paged: 0, pages: 1, locked: false, lockTopic: '', error: '', seq: 0 };
 
   /* ==========================================================================
    * 工具
@@ -78,6 +91,66 @@
   function num(v) {
     const n = U.num(v);
     return isNaN(n) ? 0 : n;
+  }
+
+  /**
+   * 数字文本（用于渲染层）：能解析就输出数字，解析不了给占位符。
+   * 渲染层所有数值都必须走这里，杜绝 `undefined` / `NaN` 出现在页面上。
+   * @param {*} v
+   * @param {string} [placeholder] 无值时的文案，默认 '—'
+   * @returns {string}
+   */
+  function numText(v, placeholder) {
+    const n = U.num(v);
+    return n === null ? String(placeholder === undefined ? '—' : placeholder) : String(n);
+  }
+
+  /**
+   * 动态 ID 归一：保留站点原始值，纯数字才转 number。
+   * 站点存在非数字 ID（实测动态流里就有 `b2ad129437p1i0`），
+   * 旧实现无条件 num() 会把它变成 0，而 getTopicCommentList 收到 topicId=0
+   * 时站点不报错、会返回**别的动态**的评论（串帖）。
+   * @param {*} v 原始 ID（number / string）
+   * @returns {number|string} 纯数字 → number；非数字 → 原样字符串；空值 → ''
+   */
+  function normalizeTopicId(v) {
+    if (v === null || v === undefined) return '';
+    if (typeof v === 'number') return isFinite(v) ? v : '';
+    const s = String(v).trim();
+    if (!s) return '';
+    if (/^\d+$/.test(s)) {
+      const n = Number(s);
+      // 超出安全整数范围时保留字符串，避免精度丢失把 ID 改写掉
+      if (n <= Number.MAX_SAFE_INTEGER) return n;
+    }
+    return s;
+  }
+
+  /**
+   * 动态 ID 的比较键：统一转字符串。
+   * 数字 131334 与字符串 '131334' 必须视为同一条动态，
+   * 否则「提交成功但列表不刷新」「请求被误判为过期响应丢弃」都会复现。
+   * @param {*} v
+   * @returns {string}
+   */
+  function topicKey(v) {
+    return String(normalizeTopicId(v));
+  }
+
+  /**
+   * 原始对象里是否带有任一候选字段（只看有没有传，不看值的真假）。
+   * 详情接口可能不返回某些字段，此时必须保留列表页已有值，不能被 0 / 空串覆盖。
+   * @param {Object} obj
+   * @param {Array<string>} keys
+   * @returns {boolean}
+   */
+  function hasAny(obj, keys) {
+    if (!obj || typeof obj !== 'object') return false;
+    for (let i = 0; i < keys.length; i += 1) {
+      const v = obj[keys[i]];
+      if (v !== undefined && v !== null && v !== '') return true;
+    }
+    return false;
   }
 
   /** 时间格式化（相对时间）。 */
@@ -263,7 +336,9 @@
       return im.url || im.src || im.big_thumb || im.small_thumb || im.file || '';
     }).filter(Boolean);
     return {
-      topic_id: num(t.topic_id || t.id),
+      // 保留站点原始 ID：纯数字转 number，非数字（如 b2ad129437p1i0）原样保留字符串，
+      // 绝不能再经 num() 变成 0 —— 那会让详情页/评论接口串到别的动态上。
+      topic_id: normalizeTopicId(t.topic_id !== undefined ? t.topic_id : t.id),
       title: String(t.title || ''),
       content: String(t.content || t.text || ''),
       type: t.type || (t.data && t.data.type) || 'say',
@@ -455,28 +530,166 @@
     });
   }
 
-  /** 打开动态详情 + 评论。 */
-  function openTopicDetail(topicId, index) {
-    const t = feed.list[index];
-    openTopic = t ? {
-      topic_id: t.topic_id,
-      title: t.title,
-      content: t.content,
-      author: t.author,
-      time: t.time,
-      vote: t.vote,
-      vote_set: t.vote_set,
-      comment_count: t.comment_count,
-      circle_name: t.circle_name,
-      type: t.type
-    } : { topic_id: num(topicId) };
+  /**
+   * 新建一个「空壳」详情对象。
+   * 所有字段都带默认值，详情接口回来之前也能安全渲染（不会出现 undefined）。
+   * @param {number|string} id 归一后的 topic_id
+   * @returns {Object}
+   */
+  function createOpenTopic(id) {
+    return {
+      topic_id: id,
+      title: '',
+      content: '',
+      type: 'say',
+      author: null,
+      time: 0,
+      vote: 0,
+      vote_set: false,
+      comment_count: 0,
+      circle_name: '',
+      /** 详情正文是否已就绪（列表页带过来的数据也算就绪）。 */
+      detail_loaded: false,
+      /** 详情降级文案（拉取失败时给用户一句人话，而不是空白）。 */
+      detail_error: ''
+    };
+  }
+
+  /**
+   * 用列表卡片数据填充详情对象（仅在卡片确实是同一条动态时才调用）。
+   * @param {Object} card normalizeTopic 归一后的卡片
+   * @param {number|string} id 归一后的 topic_id
+   * @returns {Object}
+   */
+  function topicFromCard(card, id) {
+    const t = createOpenTopic(id);
+    t.title = String(card.title || '');
+    t.content = String(card.content || '');
+    t.type = card.type || 'say';
+    t.author = card.author || null;
+    t.time = num(card.time);
+    t.vote = num(card.vote);
+    t.vote_set = !!card.vote_set;
+    t.comment_count = num(card.comment_count);
+    t.circle_name = String(card.circle_name || '');
+    t.detail_loaded = true;
+    return t;
+  }
+
+  /**
+   * 打开动态详情 + 评论。
+   * 关键点：
+   *   1. 传入的 topicId 原样保留（非数字 ID 绝不 num() 成 0）；
+   *   2. 只有 data-index 对应的卡片确实是同一条动态时才复用它的数据，否则用空壳，
+   *      避免「从作者页 / 相关故事打开」时索引失效读到别的动态（串帖）；
+   *   3. 立即渲染详情层占位，再拉 getDataByTopicId 补全正文/作者/点赞数，最后拉评论。
+   * @param {number|string} rawId 站点原始 topic_id
+   * @param {number|string} [index] 动态流里的下标（可能不存在）
+   */
+  function openTopicDetail(rawId, index) {
+    const id = normalizeTopicId(rawId);
+    if (topicKey(id) === '' || topicKey(id) === '0') {
+      // 没有有效 ID 就不要打开一个空白详情层
+      TG.toast('这条动态已失效，请刷新后重试', 'warn');
+      return;
+    }
+    const idx = U.num(index);
+    const card = (idx !== null && idx >= 0 && idx % 1 === 0) ? feed.list[idx] : null;
+    // 索引可能指向别的动态（列表已翻页/刷新）：必须比对 ID，绝不盲信下标
+    const same = card && topicKey(card.topic_id) === topicKey(id) ? card : null;
+    openTopic = same ? topicFromCard(same, id) : createOpenTopic(id);
     comments.list = [];
     comments.paged = 0;
     comments.pages = 1;
     comments.error = '';
+    // 废弃上一条动态的在途评论请求，避免它的响应污染这一条
+    comments.seq += 1;
+    comments.locked = false;
+    comments.lockTopic = '';
     renderTopicLayer();
     ui.stack.push('circle');
-    loadComments(true);
+    // 先补详情再拉评论：详情接口匿名可读，能补全「无索引入口」缺失的正文与作者。
+    loadTopicDetail(id).then(function () {
+      loadComments(true);
+    });
+  }
+
+  /**
+   * 从 getDataByTopicId 的响应里取出动态对象。
+   * 代理可能把站点 data 上抽一层，也可能是空数组（参数名传错时站点返回 []）。
+   * @param {Object} res api.js envelope
+   * @returns {Object|null} 原始动态对象，取不到返回 null
+   */
+  function pickDetail(res) {
+    if (!res || !res.ok) return null;
+    let d = res.data;
+    if (Array.isArray(d)) d = d.length ? d[0] : null;
+    if (d && typeof d === 'object' && !Array.isArray(d) &&
+        d.topic_id === undefined && d.data && typeof d.data === 'object') {
+      d = Array.isArray(d.data) ? (d.data.length ? d.data[0] : null) : d.data;
+    }
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+    return d;
+  }
+
+  /**
+   * 把详情接口返回的原始对象合并进 openTopic。
+   * 只覆盖「详情确实带了值」的字段：详情缺字段时保留列表页已有数据，绝不清空成 0。
+   * @param {Object} raw 站点原始动态对象
+   */
+  function applyDetail(raw) {
+    const d = normalizeTopic(raw);
+    if (!d) return;
+    const rawAuthor = raw.author || raw.user || {};
+    const hasAuthor = !!(rawAuthor.name || rawAuthor.nickname || rawAuthor.display_name);
+    const rawMeta = (raw.meta && typeof raw.meta === 'object') ? raw.meta : {};
+    const rawVote = (rawMeta.vote && typeof rawMeta.vote === 'object') ? rawMeta.vote : {};
+    const hasVote = hasAny(raw, ['vote', 'vote_count', 'likes']) ||
+      hasAny(rawVote, ['up', 'count', 'vote']) || hasAny(rawMeta, ['vote']);
+    const hasComment = hasAny(raw, ['comment_count', 'comments']) || hasAny(rawMeta, ['comment']);
+    openTopic.detail_loaded = true;
+    openTopic.detail_error = '';
+    if (topicKey(d.topic_id) !== '') openTopic.topic_id = d.topic_id;
+    if (d.title) openTopic.title = d.title;
+    if (d.content) openTopic.content = d.content;
+    if (d.type) openTopic.type = d.type;
+    if (hasAuthor) openTopic.author = d.author;
+    else if (!openTopic.author || !openTopic.author.name) openTopic.author = d.author;
+    if (d.time) openTopic.time = d.time;
+    if (hasVote) {
+      openTopic.vote = d.vote;
+      openTopic.vote_set = !!d.vote_set;
+    }
+    if (hasComment) openTopic.comment_count = d.comment_count;
+    if (d.circle_name) openTopic.circle_name = d.circle_name;
+  }
+
+  /**
+   * 拉取动态详情（getDataByTopicId）并重绘详情层。
+   * 参数名必须是 `topic_id`：实测传 topicId 时站点返回空数组 [],
+   * 传 topic_id 才返回完整动态对象（含 topic_id/date/title/content/author/meta）。
+   * 失败时把详情层降级成可读文案，不影响评论继续加载。
+   * @param {number|string} id 归一后的 topic_id
+   * @returns {Promise<void>} 永不 reject
+   */
+  function loadTopicDetail(id) {
+    const key = topicKey(id);
+    return call('getDataByTopicId', { topic_id: id }).then(function (res) {
+      // 用户已切到别的动态 / 关闭详情：整包丢弃
+      if (!openTopic || topicKey(openTopic.topic_id) !== key) return;
+      const raw = pickDetail(res);
+      if (!raw) {
+        if (!openTopic.detail_loaded) openTopic.detail_error = '动态详情暂时加载不出来，稍后再试';
+        renderTopicLayer();
+        return;
+      }
+      applyDetail(raw);
+      renderTopicLayer();
+    }).catch(function () {
+      if (!openTopic || topicKey(openTopic.topic_id) !== key) return;
+      if (!openTopic.detail_loaded) openTopic.detail_error = '动态详情暂时加载不出来，稍后再试';
+      renderTopicLayer();
+    });
   }
 
   /** 动态详情层 HTML。 */
@@ -488,9 +701,21 @@
       el.innerHTML = '';
       return;
     }
-    const body = t.content
-      ? '<div class="tg-ctopic__content">' + esc(t.content) + '</div>'
-      : '<div class="tg-ctopic__content tg-ctopic__content--empty">（无正文）</div>';
+    // 正文三态：有正文 → 正文；详情已就绪但为空 → (无正文)；否则 → 加载中 / 降级文案
+    let body = '';
+    if (t.content) {
+      body = '<div class="tg-ctopic__content">' + esc(t.content) + '</div>';
+    } else if (t.detail_error) {
+      body = '<div class="tg-ctopic__content tg-ctopic__content--empty">' + esc(t.detail_error) + '</div>';
+    } else if (t.detail_loaded) {
+      body = '<div class="tg-ctopic__content tg-ctopic__content--empty">（无正文）</div>';
+    } else {
+      body = '<div class="tg-ctopic__content tg-ctopic__content--empty">正在加载动态正文…</div>';
+    }
+    // 作者：未知时给「加载中…」/「未知作者」，绝不渲染成「匿名」误导用户
+    const authorName = (t.author && t.author.name)
+      ? t.author.name
+      : (t.detail_error ? '未知作者' : '加载中…');
     el.innerHTML =
       '<div class="tg-layer__head">' +
       '<button class="tg-layer__close" data-action="close" data-layer="circle" type="button">' + icon('i-close') + '</button>' +
@@ -500,7 +725,7 @@
       '<header class="tg-ctopic__head">' +
       '<span class="tg-ctopic__avatar">' + authorAvatar(t.author) + '</span>' +
       '<div class="tg-ctopic__meta">' +
-      '<span class="tg-ctopic__author">' + esc(t.author ? t.author.name : '匿名') + '</span>' +
+      '<span class="tg-ctopic__author">' + esc(authorName) + '</span>' +
       '<span class="tg-ctopic__time">' + ago(t.time) + (t.circle_name ? ' · ' + esc(t.circle_name) : '') + '</span>' +
       '</div>' +
       '</header>' +
@@ -508,9 +733,9 @@
       body +
       '<footer class="tg-ctopic__foot">' +
       '<button class="tg-ctopic__vote' + (t.vote_set ? ' is-on' : '') + '" data-action="circle-vote-detail" type="button">' +
-      icon('i-like') + '<span>' + t.vote + '</span>' +
+      icon('i-like') + '<span>' + numText(t.vote, '0') + '</span>' +
       '</button>' +
-      '<span class="tg-ctopic__count">' + t.comment_count + ' 条评论</span>' +
+      '<span class="tg-ctopic__count">' + numText(t.comment_count) + ' 条评论</span>' +
       '</footer>' +
       '<div class="tg-ctopic__comments" id="cComments">' + ui.skeleton('comment') + '</div>' +
       '<div class="tg-ctopic__reply">' +
@@ -536,9 +761,17 @@
     return COMMENT_ORDER.indexOf(s) >= 0 ? s : COMMENT_ORDER_DEFAULT;
   }
 
-  /** 详情层是否仍停在指定动态上（用户可能已关闭或切到别的动态）。 */
+  /**
+   * 详情层是否仍停在指定动态上（用户可能已关闭或切到别的动态）。
+   * 用 topicKey 做同类型比较：数字 131334 与字符串 '131334' 视为同一条，
+   * 非数字 ID 也不会因为 num() 变 0 而互相误判。
+   * @param {*} topicId
+   * @returns {boolean}
+   */
   function isCurrentTopic(topicId) {
-    return !!openTopic && num(openTopic.topic_id) === num(topicId);
+    if (!openTopic) return false;
+    const key = topicKey(topicId);
+    return key !== '' && topicKey(openTopic.topic_id) === key;
   }
 
   /** 从站点 date 字段的 HTML 片段里抽 datetime（如 `<time datetime="2026-12-06 08:55:37">`）。 */
@@ -612,17 +845,31 @@
    * 改动要点：
    *   1. orderBy 只传站点认识的 ASC / DESC（原 'new' 直接 403，评论永远空）；
    *   2. 失败必须收敛成可见错误态，不能 return 走人把骨架屏留在屏幕上；
-   *   3. 过期响应（已切到别的动态）必须丢弃，避免污染当前详情。
+   *   3. 过期响应（已切到别的动态）必须丢弃，避免污染当前详情；
+   *   4. topicId 原样透传（非数字 ID 不得 num() 成 0，否则站点会返回别的动态的评论）；
+   *   5. force=true 时无视「同一动态已有在途请求」的去重，用序号废弃旧响应——
+   *      发完评论必须无条件重拉第一页并渲染，不能被上一次在途请求挡住。
    * @param {boolean} reset true = 从第一页重新拉取
+   * @param {boolean} [force] true = 强制发起（忽略在途去重），供提交评论后刷新
    * @returns {Promise<void>}
    */
-  function loadComments(reset) {
+  function loadComments(reset, force) {
     if (!openTopic) return Promise.resolve();
-    const topicId = num(openTopic.topic_id);
+    const key = topicKey(openTopic.topic_id);
+    // 没有有效 ID（空 / 0）时请求会串到别的动态上，直接收敛成可读错误态
+    if (key === '' || key === '0') {
+      comments.locked = false;
+      comments.list = [];
+      comments.error = '这条动态已失效，请返回列表重新打开';
+      renderCommentsError();
+      return Promise.resolve();
+    }
     // 同一条动态的在途请求去重；属于上一条动态的在途请求不拦，否则新详情会一直停在骨架屏。
-    if (comments.locked && comments.lockTopic === topicId) return Promise.resolve();
+    if (comments.locked && comments.lockTopic === key && !force) return Promise.resolve();
+    const seq = comments.seq + 1;
+    comments.seq = seq;
     comments.locked = true;
-    comments.lockTopic = topicId;
+    comments.lockTopic = key;
     comments.error = '';
     if (reset) {
       comments.paged = 0;
@@ -632,14 +879,17 @@
     }
     const paged = comments.paged + 1;
     return call('getTopicCommentList', {
+      // 一定是原始 ID：站点对 topicId=0 不报错、会返回别的动态的评论（串帖）
       topicId: openTopic.topic_id,
       paged: paged,
       // 默认 DESC；将来若要支持排序切换，只往 openTopic.orderBy 塞 'ASC'|'DESC'，
       // 白名单会把 'new' 这类站点不认的值兜回 DESC。
       orderBy: safeOrderBy(openTopic.orderBy)
     }).then(function (res) {
-      // 已切到别的动态：这次响应整包丢弃，locked 属于当前在途请求，不能在这里清。
-      if (comments.lockTopic !== topicId) return;
+      // 已有更新的请求发出（如提交评论后的强制重拉）：本次响应整包丢弃。
+      // 注意不能在这里清 locked —— 锁属于那条更新的在途请求。
+      if (seq !== comments.seq) return;
+      if (!isCurrentTopic(key)) return;
       comments.locked = false;
       if (!res || !res.ok) {
         // 失败必须收敛成可见状态（覆盖骨架屏），否则用户只看到「打不开」。
@@ -658,9 +908,10 @@
       comments.list = comments.list.concat(
         (Array.isArray(list) ? list : []).map(normalizeComment).filter(Boolean)
       );
-      if (isCurrentTopic(topicId)) renderComments();
+      renderComments();
     }).catch(function () {
-      if (comments.lockTopic !== topicId) return;
+      if (seq !== comments.seq) return;
+      if (!isCurrentTopic(key)) return;
       comments.locked = false;
       handleCommentsFailure('网络不太稳定，请稍后重试');
     });
@@ -824,12 +1075,20 @@
       }
       input.value = '';
       TG.toast('评论已发布');
-      loadComments(true);
-      // 同步主列表评论数
-      const idx = feed.list.findIndex(function (t) { return t.topic_id === openTopic.topic_id; });
+      // 提交成功必须无条件重拉第一页并渲染：force 绕过「同动态在途请求」去重，
+      // 否则上一次的拉取还没回来时，新评论不会立即出现在列表里。
+      loadComments(true, true).then(function () {
+        renderComments();
+      });
+      // 同步主列表评论数与详情层评论数
+      const idx = feed.list.findIndex(function (item) {
+        return topicKey(item.topic_id) === topicKey(openTopic.topic_id);
+      });
       if (idx >= 0) {
-        feed.list[idx].comment_count += 1;
+        feed.list[idx].comment_count = num(feed.list[idx].comment_count) + 1;
       }
+      if (openTopic) openTopic.comment_count = num(openTopic.comment_count) + 1;
+      renderTopicLayer();
     }).catch(function () {
       if (btn) btn.classList.remove('is-loading');
       TG.toast('评论失败，请重试', 'warn');
@@ -843,7 +1102,9 @@
     openTopic.vote_set = !wasOn;
     openTopic.vote = Math.max(0, openTopic.vote + (wasOn ? -1 : 1));
     renderTopicLayer();
-    const idx = feed.list.findIndex(function (t) { return t.topic_id === openTopic.topic_id; });
+    const idx = feed.list.findIndex(function (item) {
+      return topicKey(item.topic_id) === topicKey(openTopic.topic_id);
+    });
     call('topicVote', { topic_id: openTopic.topic_id, index: idx >= 0 ? idx : 0 }).then(function (res) {
       if (!res || !res.ok) {
         openTopic.vote_set = wasOn;
@@ -951,7 +1212,9 @@
       openPost();
     });
     ui.on('circle-open', function (el) {
-      openTopicDetail(el.getAttribute('data-id'), num(el.getAttribute('data-index')));
+      // data-id 原样传（可能是非数字 ID）；data-index 可能为空（从作者页等入口进入），
+      // 归一工作交给 openTopicDetail，避免这里提前 num() 把 null 变成 0。
+      openTopicDetail(el.getAttribute('data-id'), el.getAttribute('data-index'));
     });
     ui.on('circle-vote', function (el) {
       vote(el.getAttribute('data-id'), num(el.getAttribute('data-index')));
@@ -966,8 +1229,9 @@
       loadComments(false);
     });
     // 评论错误态的「重新加载」：必须能自己自愈，不依赖用户去下拉刷新整页。
+    // force=true：即使上一次请求留下 locked，也要真的再发一次。
     ui.on('circle-comments-retry', function () {
-      loadComments(true);
+      loadComments(true, true);
     });
     ui.on('circle-submit-post', function () {
       submitPost();

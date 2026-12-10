@@ -224,10 +224,16 @@
     const status = siteStatus || raw.status || 502;
     const msg = pickMessage(payload) || raw.message ||
       (scalarFailed ? '站点未接受本次操作，请重试' : httpMessage(status));
-    // 站点用 user_error 表达未登录，归一成 401 供上层统一处理
-    const authish = /请先登录|未登录|user_error|rest_forbidden|需要登录/.test(msg);
+    // 代理已明确判定为业务性拒绝（reason='forbidden'：本次请求没带 token 却被站点要求登录）
+    // 时，不再按文案反推 401 —— 否则「点赞失败」会被渲染成「请先登录」并误导用户以为被登出。
+    const explicitReason = (typeof body.reason === 'string') ? body.reason : '';
+    // 站点用 user_error /「登录已过期，请重新登录」等表达未登录或过期，归一成 401 供上层统一处理。
+    // 过期语义词必须一起认（实测 token 过期时站点回 comment_error +「登录已过期，请重新登录」，
+    // 不含「请先登录/未登录」，只认旧词会把真过期当成普通失败）。
+    const authish = explicitReason !== 'forbidden' &&
+      /请先登录|未登录|user_error|rest_forbidden|需要登录|登录已过期|登录过期|重新登录|登录失效/.test(msg);
     const finalStatus = authish ? 401 : status;
-    const reason = (typeof body.reason === 'string' && body.reason) ||
+    const reason = explicitReason ||
       (authish ? 'auth' : classify(envelope(false, finalStatus, payload, msg)));
     return envelope(false, finalStatus, payload, msg, reason);
   }
@@ -337,20 +343,33 @@
       });
     },
     /**
-     * 读取当前账号的转生码（原生代理缓存 24h，失败带 reason 且 HTTP 200）。
-     * Envelope.data 为字符串 code，失败时为空串。
+     * 读取当前账号的转生码（原生代理缓存 30 分钟，失败带 reason 且 HTTP 200）。
+     *
+     * Envelope.data 由「字符串」升级为对象 `{code, stale, cached}`：
+     *   code   转生码字符串（取不到为空串）
+     *   stale  true = 代理只拿到了本地旧值（本次没取到最新），**不得当作当前值展示**
+     *   cached true = 命中了 30 分钟内的新鲜缓存（允许正常展示）
+     * 之所以保留标记：旧实现只取 code，把 stale 旧码当成了当前值展示，
+     * 用户就会看到「转生码和网站不一致」。原则是「站点即真源，不拿过期缓存冒充当前值」。
+     * @param {boolean} [force] true = 跳过代理缓存强制重新解析
+     *   （用户手动点「重新获取并复制转生码」必须传 true）
      */
-    rebirthCode: function () {
-      return request('/api/rebirth-code', { timeout: 20000 }).then(function (raw) {
+    rebirthCode: function (force) {
+      const path = '/api/rebirth-code' + (force ? '?force=1' : '');
+      return request(path, { timeout: 20000 }).then(function (raw) {
         if (raw.status === 0) return raw;
         const body = raw.data || {};
-        const ok = !!body.ok && !!body.code;
+        const code = body.code ? String(body.code) : '';
+        const stale = body.stale === true;
+        const cached = body.cached === true;
+        // stale 旧值不算成功：即使代理漏了 ok:false，这里也按失败处理
+        const ok = !!body.ok && !!code && !stale;
         return envelope(
           ok,
           raw.status,
-          ok ? String(body.code) : '',
-          body.message || (ok ? '' : '暂时取不到转生码'),
-          body.reason || (ok ? '' : classify(raw))
+          { code: ok || stale ? code : '', stale: stale, cached: cached },
+          body.message || (ok ? '' : (stale ? '转生码可能已过期，请点击重新获取' : '暂时取不到转生码')),
+          body.reason || (ok ? '' : (stale ? 'stale' : classify(raw)))
         );
       });
     },
