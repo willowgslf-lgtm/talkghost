@@ -98,6 +98,9 @@
   const CLOUD_READ_HINT =
     '朗读需要云端语音服务。请在播放器「音色」面板粘贴小米 MiMo API Key 保存即可启用；也可等离线语音包下载完成后离线朗读。';
 
+  /** 当前已用离线音色朗读时，绝不能再说「请切换到晓文（离线）」。 */
+  const OFFLINE_IN_USE_HINT = '云端语音暂不可用，正在使用离线朗读。';
+
   /* ==========================================================================
    * 1. 状态
    * ========================================================================== */
@@ -646,7 +649,7 @@
     // 统一总闸：next/prev/进度跳转/错误重试最终都会走到这里。
     // 纯云端未配置时绝不启动系统语音，只给一次明确、可操作的提示。
     if (!canReadAloud()) {
-      TG.toast(cloudReadHint(), 'warn');
+      warnCannotRead();
       return;
     }
     const target = U.clamp(index, 0, P.segs.length - 1);
@@ -773,7 +776,8 @@
     const hint = (err && err.reason === 'busy')
       ? '语音合成排队中，请稍后重试'
       : cloudReadHint();
-    TG.toast(hint, 'warn');
+    if (err && err.reason === 'busy') TG.toast(hint, 'warn');
+    else if (shouldWarnCloudUnavailable()) TG.toast(hint, 'warn');
   }
 
   /** edge → system 一次性回退。 */
@@ -788,7 +792,7 @@
     stopSpeaker();
     if (!P.systemWarned) {
       P.systemWarned = true;
-      TG.toast(cloudReadHint(), 'warn');
+      if (shouldWarnCloudUnavailable()) TG.toast(cloudReadHint(), 'warn');
     }
     playAt(P.segIndex, 0);
   }
@@ -802,7 +806,7 @@
     // 只有主动点播放/朗读才会走到这里；云端未配置时给出可操作提示，
     // 不启动系统语音、不制造「正在朗读」的假状态。
     if (!canReadAloud()) {
-      TG.toast(cloudReadHint(), 'warn');
+      warnCannotRead();
       return;
     }
     if (P.state === 'playing') return;
@@ -1340,11 +1344,43 @@
     return isCloudVoiceCaps(caps) || isLocalVoiceCaps(caps);
   }
 
+  /** 当前音色是否是本地离线音色（晓文 / offline: 前缀）。 */
+  function isLocalVoiceId(id) {
+    const value = String(id || '');
+    return value === LOCAL_VOICE_ID || value.indexOf('offline:') === 0;
+  }
+
+  /** 是否正在出声或正在准备音频：此时任何「切离线」提示都是误导。 */
+  function isSpeakingNow() {
+    return P.state === 'playing' || P.state === 'preparing';
+  }
+
   /**
-   * 未就绪时的用户提示：区分「未配置」和「配置了但暂不可用」两种情况。
+   * 只有「当前音色是云端音色、且云端确实不可用」才值得弹云端提示。
+   * 已选离线音色或正在朗读时一律静默，避免反复弹窗遮挡播放键。
+   */
+  function shouldWarnCloudUnavailable() {
+    if (isLocalVoiceId(P.voice) || isSpeakingNow()) return false;
+    const caps = TG.env.ttsCaps || {};
+    return !isCloudVoiceCaps(caps) || !!caps.reason;
+  }
+
+  /** 点朗读但确实没有可用音频时的唯一提示出口。 */
+  function warnCannotRead() {
+    const caps = TG.env.ttsCaps || {};
+    if (isLocalVoiceId(P.voice) && !isLocalVoiceCaps(caps)) {
+      TG.toast('离线语音包尚未下载完成，联网后会自动下载，也可在「音色」里改用云端音色。', 'warn');
+      return;
+    }
+    if (shouldWarnCloudUnavailable()) TG.toast(cloudReadHint(), 'warn');
+  }
+
+  /**
+   * 未就绪时的用户提示：区分「未配置」「云端暂不可用」「已在离线朗读」三种情况。
    * @returns {string}
    */
   function cloudReadHint() {
+    if (isLocalVoiceId(P.voice) || isSpeakingNow()) return OFFLINE_IN_USE_HINT;
     const caps = TG.env.ttsCaps || {};
     const reason = String(caps.reason || '');
     if (isLocalVoiceCaps(caps)) {
@@ -1644,7 +1680,7 @@
       // 主动点朗读：云端未配置 / 未就绪时明确提示，不进入 preparing、不假播。
       // 这里只在 autoplay（read-listen 入口）拦截，单纯打开文章不会触发。
       if (o.autoplay && !canReadAloud()) {
-        TG.toast(cloudReadHint(), 'warn');
+        warnCannotRead();
         setIdle();
         syncPanel();
         return;

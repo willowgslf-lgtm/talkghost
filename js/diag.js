@@ -183,6 +183,29 @@
         });
       };
     }
+    // /api/tts 走 request() 而不是 TG.api.call()，此前诊断日志完全看不到朗读请求，
+    // 导致「TTS 请求 0 条」的假象。这里补记端点/音色/状态（不记文本与音频）。
+    if (TG.api && TG.api.tts) {
+      const origTts = TG.api.tts;
+      TG.api.tts = function (params, signal) {
+        const t0 = Date.now();
+        const voice = String((params && params.voice) || '').slice(0, 80);
+        return origTts.call(TG.api, params, signal).then(function (env) {
+          record('http', {
+            endpoint: '/api/tts', method: 'POST', status: env && env.status || 0,
+            ms: Date.now() - t0, ok: !!(env && env.ok), voice: voice,
+            errorReason: env && !env.ok ? String(env.reason || env.message || '').slice(0, 200) : ''
+          });
+          return env;
+        }, function (err) {
+          record('http', {
+            endpoint: '/api/tts', method: 'POST', status: 0, ms: Date.now() - t0,
+            ok: false, voice: voice, errorReason: String(err && err.message || 'network')
+          });
+          throw err;
+        });
+      };
+    }
     document.addEventListener('click', function (ev) {
       const el = ev.target && ev.target.closest && ev.target.closest('[data-action]');
       if (!el) return;

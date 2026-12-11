@@ -2477,6 +2477,11 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 .tg-app:has(.tg-layer.is-open) .tg-toast {
   bottom: calc(var(--safe-bottom) + 84px);
 }
+/* 全屏播放器打开时，toast 一律移到顶部，绝不遮挡中央的播放/暂停键。 */
+.tg-app:has(.tg-layer--player.is-open) .tg-toast {
+  top: calc(var(--safe-top) + 76px);
+  bottom: auto;
+}
 
 /* ---------- 25. 灵异圈（B2 圈子移植） ---------- */
 .tg-circle { padding-top: var(--sp-2); }
