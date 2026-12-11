@@ -42,7 +42,7 @@ jobs:
       - name: Capacitor sync iOS
         # Re-generates ios/ from the committed native project + web assets and
         # copies web/ into ios/App/App/public. Does NOT modify Android files.
-        run: npx cap sync ios
+        run: npx cap copy ios
 
       # Guard: fail early with a clear message if the native shell or the five
       # in-app proxy sources are missing, instead of producing a broken IPA.
