@@ -63,8 +63,10 @@
    * 状态
    * ========================================================================== */
 
-  /** 圈子列表缓存：{id: {id, name, icon, desc, count, tags}} */
+  /** 圈子列表缓存：{id: {id, name, icon, desc, count, topic_count, user_count, tags}} */
   let circles = [];
+  /** 站点真实总量：getAllCircleData 的圈子数 / topic_count 之和 / user_count 之和。 */
+  const circleStats = { total: 0, topics: 0, users: 0 };
   /** 当前选中的圈子 id，0 表示全部/默认。 */
   let currentCircle = 0;
   /**
@@ -72,7 +74,10 @@
    * + at：上次**成功**加载的时刻（毫秒），用于切 Tab 时的静默刷新节流
    * + silent：静默刷新是否在途（避免并发）
    */
-  const feed = { list: [], paged: 0, pages: 1, locked: false, loaded: false, at: 0, silent: false };
+  const feed = {
+    list: [], paged: 0, pages: 1, pageSize: 0, total: 0,
+    locked: false, loaded: false, at: 0, silent: false
+  };
   /**
    * 当前打开的动态详情。
    * 字段一律预先声明并带默认值：从「作者页 / 相关故事」等没有列表索引的入口进来时，
@@ -237,6 +242,11 @@
     return call('getAllCircleData', { tag: '', paged: 1 }).then(function (res) {
       if (!res || !res.ok) return [];
       circles = flattenCircleGroups(res.data);
+      // 站点真实计数（实测 25 个圈子 / topic_count 合计 398 / user_count 合计 613），
+      // 不再用当前页条数冒充总量。
+      circleStats.total = circles.length;
+      circleStats.topics = circles.reduce(function (n, c) { return n + num(c.topic_count); }, 0);
+      circleStats.users = circles.reduce(function (n, c) { return n + num(c.user_count); }, 0);
       return circles;
     }).catch(function () {
       return [];
@@ -246,12 +256,17 @@
   /** 归一圈子项。 */
   function normalizeCircle(c) {
     if (!c) return null;
+    // 站点实测 getAllCircleData：{id, name, desc, icon, icon_webp, topic_count, user_count}。
+    // icon_webp 是 icon 的同源别名；topic_count / user_count 是站点真实计数，
+    // 旧实现只读 user_count 且没有独立字段，圈子条无法展示真实帖子数。
     return {
       id: num(c.id || c.circle_id),
       name: String(c.name || c.title || '未命名圈子'),
-      icon: c.icon || c.cover || c.image || '',
+      icon: c.icon || c.icon_webp || c.cover || c.image || '',
       desc: String(c.desc || c.description || c.intro || ''),
       count: num(c.count || c.user_count || c.members),
+      topic_count: num(c.topic_count || c.post_count || 0),
+      user_count: num(c.user_count || c.members || 0),
       tags: c.tags || []
     };
   }
@@ -318,10 +333,17 @@
       // 代理 normalizeCallResult 会把站点 {pages, data:[topic...]} 的 data 上抽一层，
       // 因此 res.data 可能本身就是帖子数组（pages 随之丢失）。两种层级都要兼容，
       // 否则 loadFeed 会拿到空数组，用户体感就是「灵异圈动态流抓不到」。
+      // 修复：本地代理（server.py / Router.kt）现在把 getTopicList 的 pages 包回 data，
+      // 这里优先读 data.pages；读不到再兼容信封上的 res.pages 与旧 mock 的数组形状。
       const list = Array.isArray(res.data)
         ? res.data
         : (data.data || data.list || []);
-      const pages = num(data.pages) || 1;
+      const pages = num(data.pages) || num(res.pages) || 1;
+      const pageSize = (Array.isArray(list) ? list.length : 0) || feed.pageSize || 11;
+      // 站点 getTopicList 只回 pages，不回 total；总量用 pages × 每页条数还原。
+      // 圈子接口另有 topic_count 合计，作为 pages 缺失时的兜底。
+      const total = num(data.total) || num(res.total) ||
+        (pages > 1 ? pages * pageSize : 0) || circleStats.topics;
       const items = (Array.isArray(list) ? list : []).map(normalizeTopic).filter(Boolean);
       if (silent) {
         const beforeKey = feed.list.length ? topicKey(feed.list[0].topic_id) : '';
@@ -335,10 +357,14 @@
         feed.list = items;
         feed.paged = 1;
         feed.pages = pages;
+        feed.pageSize = pageSize;
+        feed.total = total;
         return true;
       }
       feed.paged = paged;
       feed.pages = pages;
+      feed.pageSize = pageSize;
+      feed.total = total;
       feed.list = feed.list.concat(items);
       feed.loaded = true;
       feed.at = Date.now();
@@ -406,8 +432,16 @@
     const images = (Array.isArray(rawImages) ? rawImages : []).map(function (im) {
       if (typeof im === 'string') return im;
       if (!im || typeof im !== 'object') return '';
-      return im.url || im.src || im.big_thumb || im.small_thumb || im.file || '';
+      // 站点实测 attachment.image = [{small_thumb, big_thumb, link, current, ...}]，
+      // 全部是真实 CDN URL；旧映射漏了 link/current，某些改版字段下会丢图。
+      return im.url || im.src || im.big_thumb || im.big_thumb_webp ||
+        im.link || im.current || im.small_thumb || im.thumb || im.file || '';
     }).filter(Boolean);
+    // 封面配图：帖子原图优先；站点很多动态没有原图，但每条都带 circle.icon
+    // （实测 t.circle.icon 为真实 CDN 图），用它兜底，卡片不再是大片灰块。
+    const circleIcon = circle.icon || circle.icon_webp || '';
+    const cover = String(t.cover || t.cover_url || t.image || '') ||
+      (images[0] || '') || circleIcon || String(a.cover || a.cover_webp || '');
     // 文件附件：站点实测 attachment.file = [{id, name, ext, size, link:false}]。
     // link 常为 false（没有直链），只展示真实文件名/类型/大小，绝不伪造下载地址。
     const attach = t.attachment || {};
@@ -444,7 +478,8 @@
       author: {
         id: num(a.id || a.user_id),
         name: String(a.name || a.nickname || a.display_name || '匿名'),
-        avatar: a.avatar || a.user_avatar || a.avatar_url || ''
+        // 站点实测 author = {avatar, avatar_webp, ...}；webp 是同源别名，必须一起认。
+        avatar: a.avatar || a.avatar_webp || a.user_avatar || a.avatar_url || ''
       },
       time: time,
       vote: num(t.vote || t.vote_count || t.likes || metaVote.up || 0),
@@ -452,6 +487,8 @@
       comment_count: num(t.comment_count || t.comments || meta.comment || 0),
       circle_id: num(circle.id || t.circle_id || 0),
       circle_name: String(t.circle_name || t.circle_title || circle.name || ''),
+      circle_icon: circleIcon,
+      cover: cover,
       images: images,
       files: files,
       videos: videos
@@ -462,7 +499,7 @@
   function attachmentsHTML(t) {
     const out = [];
     if (t.images && t.images.length) {
-      const srcs = t.images.slice(0, 3).map(function (s) {
+      const srcs = t.images.slice(0, 6).map(function (s) {
         return s ? '<img class="tg-topic__img" src="' + esc(s) + '" alt="" loading="lazy">' : '';
       }).join('');
       if (srcs) out.push('<div class="tg-topic__imgs">' + srcs + '</div>');
@@ -572,17 +609,23 @@
     const t = x.t;
     const id = String(t.topic_id);
     const idx = String(x.i);
-    const img = (t.images && t.images[0]) || '';
+    // 有帖子原图用原图；没有则用站点 circle.icon 兜底（normalizeTopic 已归一到 cover）。
+    const img = (t.images && t.images[0]) || t.cover || '';
     const ch = esc(String(t.title || t.content || '?').slice(0, 1));
     const media = img
       ? '<div class="fb-media" data-action="circle-open" data-id="' + esc(id) + '" data-index="' + idx + '">' +
           '<img class="fb-card-img" src="' + esc(img) + '" alt="" loading="lazy"></div>'
       : '<div class="fb-media noimg" data-action="circle-open" data-id="' + esc(id) + '" data-index="' + idx + '">' + ch + '</div>';
     const who = (t.author && t.author.name) ? t.author.name : '未知作者';
+    const avatarUrl = (t.author && t.author.avatar) || '';
+    // 有真实头像必须显示图片；站点没给头像才降级成首字占位。
+    const avatarHTML = avatarUrl
+      ? '<img class="fb-ava-img" src="' + esc(avatarUrl) + '" alt="' + esc(who) + '" loading="lazy">'
+      : esc(who.slice(0, 1));
     const meta = (t.circle_name ? esc(t.circle_name) + ' · ' : '') + ago(t.time);
     const bm = !!topicBookmarks[id];
     return '<article class="fb-card" data-id="' + esc(id) + '">' +
-      '<div class="fb-card-head"><div class="fb-ava">' + esc(who.slice(0, 1)) + '</div>' +
+      '<div class="fb-card-head"><div class="fb-ava">' + avatarHTML + '</div>' +
         '<div class="fb-meta"><b>' + esc(who) + '</b><span>' + meta + '</span></div>' +
         '<button class="iconbtn" data-action="circle-open" data-id="' + esc(id) + '" data-index="' + idx + '" aria-label="查看详情">' +
           icon('i-more') + '</button></div>' +
@@ -601,6 +644,39 @@
       '</div></article>';
   }
 
+  /**
+   * 站点真实总量条。
+   * 帖子总数 = getTopicList.pages × 每页条数（本地代理已把 pages 包回 data），
+   * 圈子数 / 圈子帖子数 = getAllCircleData 的 list.length 与 topic_count 之和。
+   * 绝不用「当前页只有 11 条」冒充总量。
+   */
+  function feedStatsHTML() {
+    const topicTotal = num(feed.total) ||
+      (num(feed.pages) > 1 ? num(feed.pages) * (num(feed.pageSize) || 11) : num(circleStats.topics));
+    const loaded = feed.list.length;
+    return '<div class="fb-stats">' +
+      '<span><b>' + numText(topicTotal, '0') + '</b> 条帖子</span>' +
+      '<span><b>' + numText(circleStats.total || circles.length, '0') + '</b> 个圈子</span>' +
+      '<span>已加载 ' + numText(loaded, '0') + ' 条</span>' +
+      '</div>';
+  }
+
+  /** 圈子条：站点真实 icon 作为封面图，旁附 topic_count。 */
+  function feedCirclesHTML() {
+    if (!circles.length) return '';
+    const items = circles.slice(0, 12).map(function (c) {
+      const pic = c.icon
+        ? '<img src="' + esc(c.icon) + '" alt="" loading="lazy">'
+        : '<span>' + esc(c.name.slice(0, 1)) + '</span>';
+      return '<button class="fb-circle-chip' + (c.id === currentCircle ? ' is-active' : '') +
+        '" data-action="circle-pick" data-circle="' + c.id + '" type="button">' +
+        '<i class="fb-circle-chip__pic">' + pic + '</i>' +
+        '<span class="fb-circle-chip__name">' + esc(c.name) + '</span>' +
+        '<small>' + numText(c.topic_count) + '</small></button>';
+    }).join('');
+    return '<div class="fb-circles">' + items + '</div>';
+  }
+
   /** 动态流区域 HTML。 */
   function feedHTML() {
     if (!feed.loaded && !feed.list.length) {
@@ -608,7 +684,8 @@
     }
     const pool = fbPool();
     if (!pool.length) {
-      return '<button class="fb-search" data-action="open-search" type="button">' +
+      return feedStatsHTML() + feedCirclesHTML() +
+        '<button class="fb-search" data-action="open-search" type="button">' +
         icon('i-search') + '<span>搜索故事与话题</span></button>' +
         fbTabsHTML() +
         ui.empty({ icon: 'i-chat', title: '这里还没有动态', desc: '换个分段或搜索试试' });
@@ -618,9 +695,11 @@
       more = '<button class="tg-circle-more" data-action="circle-more" type="button">' +
         icon('i-refresh') + '加载更多' + '</button>';
     } else {
-      more = '<div class="fb-end">共 ' + pool.length + ' 张不同封面 · 内容来自 talkghost.com</div>';
+      more = '<div class="fb-end">共 ' + numText(feed.total || circleStats.topics || pool.length) +
+        ' 条帖子 · ' + numText(circleStats.total || circles.length) + ' 个圈子 · 内容来自 talkghost.com</div>';
     }
-    return '<button class="fb-search" data-action="open-search" type="button">' +
+    return feedStatsHTML() + feedCirclesHTML() +
+      '<button class="fb-search" data-action="open-search" type="button">' +
       icon('i-search') + '<span>搜索故事与话题</span></button>' +
       fbTabsHTML() +
       '<div class="fb-feed" id="circleFeed">' + pool.map(fbCardHTML).join('') + more + '</div>';

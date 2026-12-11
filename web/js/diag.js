@@ -108,7 +108,7 @@
     const stamp = String(d.getFullYear()) + p(d.getMonth() + 1) + p(d.getDate()) +
       p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
     const rand = Math.random().toString(16).slice(2, 6).padEnd(4, '0');
-    const code = meta('tg-app-version-code', '30101');
+    const code = meta('tg-app-version-code', '30102');
     return 'tg31-' + stamp + '-' + String(code).padStart(5, '0') + '-' + rand;
   }
 
@@ -125,10 +125,10 @@
       traceId: traceId(),
       parentTraceId: '',
       build: {
-        appVersion: meta('tg-app-version', '3.1.1'),
-        versionCode: Number(meta('tg-app-version-code', '30101')) || 30101,
-        assetBuild: meta('tg-asset-build', '30101'),
-        proxyVersion: meta('tg-app-version', '3.1.1')
+        appVersion: meta('tg-app-version', '3.1.2'),
+        versionCode: Number(meta('tg-app-version-code', '30102')) || 30102,
+        assetBuild: meta('tg-asset-build', '30102'),
+        proxyVersion: meta('tg-app-version', '3.1.2')
       },
       device: {
         model: String(navigator.userAgent || '').slice(0, 120),

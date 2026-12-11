@@ -337,7 +337,10 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   display: flex;
   align-items: flex-start;
   gap: var(--sp-3);
-  width: auto;
+  /* WebView 把 button 的 width:auto 当 shrink-to-fit：短标题行会缩到半屏，
+     封面列随行宽漂移（最新 Tab 最明显）。显式通栏宽度与 --t/书库行一致。 */
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
   margin: 0 calc(var(--gutter) * -1);
   padding: 12px var(--gutter);
   background: transparent;
@@ -3191,6 +3194,34 @@ body.splash-active .tg-main {
 #screen-circle.is-active > *:first-child { margin-top: 0; }
 .tg-circle__body { padding: 0 0 16px; }
 .tg-topbar__brand .tg-topbar__name { font-size: 20px; font-weight: 600; }
+/* 站点真实总量 + 圈子封面条（灵异圈头像/封面/数量修复） */
+.fb-stats {
+  display: flex; align-items: center; gap: 14px; padding: 10px 16px 2px;
+  font-size: 12px; color: var(--fb-text-2); background: var(--fb-canvas);
+}
+.fb-stats b { color: var(--fb-text); font-size: 14px; font-weight: 700; margin-right: 2px; }
+.fb-circles {
+  display: flex; gap: 10px; overflow-x: auto; padding: 8px 16px 2px;
+  background: var(--fb-canvas); scrollbar-width: none;
+}
+.fb-circles::-webkit-scrollbar { display: none; }
+.fb-circle-chip {
+  flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 3px;
+  width: 60px; padding: 0; border: 0; background: transparent; color: var(--fb-text-2);
+  font-family: inherit; font-size: 11px; cursor: pointer;
+}
+.fb-circle-chip__pic {
+  width: 44px; height: 44px; border-radius: 9999px; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--fb-surface); border: 2px solid transparent;
+  font-size: 18px; font-weight: 700; font-style: normal; color: var(--fb-text);
+}
+.fb-circle-chip__pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.fb-circle-chip.is-active .fb-circle-chip__pic { border-color: var(--fb-blue); }
+.fb-circle-chip__name {
+  max-width: 60px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.fb-circle-chip small { font-size: 10px; color: var(--fb-text-2); }
 .fb-search {
   display: flex; align-items: center; gap: 8px;
   width: calc(100% - 32px); height: 36px; margin: 8px 16px; padding: 0 14px;
@@ -3218,7 +3249,9 @@ body.splash-active .tg-main {
   width: 40px; height: 40px; border-radius: 9999px; background: var(--fb-surface);
   display: flex; align-items: center; justify-content: center;
   font-size: 15px; font-weight: 700; color: var(--fb-text); flex: 0 0 auto;
+  overflow: hidden;
 }
+.fb-ava-img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .fb-meta { min-width: 0; }
 .fb-meta b { display: block; font-size: 14px; font-weight: 600; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fb-meta span { display: block; font-size: 12px; color: var(--fb-text-2); margin-top: 2px; }

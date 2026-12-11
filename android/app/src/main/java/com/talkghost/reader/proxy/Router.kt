@@ -780,6 +780,11 @@ class Router(
         val body = parseBody(req)
         val endpoint = body.optString("endpoint").trim()
         body.remove("endpoint")
+        // anonymous=true：本次显式不带登录令牌。实测站点 b2/v1 公开只读接口
+        // （getAllCircleData / getCurrentUserCircleData）在 token 失效时会回
+        // 403 jwt_auth_invalid_token，匿名 POST 却是 200；前端据此兜底重试。
+        val forceAnonymous = body.optBoolean("anonymous") == true
+        body.remove("anonymous")
         val validChars = endpoint.all { it.isLetterOrDigit() || it == '_' || it == '/' || it == '-' }
         if (endpoint.isEmpty() || !validChars) {
             return Response.json(obj {
@@ -791,7 +796,8 @@ class Router(
         }
         // 与 server.py 一致：只读接口允许匿名访问，其余接口必须持有会话。
         val entry = sessions.get(sid)
-        if (entry == null && endpoint !in ANON_ENDPOINTS) {
+        val token = if (forceAnonymous) "" else entry?.token.orEmpty()
+        if (token.isEmpty() && endpoint !in ANON_ENDPOINTS) {
             return Response.json(obj {
                 put("ok", false)
                 put("status", 401)
@@ -806,11 +812,11 @@ class Router(
         // 站点 b2/v1 接口必须 POST：GET 会被兜底成 404 HTML 页面，前端解析必然失败。
         // 匿名接口（getPostVote/getCommentList 等）同样走这条 POST 通道，仅跳过会话校验。
         val (status, res) = if (isWp) {
-            remote.requestRemote(path, JsonUtil.jsonObjectToMap(body), entry?.token ?: "")
+            remote.requestRemote(path, JsonUtil.jsonObjectToMap(body), token)
         } else {
-            remote.requestRemoteJson(path, body, entry?.token ?: "")
+            remote.requestRemoteJson(path, body, token)
         }
-        val out = normalizeCallResult(status, res, !entry?.token.isNullOrEmpty())
+        val out = normalizeCallResult(status, res, token.isNotEmpty(), endpoint)
         // 除登录失效外，HTTP 始终回 200，避免前端 request() 把业务失败误当成传输错误。
         return Response.json(out, if (!out.optBoolean("ok") && out.optString("reason") == "auth") 401 else 200)
     }
@@ -926,7 +932,7 @@ class Router(
         val path = body.optString("path").trim()
         val method = body.optString("method", "GET").trim().uppercase(Locale.US)
         val entry = sessions.get(sid)
-        // 分类是公开只读数据，未登录也能列出；其余 WP 通道仍需登录
+        // 分类与评论列表是公开只读数据，未登录也能读；其余 WP 通道仍需登录
         if (entry == null && !(method == "GET" && path in WP_PUBLIC_GET_PATHS)) {
             return Response.json(obj {
                 put("ok", false)
@@ -988,7 +994,12 @@ class Router(
      * 仅在失败时补充 message 与非空 reason。auth 响应不包含 data。
      * @param hasToken 本次请求是否真的带了登录令牌（用于收窄 auth 判定，见 [classifySiteError]）
      */
-    private fun normalizeCallResult(status: Int, res: Any?, hasToken: Boolean = true): JSONObject {
+    private fun normalizeCallResult(
+        status: Int,
+        res: Any?,
+        hasToken: Boolean = true,
+        endpoint: String = ""
+    ): JSONObject {
         val reason = classifySiteError(status, res, hasToken)
         if (reason == "auth") {
             return obj {
@@ -1005,7 +1016,19 @@ class Router(
                 (siteStatus is Number && (siteStatus.toDouble() == 0.0 || siteStatus.toDouble() == 200.0))
             if (!statusIsSuccess || isPythonTruthy(res.opt("errors"))) ok = false
         }
-        val data = if (res is JSONObject && res.has("data")) res.opt("data") else res
+        var data = if (res is JSONObject && res.has("data")) res.opt("data") else res
+        // 站点 getTopicList 实测返回 {"pages":50,"data":[11条]}；统一解包 data 后
+        // pages 丢失 → 前端 feed.pages 恒为 1 →「加载更多」消失，帖子数量抓不全。
+        // 只对该接口把 pages 包回 data（circle.js 同时兼容数组与 {pages,data}）。
+        if (ok && endpoint == "getTopicList" && res is JSONObject && res.has("data")) {
+            val rows = res.optJSONArray("data")
+            if (rows != null) {
+                data = obj {
+                    put("pages", res.optInt("pages", 1))
+                    put("data", rows)
+                }
+            }
+        }
         // 站点 IPvote 接口失败时直接返回裸 false / 0，不能当成业务失败之外的成功。
         // 否则前端点赞会「乐观成功」但站点没记上，用户体感就是点赞失效。
         // 空字符串是合法的空评论 HTML，不能算失败。
@@ -1650,6 +1673,9 @@ class Router(
         private val ANON_ENDPOINTS = setOf(
             "getPostVote", "getCommentList", "getNewComments", "getStreamList",
             "getAllCircleData", "getCircleTopCats", "getDataByTopicId",
+            // 匿名 POST 实测 200（circles:[]）：发帖页读「已加入圈子」不该被本地代理拦成 401，
+            // 否则 compose.js 会把它当会话过期并让用户误登出。
+            "getCurrentUserCircleData",
             "getTopicList", "getTopicCommentList",
         )
         private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
@@ -1674,8 +1700,12 @@ class Router(
          */
         private val AUTH_CODES = setOf("need_login", "not_logged_in", "login_required", "session_expired")
         private val WP_COMMENT_PATH_RE = Regex("^wp/v2/(comments(/[\\w-]+)?|categories)$")
-        /** 公开只读：未登录也要能列出文章分类，供发帖页「发故事」选择 */
-        private val WP_PUBLIC_GET_PATHS = setOf("wp/v2/categories")
+        /**
+         * 公开只读 WP GET：分类供发帖页「发故事」选择；评论是站点公开数据
+         * （匿名 curl 实测 200，post=130907 返回 18 条），也是 getCommentList HTML
+         * 解析失败时 social.js 的唯一兜底通道，匿名必须放行，否则评论区整块空白。
+         */
+        private val WP_PUBLIC_GET_PATHS = setOf("wp/v2/categories", "wp/v2/comments")
 
         /** 转生码本地缓存字段名（与前端无耦合）。 */
         private const val REBIRTH_PREFS = "tg_rebirth"

@@ -315,11 +315,15 @@
     return TG.api.wp({
       path: 'wp/v2/comments',
       method: 'GET',
-      body: { post: Number(id) || id, per_page: 20, page: page }
+      body: { post: Number(id) || id, per_page: COMMENT_PAGE_SIZE, page: page }
     }).then(function (env) {
       if (!env.ok || !Array.isArray(env.data)) return null;
       const list = env.data.map(fromWpComment).filter(Boolean);
-      return list.length ? { list: list, hasMore: list.length >= 10, total: null, error: '' } : null;
+      // 只有满页才可能有下一页；旧的 >=10 阈值会在 10~19 条评论时多拉一页，
+      // 站点每页返回同一批评论，去重后虽然没有重复但会误判「还有更多」。
+      return list.length
+        ? { list: list, hasMore: list.length >= COMMENT_PAGE_SIZE, total: null, error: '' }
+        : null;
     }).catch(function () {
       return null;
     });

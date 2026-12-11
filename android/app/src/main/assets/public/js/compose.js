@@ -169,7 +169,22 @@
     }).join('');
   }
 
-  /** 圈子列表 + 已加入集合并行拉取；任一失败都给重试，不塞硬编码兜底。 */
+  /**
+   * 公开只读圈子接口：站点对无效 Bearer 也回 403（实测 jwt_auth_invalid_token），
+   * 而匿名 POST 稳定 200。登录态过期但本地会话还在时，先原样请求，失败再匿名重试，
+   * 避免发帖页直接落成「圈子列表加载失败」红框。
+   * @param {string} endpoint
+   * @param {Object} params
+   */
+  function readCircleEndpoint(endpoint, params) {
+    return TG.api.call(endpoint, params).then(function (res) {
+      if (res && res.ok) return res;
+      const authish = !!res && (res.status === 401 || res.status === 403 || res.reason === 'auth');
+      return authish ? TG.api.call(endpoint, params, { anonymous: true }) : res;
+    });
+  }
+
+  /** 圈子列表 + 已加入集合并行拉取；任一失败才用上次缓存，不塞硬编码兜底。 */
   function loadCircles(force) {
     if (loading) return Promise.resolve(circles);
     const cached = TG.store.get(CIRCLE_CACHE_KEY, null);
@@ -183,8 +198,8 @@
     circlesError = false;
     renderChips();
     return Promise.all([
-      TG.api.call('getAllCircleData', { paged: 1 }),
-      TG.api.call('getCurrentUserCircleData', {})
+      readCircleEndpoint('getAllCircleData', { paged: 1 }),
+      readCircleEndpoint('getCurrentUserCircleData', {})
     ]).then(function (results) {
       loading = false;
       const allRes = results[0];
@@ -201,6 +216,10 @@
       }).filter(function (c) {
         return c.id > 0 && c.name && EXCLUDED_CIRCLE_IDS.indexOf(c.id) < 0;
       });
+      if (!circles.length && Array.isArray(cached) && cached.length) {
+        // 站点本次返回空名单不能抹掉已知圈子；缓存只作为展示兜底，发布仍需站点校验。
+        circles = cached;
+      }
       if (!circles.length) circlesError = true;
       if (selected && !circles.some(function (c) { return c.id === selected && c.joined; })) selected = 0;
       if (circles.length) {
@@ -214,8 +233,15 @@
       return circles;
     }).catch(function () {
       loading = false;
-      circlesError = true;
-      circles = [];
+      // 网络/代理异常时保留上次成功拿到的圈子，不把已加载的列表变成红框。
+      if (Array.isArray(cached) && cached.length) {
+        circles = cached;
+        circlesError = false;
+        if (selected && !circles.some(function (c) { return c.id === selected && c.joined; })) selected = 0;
+      } else {
+        circles = [];
+        circlesError = true;
+      }
       renderChips();
       return circles;
     });

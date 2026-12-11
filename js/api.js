@@ -25,6 +25,8 @@
     getTopicList: 1,
     getTopicCommentList: 1,
     getAllCircleData: 1,
+    // 匿名 POST 实测 200（circles:[]），未登录进发帖页不该把它当会话过期
+    getCurrentUserCircleData: 1,
     getCircleTopCats: 1,
     getDataByTopicId: 1,
     getPostVote: 1,
@@ -251,11 +253,16 @@
      * 站点接口透传（b2/v1）。
      * @param {string} endpoint
      * @param {Object} [params]
-     * @param {{timeout?:number, signal?:AbortSignal}} [opts]
+     * @param {{timeout?:number, signal?:AbortSignal, anonymous?:boolean}} [opts]
+     *   anonymous=true 时本地代理本次不附带登录令牌，用于站点公开只读接口在
+     *   token 过期后回 403 的兜底重试（实测 getAllCircleData / getCurrentUserCircleData
+     *   带无效 Bearer 会 403 jwt_auth_invalid_token，匿名 POST 却稳定 200）。
      */
     call: function (endpoint, params, opts) {
       const ep = String(endpoint || '');
+      const options = opts || {};
       const payload = Object.assign({ endpoint: ep }, params || {});
+      if (options.anonymous === true) payload.anonymous = true;
       // 浏览类读取接口返回 401 不广播 tg:auth-lost，避免误登出；
       // 写操作（点赞/评论/发帖/加圈）的 401 仍走会话过期逻辑。
       const noAuthBroadcast = Object.prototype.hasOwnProperty.call(READ_ONLY_ENDPOINTS, ep);
@@ -263,7 +270,7 @@
         method: 'POST',
         body: payload,
         noAuthBroadcast: noAuthBroadcast
-      }, opts || {})).then(normalizeCall);
+      }, options)).then(normalizeCall);
     },
     /** 会话探活：proxy 存活即 ok，是否登录看 data.ok；带上 30 天有效期的 expiresAt。 */
     status: function () {

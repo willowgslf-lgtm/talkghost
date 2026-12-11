@@ -57,6 +57,8 @@ ANON_ENDPOINTS = frozenset({
     "getTopicList",
     "getDataByTopicId",
     "getAllCircleData",
+    # 匿名 POST 实测 200，返回 {"circles":[]}；进发帖页不该被本地代理拦成 401
+    "getCurrentUserCircleData",
     "getCircleTopCats",
 })
 
@@ -80,7 +82,9 @@ _MODERATED_PAT = re.compile(r"审核|待审|敏感|禁止|频率|太快|间隔|�
 
 WP_COMMENT_PATH_RE = re.compile(r"^wp/v2/(comments(/[\w-]+)?|categories)$")
 # 文章分类是公开只读数据，未登录也能取；评论等写操作仍需登录
-WP_PUBLIC_GET_PATHS = frozenset({"wp/v2/categories"})
+# wp/v2/comments 是公开只读评论数据（curl 匿名 GET 200，post=130907 返回 18 条），
+# 也是 getCommentList HTML 解析失败时 social.js 的唯一兜底通道；匿名不能拦。
+WP_PUBLIC_GET_PATHS = frozenset({"wp/v2/categories", "wp/v2/comments"})
 DIAG_UPLOADS = 0  # 每进程最多 20 次日志上报（防滥用）
 
 UPDATE_DIR = BASE_DIR / "update"
@@ -469,7 +473,7 @@ def classify_site_error(status: int, payload: object, has_token: bool = True) ->
     return ""
 
 
-def normalize_call_result(status: int, payload: object, has_token: bool = True) -> dict:
+def normalize_call_result(status: int, payload: object, has_token: bool = True, endpoint: str = "") -> dict:
     """`/api/call` 响应归一：站点 b2/v1 正常时直接返回业务体，错误时返回 {code,message}。
 
     登录类错误统一成 401 + 「请先登录」；业务体原样放进 data（前端只关心 data）。
@@ -497,6 +501,12 @@ def normalize_call_result(status: int, payload: object, has_token: bool = True) 
         "status": int(status),
         "data": data,
     }
+    # 站点 getTopicList(实测 curl) 返回 {"pages":50, "data":[11条]}。
+    # 统一解包 data 后 pages 丢失 → 前端 feed.pages 恒为 1 →「加载更多」消失，
+    # 真机体感就是帖子数量没抓全（只能看到第一页）。只对该接口把 pages 包回 data，
+    # circle.js 同时兼容数组与 {pages,data} 两种形状，不影响其他透传接口。
+    if ok and endpoint == "getTopicList" and isinstance(body, dict) and isinstance(data, list):
+        out["data"] = {"pages": body.get("pages", 1), "data": data}
     if not ok:
         msg = ""
         if isinstance(body, dict):
@@ -1463,7 +1473,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/call":
-            token = self.token()
+            # anonymous=true：本次显式不带登录令牌。站点对公开只读接口在 token 失效时
+            # 会回 403 jwt_auth_invalid_token，匿名 POST 却是 200；前端据此做兜底重试。
+            force_anonymous = body.pop("anonymous", False) is True
+            token = "" if force_anonymous else (self.token() or "")
             endpoint = str(body.pop("endpoint", "")).strip()
             if not endpoint or not all(c.isalnum() or c in "_/-" for c in endpoint):
                 self.send_json({"ok": False, "status": 400, "message": "接口名不合法", "reason": "param"}, 400)
@@ -1475,7 +1488,7 @@ class Handler(BaseHTTPRequestHandler):
             status, res = request_remote("b2/v1/" + endpoint, body, token)
             # has_token：本次是否真的带了登录令牌。匿名请求被站点要求登录只是业务失败，
             # 判成 auth 会让前端广播 tg:auth-lost → 静默登出（与 Router.kt 同一套语义）。
-            out = normalize_call_result(status, res, bool(token))
+            out = normalize_call_result(status, res, bool(token), endpoint)
             self.send_json(out, 200 if out["ok"] else (401 if out.get("reason") == "auth" else 200))
             return
 
@@ -1483,7 +1496,7 @@ class Handler(BaseHTTPRequestHandler):
             wp_path = str(body.get("path", "") or "").strip()
             wp_method = str(body.get("method", "GET") or "GET").upper()
             token = self.token()
-            # 分类是公开只读接口，未登录也要能列出，供发帖页「发故事」选分类
+            # 分类供发帖页「发故事」选；评论列表是 social.js 的公开只读兜底通道
             if not token and not (wp_method == "GET" and wp_path in WP_PUBLIC_GET_PATHS):
                 self.send_json({"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}, 401)
                 return
