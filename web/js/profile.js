@@ -166,6 +166,12 @@
       '  background: var(--surface-2);',
       '  border-color: var(--line-strong);',
       '}',
+      // 站点 authorTags（如「黑客松」）用站点自带颜色，文字固定白色，
+      // 与用户主页 .b2zy-tag-pill 的观感一致。
+      '.tg-badge--tag {',
+      '  color: #FFFFFF;',
+      '  border-color: transparent;',
+      '}',
       '.tg-account__desc {',
       '  margin-top: var(--sp-1);',
       '  font-size: calc(12px * var(--ui-scale, 1));',
@@ -264,9 +270,15 @@
    * ========================================================================== */
 
   const PROFILE_KEY = 'profile';
+  /** 站点 authorTags（个人主页的特殊勋章），本地缓存键。 */
+  const TAGS_KEY = 'profile_special_tags';
   let profileFetching = null;
   /** 每次登录会话只回源同步一次身份资料，避免切 Tab 反复打接口。 */
   let profileSynced = false;
+  /** 特殊勋章（authorTags）及其拉取状态。 */
+  let specialTags = [];
+  let tagsFetching = null;
+  let tagsSynced = false;
 
   /**
    * 从站点 payload 中尽力提取用户资料对象。
@@ -305,6 +317,71 @@
       if (label && out.indexOf(label) < 0) out.push(label);
     });
     return out;
+  }
+
+  /**
+   * 站点个人主页的 authorTags 是独立于认证/等级的特殊勋章
+   * （真实账号实测：{key:'dati',name:'黑客松',color:'#030303',desc:'发现论坛较严重 BUG 并反馈'}）。
+   * 登录响应与 getUserInfo 都不下发该字段，只能从已存在的 /api/author/<user_code> 取。
+   * @param {*} value
+   * @returns {Array<{name:string,color:string,desc:string}>}
+   */
+  function normalizeTags(value) {
+    const list = Array.isArray(value)
+      ? value
+      : (value && typeof value === 'object' ? Object.keys(value).map(function (key) { return value[key]; }) : []);
+    const out = [];
+    list.forEach(function (item) {
+      let name = '';
+      let color = '';
+      let desc = '';
+      if (typeof item === 'string') name = item;
+      else if (item && typeof item === 'object') {
+        name = String(item.name || item.title || item.label || '');
+        color = String(item.color || '');
+        desc = String(item.desc || item.description || '');
+      }
+      name = name.trim();
+      if (!name || out.some(function (tag) { return tag.name === name; })) return;
+      // 站点颜色只允许 #RRGGBB / #RGB，杜绝把任意字符串拼进 style。
+      out.push({
+        name: name,
+        color: /^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/.test(color) ? color : '',
+        desc: desc
+      });
+    });
+    return out;
+  }
+
+  /** 从本地缓存恢复特殊勋章，离线也能先渲染已有值。 */
+  function restoreSpecialTags() {
+    if (specialTags.length) return;
+    specialTags = normalizeTags(TG.store.get(TAGS_KEY, []));
+  }
+
+  /**
+   * 回源用户主页身份接口，补齐 authorTags 特殊勋章。
+   * 该接口是站点公开数据、无需登录令牌；已同步或正在拉取时直接复用。
+   */
+  function fetchSpecialTags() {
+    const session = TG.state.get('session');
+    if (!session || !session.ok || !session.user) return Promise.resolve();
+    if (TG.state.get('demo')) return Promise.resolve();
+    if (tagsSynced || tagsFetching) return tagsFetching || Promise.resolve();
+    const code = String(session.user.user_code || session.user.code || session.user.id || '').trim();
+    if (!code) return Promise.resolve();
+    tagsFetching = TG.api.get('/api/author/' + encodeURIComponent(code)).then(function (env) {
+      tagsFetching = null;
+      if (!env || !env.ok || !env.data || !env.data.identity) return;
+      const identity = env.data.identity;
+      specialTags = normalizeTags(identity.tags);
+      TG.store.set(TAGS_KEY, specialTags);
+      tagsSynced = true;
+      update();
+    }).catch(function () {
+      tagsFetching = null;
+    });
+    return tagsFetching;
   }
 
   /**
@@ -399,6 +476,8 @@
    */
   function mergedProfile() {
     const p = sessionProfile();
+    restoreSpecialTags();
+    p.specialTags = specialTags.slice();
     const saved = TG.store.get(PROFILE_KEY, null);
     if (saved && typeof saved === 'object') {
       const fields = normalizeProfile(saved);
@@ -421,6 +500,10 @@
 
   function clearPersistedProfile() {
     TG.store.del(PROFILE_KEY);
+    TG.store.del(TAGS_KEY);
+    specialTags = [];
+    tagsSynced = false;
+    tagsFetching = null;
   }
 
   /**
@@ -447,6 +530,8 @@
     if (!session || !session.ok) return Promise.resolve();
     if (TG.state.get('demo')) return Promise.resolve();
     if (!TG.env.online() || !TG.env.proxyOk) return Promise.resolve();
+    // 任何资料刷新都顺带确保特殊勋章已同步（内部有去重）。
+    fetchSpecialTags();
     if (profileFetching) return profileFetching;
 
     profileFetching = TG.api.call('getUserInfo', {}).then(function (env) {
@@ -475,7 +560,11 @@
 
   /** 每次登录会话最多回源一次；字段齐全则直接用登录响应。 */
   function fetchProfileIfNeeded() {
-    if (profileSynced || profileComplete()) return;
+    if (profileSynced || profileComplete()) {
+      // 特殊勋章不在登录响应/getUserInfo 里，必须单独从用户主页身份接口取。
+      fetchSpecialTags();
+      return;
+    }
     fetchProfile();
   }
 
@@ -507,31 +596,41 @@
   }
 
   /**
-   * 徽章行：lv（等级）→ 认证 → 头衔 → b2zy 徽章。字段缺失自动跳过。
+   * 徽章行：lv（等级）→ 认证 → 头衔 → b2zy 徽章 → authorTags 特殊勋章。
+   * 字段缺失自动跳过；同名徽章只保留一枚，避免认证与个人徽章重复。
    * @param {Object} p 归一化资料
    * @returns {string}
    */
   function badgesHTML(p) {
     const parts = [];
+    const labels = [];
+    function addBadge(cls, label, attrs, title) {
+      const text = String(label == null ? '' : label).trim();
+      if (!text || labels.indexOf(text) >= 0) return;
+      labels.push(text);
+      parts.push('<span class="tg-badge ' + cls + '"' + (attrs || '') +
+        (title ? ' title="' + esc(title) + '"' : '') + '>' + esc(text) + '</span>');
+    }
     if (p.lv && p.lv.level !== null) {
       const n = Math.max(0, Math.min(17, p.lv.level));
       const label = (p.lv.name ? p.lv.name + ' ' : '') + 'lv' + n;
-      parts.push('<span class="tg-badge tg-badge--lv" data-level="' + n + '">' + esc(label) + '</span>');
+      addBadge('tg-badge--lv', label, ' data-level="' + n + '"', '');
     }
-    const vText = verifyText(p.verify);
-    if (vText) {
-      parts.push('<span class="tg-badge tg-badge--verify">' + esc(vText) + '</span>');
-    }
-    if (p.user_title) {
-      parts.push('<span class="tg-badge tg-badge--title">' + esc(p.user_title) + '</span>');
-    }
+    addBadge('tg-badge--verify', verifyText(p.verify), '', '');
+    addBadge('tg-badge--title', p.user_title, '', '');
     (p.b2zy_badges || []).forEach(function (b) {
       let label = '';
       if (typeof b === 'string') label = b;
       else if (b && typeof b === 'object') {
         label = String(b.name || b.title || b.label || b.text || '');
       }
-      if (label) parts.push('<span class="tg-badge tg-badge--b2zy">' + esc(label) + '</span>');
+      addBadge('tg-badge--b2zy', label, '', '');
+    });
+    // 个人主页 authorTags：站点给颜色与悬浮说明，都是真实数据，不自造文案。
+    (p.specialTags || []).forEach(function (tag) {
+      if (!tag || !tag.name) return;
+      addBadge('tg-badge--tag', tag.name,
+        tag.color ? ' style="background:' + tag.color + '"' : '', tag.desc || '');
     });
     if (!parts.length) return '';
     return parts.join('');

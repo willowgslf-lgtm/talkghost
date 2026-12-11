@@ -58,6 +58,10 @@ class CompositeTtsEngine(context: Context) : TtsEngine {
                 "localModel=${TtsModelDownloader.isReady(appContext)}",
         )
         if (tier == DeviceTier.LOW) cloud.warmUpAsync()
+        // 首次启动即尝试拉取 13.4MB 离线语音包（内部只在 Wi-Fi 下真正下载，已就绪/无 Wi-Fi 直接跳过）。
+        // 之前只有「重新探测音色」按钮才会触发，而离线音色在模型落地前不出现在列表里，
+        // 用户永远找不到入口，形成「离线音色不可用」的死循环。
+        ensureLocalModelAsync(allowCellular = false)
     }
 
     /** 本地链路是否值得尝试：模型已下载 + 内存闸门通过 + 未熔断。 */
@@ -99,10 +103,13 @@ class CompositeTtsEngine(context: Context) : TtsEngine {
         }, "tg-tts-cloud-health").apply { isDaemon = true }.start()
     }
 
-    /** 「重新探测音色」同步刷新云端音色目录；顺带重试一次离线模型下载。 */
+    /**
+     * 「重新探测音色」同步刷新云端音色目录；顺带重试一次离线模型下载。
+     * 该入口只由用户主动点击触发，视为同意为离线音色消耗一次移动流量（13.4MB）。
+     */
     fun refreshVoicesSync() {
         cloud.fetchVoices(force = true)
-        ensureLocalModelAsync(allowCellular = false)
+        ensureLocalModelAsync(allowCellular = true)
     }
 
     /** 主进程从不加载模型；仅 :tts 进程持有 native 引擎。 */

@@ -1519,7 +1519,11 @@ class Router(
         }
         val body = parseBody(req)
         val url = body.optString("url").trim()
-        val provider = body.optString("provider", "edge").trim().ifEmpty { "edge" }
+        // 旧版缓存前端可能 POST 不带 provider；此时必须保留当前 provider（随包 mimo），
+        // 绝不能默认成 edge 覆盖 CI 注入的 mimo 直连配置。
+        val currentProvider = (engine.cloudSnapshot()["provider"] as? String).orEmpty()
+            .ifEmpty { "edge" }
+        val provider = body.optString("provider", currentProvider).trim().ifEmpty { currentProvider }
         val mimoMode = provider.equals("mimo", ignoreCase = true)
         // mimo 走 App 本地直连小米，不需要网关 url；edge 模式仍强制 http(s)。
         if (!mimoMode && !url.startsWith("https://") && !url.startsWith("http://")) {

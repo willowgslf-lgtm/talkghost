@@ -1,11 +1,12 @@
 {
-  "version": "3.1.5",
-  "versionCode": 30105,
+  "version": "3.1.6",
+  "versionCode": 30106,
   "releasedAt": "2026-12-10",
   "size": 0,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
+    "3.1.6：修复TTS云端/离线均不可用(旧配置污染+模型下载死循环)、补特殊勋章黑客松",
     "3.1.5：勋章修复、小米MiMo直连朗读、封面补全、灵异圈翻页、搜索修复",
     "3.1.4：朗读多音色(小米MiMo+edge-tts)与离线兜底、封面/身份修复、故障日志上报",
     "3.1.3：作者主页显示昵称/认证/称号/等级、诊断日志页白底黑字、书库封面、发帖圈子红框(登录态字典解析)",
@@ -24,9 +25,8 @@
     "3.0.9 修复版：我的页布局/转生码/作者头像/音色与点赞评论",
     "3.0.9 修复：我的页设置行分隔线通栏等宽，版本号与 APK 一致显示 3.0.8",
     "3.0.9 修复：转生码改从站点用户主页 /users/<slug> 真实解析，支持 user_nicename 推导主页与多级回退",
-    "3.0.9 修复：文章作者头像/相关故事封面从详情页真实字段回填，懒加载图片先取 data-src 再降级",
-    "3.0.9 修复：点赞/评论不再把站点裸 false 误判为成功，comment_error 不再误判为登录失效"
+    "3.0.9 修复：文章作者头像/相关故事封面从详情页真实字段回填，懒加载图片先取 data-src 再降级"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.1.5.bin",
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.1.6.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json"
 }

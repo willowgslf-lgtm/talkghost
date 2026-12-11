@@ -20,6 +20,14 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+/** SharedPreferences 的最小读接口，供 [CloudTtsClient.resolveConfig] 在 JVM 单测中注入。 */
+internal interface CloudConfigStore {
+    fun contains(key: String): Boolean
+    fun getString(key: String, defaultValue: String): String
+    fun getBoolean(key: String, defaultValue: Boolean): Boolean
+    fun getInt(key: String, defaultValue: Int): Int
+}
+
 /**
  * 云端 TTS 客户端（三层保障的第二层），支持两种 provider：
  *
@@ -83,6 +91,13 @@ class CloudTtsClient(private val context: Context) {
         private const val KEY_ENABLED = "enabled"
         private const val KEY_PROVIDER = "provider"
         private const val KEY_MIMO_API_KEY = "mimoApiKey"
+        /**
+         * 运行时配置版本号。v3.1.4 及更早的 SharedPreferences 没有这个字段，
+         * 即使里面写了 provider=edge 也代表旧用户历史数据，绝不能压住随包下发的 mimo 配置。
+         * 只有 v3.1.5+ 通过 /api/tts/cloud/config 写入的配置才带这个版本戳。
+         */
+        private const val KEY_CONFIG_VERSION = "configVersion"
+        private const val CONFIG_VERSION = 2
 
         /**
          * 小米 MiMo 9 个音色，id 与网关 MIMO_VOICES 一致（mimo: 前缀用于路由分流）。
@@ -99,6 +114,64 @@ class CloudTtsClient(private val context: Context) {
             TtsVoice("mimo:Milo", "MiMo · Milo", "男", listOf("小米", "MiMo", "男声", "英文")),
             TtsVoice("mimo:Dean", "MiMo · Dean", "男", listOf("小米", "MiMo", "男声", "英文")),
         )
+
+        /**
+         * 纯内存配置解析：真实 Kotlin 业务逻辑，仅把 assets / SharedPreferences 抽象成接口，
+         * 便于 JVM 单测直接验证「随包 mimo 配置不被旧版 edge 数据污染」。
+         */
+        internal fun resolveConfig(assetsJson: String, store: CloudConfigStore?): Config {
+            var enabled = false
+            var url = ""
+            var apiKey = ""
+            var provider = PROVIDER_EDGE
+            var mimoApiKey = ""
+            var mimoEndpoint = MIMO_ENDPOINT_DEFAULT
+            var mimoModel = MIMO_MODEL_DEFAULT
+            try {
+                if (assetsJson.isNotBlank()) {
+                    val json = JSONObject(assetsJson)
+                    enabled = json.optBoolean("enabled", false)
+                    url = json.optString("url", "")
+                    apiKey = json.optString("apiKey", "")
+                    provider = json.optString("provider", PROVIDER_EDGE).ifEmpty { PROVIDER_EDGE }
+                    mimoApiKey = json.optString("mimoApiKey", "")
+                    mimoEndpoint = json.optString("mimoEndpoint", MIMO_ENDPOINT_DEFAULT)
+                        .ifEmpty { MIMO_ENDPOINT_DEFAULT }
+                    mimoModel = json.optString("mimoModel", MIMO_MODEL_DEFAULT)
+                        .ifEmpty { MIMO_MODEL_DEFAULT }
+                }
+            } catch (_: Throwable) {
+                // 配置文件缺失/损坏：保持默认关闭，安全降级
+            }
+
+            if (store != null) {
+                val storedVersion = store.getInt(KEY_CONFIG_VERSION, 0)
+                val bundledMimoReady = mimoApiKey.isNotBlank()
+                // 关键修复：v3.1.4 旧数据即使带 provider=edge 也不能覆盖 CI 注入的 mimo 配置。
+                // 仅当带 v3.1.5+ 版本戳，或随包根本没有可用 mimo Key 时，才允许运行时配置覆盖。
+                if (storedVersion >= CONFIG_VERSION || !bundledMimoReady) {
+                    if (store.contains(KEY_PROVIDER)) {
+                        if (store.contains(KEY_URL)) url = store.getString(KEY_URL, "")
+                        if (store.contains(KEY_API_KEY)) apiKey = store.getString(KEY_API_KEY, "")
+                        if (store.contains(KEY_ENABLED)) enabled = store.getBoolean(KEY_ENABLED, enabled)
+                        provider = store.getString(KEY_PROVIDER, provider)
+                        if (store.contains(KEY_MIMO_API_KEY)) {
+                            mimoApiKey = store.getString(KEY_MIMO_API_KEY, "")
+                        }
+                    }
+                }
+            }
+            val mode = if (provider.equals(PROVIDER_MIMO, ignoreCase = true)) PROVIDER_MIMO else PROVIDER_EDGE
+            return Config(
+                enabled,
+                url.trim().trimEnd('/'),
+                apiKey.trim(),
+                mode,
+                mimoApiKey.trim(),
+                mimoEndpoint.trim(),
+                mimoModel.trim(),
+            )
+        }
     }
 
     /** 云端配置快照。mimo 模式下 url/apiKey 可为空，mimoApiKey 必须非空。 */
@@ -205,6 +278,7 @@ class CloudTtsClient(private val context: Context) {
             .putBoolean(KEY_ENABLED, enabled)
             .putString(KEY_PROVIDER, mode)
             .putString(KEY_MIMO_API_KEY, mimoApiKey.trim())
+            .putInt(KEY_CONFIG_VERSION, CONFIG_VERSION)
             .apply()
         config = Config(enabled, normalized, apiKey.trim(), mode, mimoApiKey.trim())
         resetFailures()
@@ -555,46 +629,21 @@ class CloudTtsClient(private val context: Context) {
         degradedUntil = 0L
     }
 
-    /** 读取 assets 默认值，再用 SharedPreferences 覆盖（运行时配置优先）。 */
+    /** 读取 assets 默认值，再用「带版本戳的运行时配置」覆盖。 */
     private fun loadConfig(context: Context): Config {
-        var enabled = false
-        var url = ""
-        var apiKey = ""
-        var provider = PROVIDER_EDGE
-        var mimoApiKey = ""
-        var mimoEndpoint = MIMO_ENDPOINT_DEFAULT
-        var mimoModel = MIMO_MODEL_DEFAULT
-        try {
-            val json = JSONObject(context.assets.open("tts-cloud.json").bufferedReader(Charsets.UTF_8).readText())
-            enabled = json.optBoolean("enabled", false)
-            url = json.optString("url", "")
-            apiKey = json.optString("apiKey", "")
-            provider = json.optString("provider", PROVIDER_EDGE).ifEmpty { PROVIDER_EDGE }
-            mimoApiKey = json.optString("mimoApiKey", "")
-            mimoEndpoint = json.optString("mimoEndpoint", MIMO_ENDPOINT_DEFAULT).ifEmpty { MIMO_ENDPOINT_DEFAULT }
-            mimoModel = json.optString("mimoModel", MIMO_MODEL_DEFAULT).ifEmpty { MIMO_MODEL_DEFAULT }
+        val assetsJson = try {
+            context.assets.open("tts-cloud.json").bufferedReader(Charsets.UTF_8).readText()
         } catch (_: Throwable) {
-            // 配置文件缺失：云端通道默认关闭，安全降级
+            ""
         }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        // 只有「新版配置」（含 provider 字段）才能覆盖 assets；否则忽略旧版 edge 残留配置，
-        // 确保用户装上新包后 assets 里的 mimo 直连配置一定生效（旧的 enabled=false 不能再压住它）。
-        if (prefs.contains(KEY_PROVIDER)) {
-            if (prefs.contains(KEY_URL)) url = prefs.getString(KEY_URL, "") ?: ""
-            if (prefs.contains(KEY_API_KEY)) apiKey = prefs.getString(KEY_API_KEY, "") ?: ""
-            if (prefs.contains(KEY_ENABLED)) enabled = prefs.getBoolean(KEY_ENABLED, enabled)
-            provider = prefs.getString(KEY_PROVIDER, provider) ?: provider
-            if (prefs.contains(KEY_MIMO_API_KEY)) mimoApiKey = prefs.getString(KEY_MIMO_API_KEY, "") ?: ""
-        }
-        val mode = if (provider.equals(PROVIDER_MIMO, ignoreCase = true)) PROVIDER_MIMO else PROVIDER_EDGE
-        return Config(
-            enabled,
-            url.trim().trimEnd('/'),
-            apiKey.trim(),
-            mode,
-            mimoApiKey.trim(),
-            mimoEndpoint,
-            mimoModel,
-        )
+        return resolveConfig(assetsJson, object : CloudConfigStore {
+            override fun contains(key: String): Boolean = prefs.contains(key)
+            override fun getString(key: String, defaultValue: String): String =
+                prefs.getString(key, defaultValue) ?: defaultValue
+            override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+                prefs.getBoolean(key, defaultValue)
+            override fun getInt(key: String, defaultValue: Int): Int = prefs.getInt(key, defaultValue)
+        })
     }
 }
