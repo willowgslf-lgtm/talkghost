@@ -181,6 +181,7 @@ class Router(
                 req.path == "/api/app/download" -> handleAppDownload()
                 req.path == "/api/app/save-apk" -> handleSaveApk()
                 req.path == "/api/app/install" -> handleInstall()
+                req.path == "/api/image" -> handleImage(req.query)
                 ARTICLE_RE.matches(req.path) -> handleArticle(ARTICLE_RE.matchEntire(req.path)!!.groupValues[1])
                 AUTHOR_RE.matches(req.path) -> handleAuthor(AUTHOR_RE.matchEntire(req.path)!!.groupValues[1])
                 req.path.startsWith("/api/") -> Response.errorJson("不支持的 GET 接口", 404)
@@ -683,7 +684,11 @@ class Router(
             if (colon >= 0) {
                 val end = html.indexOf("\"authorTags\"", colon + 1)
                 val segment = html.substring(colon + 1, if (end > colon) end else minOf(colon + 2000, html.length))
-                val name = AUTHOR_JSON_NAME_RE.find(segment)?.groupValues?.get(1) ?: ""
+                // 站点 HTML 内联 JSON 用 \uXXXX 存中文（真机实测 authorBadges /
+                // authorTags 都是转义串），必须与 server.py 的 JSONDecoder 一样解码，
+                // 否则前端拿到字面 `\u7ad9\u957f` 而非「站长」。
+                val name = AUTHOR_JSON_NAME_RE.find(segment)?.groupValues?.get(1)
+                    ?.let { JsonUtil.decodeJsonStringLiteral(it) } ?: ""
                 if (name.isNotEmpty()) out.put("badgeName", name)
             }
         }
@@ -694,7 +699,10 @@ class Router(
             if (colon >= 0) {
                 val end = html.indexOf("\"badgeText\"", colon + 1)
                 val segment = html.substring(colon + 1, if (end > colon) end else minOf(colon + 2000, html.length))
-                val tags = AUTHOR_JSON_NAME_RE.findAll(segment).map { it.groupValues[1] }.toList()
+                val tags = AUTHOR_JSON_NAME_RE.findAll(segment)
+                    .map { JsonUtil.decodeJsonStringLiteral(it.groupValues[1]) }
+                    .filter { it.isNotEmpty() }
+                    .toList()
                 if (tags.isNotEmpty()) out.put("tags", JSONArray(tags))
             }
         }
@@ -713,6 +721,37 @@ class Router(
             }
         }
         return out
+    }
+
+    /**
+     * 封面图回源代理：Webview 直连 CDN 失败时的最后兜底。
+     *
+     * 只允许站点图片域名 + https，避免把本地代理变成开放转发器；返回同一真实 URL
+     * 的字节，前端不做任何假图替换。命中后由浏览器缓存一天，后续切 Tab 不再回源。
+     */
+    private fun handleImage(query: String): Response {
+        val raw = parseQuery(query)["url"]?.firstOrNull().orEmpty()
+        if (raw.isEmpty()) return Response.errorJson("缺少图片地址", 400)
+        val url = try { URL(raw) } catch (_: Exception) { return Response.errorJson("图片地址无效", 400) }
+        val host = url.host.lowercase(Locale.US)
+        val allowed = url.protocol.equals("https", ignoreCase = true) &&
+            (host == "cdn.talkghost.com" || host.endsWith(".talkghost.com") ||
+                host == "thirdqq.qlogo.cn" || host == "q.qlogo.cn")
+        if (!allowed) return Response.errorJson("图片域名不允许", 403)
+        val (status, bytes) = remote.requestBinary(url.toString(), null, null)
+        if (status !in 200..299 || bytes.isEmpty()) return Response.errorJson("图片回源失败", 502)
+        val path = url.path.lowercase(Locale.US)
+        val mime = when {
+            path.endsWith(".webp") -> "image/webp"
+            path.endsWith(".png") -> "image/png"
+            path.endsWith(".gif") -> "image/gif"
+            path.endsWith(".avif") -> "image/avif"
+            else -> "image/jpeg"
+        }
+        return Response(200, mutableListOf(
+            "Content-Type" to mime,
+            "Cache-Control" to "public, max-age=86400",
+        ), bytes)
     }
 
     // ---------- POST routes ----------
@@ -734,19 +773,29 @@ class Router(
         if (status == 200 && token.isNotEmpty()) {
             val jr = res as JSONObject
             val sid = sessions.newSid()
+            // 站点 jwt-auth/v1/token 的真实返回（2026-12-11 实测）字段是
+            // id / name / avatar / cover / desc / user_title / verify / b2zy_badges / lv，
+            // 并没有 user_id / user_display_name / user_nicename。旧代码因此把 id 置空、
+            // name 回退成登录输入的邮箱 —— 用户看到的「我的页显示 uid/账号」真因。
+            val directName = jr.optString("name").ifEmpty { jr.optString("user_display_name") }
+                .ifEmpty { jr.optString("display_name") }.ifEmpty { jr.optString("nickname") }
+                .ifEmpty { username }
+            val directId = jr.optString("id").ifEmpty { jr.optString("user_id") }
+                .ifEmpty { jr.optString("user_nicename") }
             val user = obj {
-                put("id", jr.optString("user_id").ifEmpty { jr.optString("user_nicename") })
-                put("name", jr.optString("user_display_name").ifEmpty { username })
+                put("id", directId)
+                put("name", directName)
                 put("email", jr.optString("user_email"))
-                put("avatar", "")
-                // 用户资料展示字段（与 server.py /api/login 对齐，缺失时给空值）
-                put("cover", "")
-                put("signature", "")
-                put("desc", "")
-                put("user_title", "")
-                put("verify", JSONObject.NULL)
-                put("b2zy_badges", JSONArray())
-                put("lv", JSONObject.NULL)
+                put("user_code", jr.optString("user_code"))
+                put("avatar", jr.optString("avatar").ifEmpty { jr.optString("avatar_webp") })
+                // 登录响应本身已带齐资料，直接落进会话，慢网络下也不空白
+                put("cover", jr.optString("cover").ifEmpty { jr.optString("cover_webp") })
+                put("signature", jr.optString("signature"))
+                put("desc", jr.optString("desc"))
+                put("user_title", jr.optString("user_title"))
+                put("verify", if (jr.has("verify")) jr.opt("verify") else JSONObject.NULL)
+                put("b2zy_badges", JsonUtil.badgeNames(jr.opt("b2zy_badges")))
+                put("lv", if (jr.has("lv")) jr.opt("lv") else JSONObject.NULL)
             }
             // 登录成功后拉取用户资料以同步头像与资料字段（失败不影响登录）
             val (_, info) = remote.requestRemoteJson("b2/v1/getUserInfo", JSONObject(), token)
@@ -754,18 +803,30 @@ class Router(
                 val data = info.opt("data")
                 val avatar = JsonUtil.findAvatar(info).ifEmpty { JsonUtil.findAvatar(data) }
                 if (avatar.isNotEmpty()) user.put("avatar", avatar)
-                val ud = (data as? JSONObject)?.optJSONObject("user_data")
+                // 真机 getUserInfo 的 user_data 在顶层（不是 data.user_data），两种都兼容。
+                val ud = info.optJSONObject("user_data") ?: (data as? JSONObject)?.optJSONObject("user_data")
                 if (ud != null) {
-                    val name = ud.optString("display_name")
+                    val name = ud.optString("name")
+                        .ifEmpty { ud.optString("display_name") }
                         .ifEmpty { ud.optString("nickname") }
                         .ifEmpty { ud.optString("user_nicename") }
                     if (name.isNotEmpty()) user.put("name", name)
                     val email = ud.optString("user_email")
                     if (email.isNotEmpty()) user.put("email", email)
+                    if (ud.optString("user_code").isNotEmpty()) {
+                        user.put("user_code", ud.optString("user_code"))
+                    }
                 }
                 // 同步背景图/简介/头衔/认证状态/徽章/等级（对齐 server.py _pick_profile_fields：
                 // data 与 data.user_data 合并探测，字符串缺失给空串，verify/lv 原样透传，徽章非数组给空数组）
-                pickProfileFields(info).forEach { (k, v) -> user.put(k, v) }
+                // 只覆盖「确实取到」的字段：登录响应本身已有 cover/desc/lv 等真值时，
+                // 不能被 getUserInfo 的空串 / 空数组 / null 抹掉（真机响应字段分布不一）。
+                pickProfileFields(info).forEach { (k, v) ->
+                    if (v is String && v.isEmpty()) return@forEach
+                    if (v is JSONArray && v.length() == 0) return@forEach
+                    if (v === JSONObject.NULL) return@forEach
+                    user.put(k, v)
+                }
             }
             val now = System.currentTimeMillis() / 1000
             sessions.put(sid, Sessions.Entry(token, user, now))
@@ -799,7 +860,8 @@ class Router(
         if (dataObj != null) {
             for (k in dataObj.keys()) merged.put(k, dataObj.opt(k))
         }
-        val ud = dataObj?.optJSONObject("user_data")
+        // 真机响应是顶层 user_data；旧实现只认 data.user_data，导致资料字段全空。
+        val ud = info.optJSONObject("user_data") ?: dataObj?.optJSONObject("user_data")
         if (ud != null) {
             for (k in ud.keys()) merged.put(k, ud.opt(k))
         }
@@ -827,7 +889,8 @@ class Router(
         var badgesVal: Any = JSONArray()
         for (key in PROFILE_BADGE_KEYS) {
             val v = merged.opt(key)
-            if (v is JSONArray && v.length() > 0) { badgesVal = v; break }
+            val names = JsonUtil.badgeNames(v)
+            if (names.length() > 0) { badgesVal = names; break }
         }
         out["b2zy_badges"] = badgesVal
         // 等级：多候选键
@@ -1339,6 +1402,9 @@ class Router(
         if (engine is CompositeTtsEngine) {
             // 本地可用只投递 :tts 预加载；本地不可用则只发一次云端 health 探测。
             engine.preload()
+            // 3.1.4：「重新探测音色」必须在响应前同步刷新音色目录，
+            // 这样紧接着的 /api/tts/status 就能返回网关最新的 20+ 音色。
+            engine.refreshVoicesSync()
         } else if (engine != null && engine.isReady()) {
             engine.preload()
         }
@@ -1353,10 +1419,14 @@ class Router(
     private fun handleTts(req: Request): Response {
         val engine = ttsEngine
         if (engine == null) return ttsAllEnginesFailed()
-        if (engine is CompositeTtsEngine &&
-            engine.statusFields()["cloudConfigured"] != true
-        ) {
-            return ttsError(503, "tts_not_configured", "云端 TTS 未配置，请检查 tts-cloud.json")
+        if (engine is CompositeTtsEngine) {
+            val fields = engine.statusFields()
+            val cloudConfigured = fields["cloudConfigured"] == true
+            val localReady = fields["localAvailable"] == true
+            // 3.1.4：云端未配置但离线模型已就绪时仍可朗读，不再一发 503。
+            if (!cloudConfigured && !localReady) {
+                return ttsError(503, "tts_not_configured", "云端 TTS 未配置且离线语音包未就绪")
+            }
         }
         if (!engine.isReady()) {
             // 引擎还没就绪（模型在加载 / 健康探测未回）≠ 所有引擎确证不可用：
@@ -1472,38 +1542,41 @@ class Router(
             })
         }
 
-        // 3.0.9：原生侧只剩云端引擎。未配置时明确报错，绝不返回假音色。
+        // 3.1.4：云端 /voices 动态音色 + 本地离线音色；两层都不可用才明确报错。
         if (engine is CompositeTtsEngine) {
             val fields = engine.statusFields()
             val cloudConfigured = fields["cloudConfigured"] == true
             val cloudAvailable = fields["cloudAvailable"] == true
+            val localAvailable = fields["localAvailable"] == true
             val base = obj {
                 put("engine", "none")
                 put("tier", fields["tier"] ?: "unknown")
                 put("cloudAvailable", cloudAvailable)
                 put("cloudConfigured", cloudConfigured)
-                put("cloudOnly", true)
-                put("localAvailable", false)
-                put("modelState", fields["modelState"] ?: "removed")
-                put("localError", fields["localError"] ?: "offline_engine_removed")
+                put("cloudOnly", false)
+                put("localAvailable", localAvailable)
+                put("modelState", fields["modelState"] ?: "absent")
+                put("localError", fields["localError"] ?: "model_not_ready")
                 put("ttsCloud", JSONObject(engine.cloudSnapshot()))
                 put("voices", JSONArray())
             }
-            if (!cloudConfigured) {
+            if (!cloudConfigured && !localAvailable) {
                 base.put("ok", false)
                 base.put("reason", "tts_not_configured")
-                base.put("message", "云端 TTS 未配置：请在 tts-cloud.json 填入可用的云端服务地址（必要时含 apiKey）后重装 App")
+                base.put("message", "云端 TTS 未配置且离线语音包未就绪（联网后会自动下载离线音色）")
                 return Response.json(base)
             }
-            if (!cloudAvailable || !engine.isReady()) {
+            if ((!cloudAvailable && !localAvailable) || !engine.isReady()) {
                 base.put("ok", false)
                 base.put("reason", if (fields["lastFailureReason"] == "tts_all_engines_failed")
                     "tts_all_engines_failed" else "tts_unavailable")
-                base.put("message", "云端语音服务暂不可用，请检查网络与 tts-cloud.json 配置")
+                base.put("message", "语音服务暂不可用：云端未就绪且离线模型尚未下载完成")
                 return Response.json(base)
             }
             val voices = JSONArray()
-            for (v in TTS_VOICES) {
+            // 云端已就绪才回退到内置音色表；纯离线模式只展示真实的本地音色。
+            val list = engine.voices().ifEmpty { if (cloudAvailable) TTS_VOICES else emptyList() }
+            for (v in list) {
                 voices.put(obj {
                     put("id", v.id)
                     put("name", v.name)
@@ -1514,7 +1587,7 @@ class Router(
             base.put("ok", true)
             base.put("version", 1)
             base.put("maxChars", TTS_MAX_CHARS)
-            base.put("engine", "cloud")
+            base.put("engine", if (cloudAvailable) "cloud" else "local")
             base.put("cached", synchronized(ttsCache) { ttsCache.size })
             base.put("voices", voices)
             return Response.json(base)

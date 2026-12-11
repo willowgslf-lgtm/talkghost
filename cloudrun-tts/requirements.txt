@@ -1,14 +1,4 @@
-# 2.0.x is REQUIRED, not a preference. 1.10.x ships a piper-phonemize lexicon
-# reader that only accepts single-character symbols and calls exit(-1) on the
-# first multi-character phoneme. tokens.txt of zh_CN-xiao_ya-medium contains
-# `zh` / `ch` / `sh` (line 18 is exactly `zh 18`), so 1.10.45 killed the whole
-# process while constructing the engine -- surfaced by the platform as
-# "Back-off restarting failed container" with no Python traceback, which is why
-# /health looked stuck at ready:false and model_error stayed null.
-# Verified locally: 1.10.45 -> "ReadTokens:81 Error when reading tokens at Line
-# zh 18. size: 2"; 2.0.3 -> config.validate() True, generate() returns audio.
-sherpa-onnx==2.0.3
-numpy==1.26.4
+# edge-tts gateway — pure Python, no native wheels, no model download.
+edge-tts==7.4.2
 Flask==3.0.3
 uvicorn==0.30.6
-requests==2.32.3

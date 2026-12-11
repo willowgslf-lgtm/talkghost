@@ -42,6 +42,57 @@ object JsonUtil {
         return JSONObject().put("raw", if (raw.length > 200000) raw.substring(0, 200000) else raw)
     }
 
+    /**
+     * 解码 HTML 内联 JSON 里按正则取出的字符串字面量。
+     *
+     * 站点把中文写成 `\\u4e2d\\u56fd` 这样的转义序列（见用户页 cfg.authorBadges /
+     * authorTags），正则取到的是带反斜杠的原文；server.py 用 json.JSONDecoder().raw_decode
+     * 会自然解码成中文，原生侧若不解码就会把 `\\u7ad9\\u957f` 当字面文本下发给前端，
+     * 作者页 tag / 认证名因此显示成乱码或看起来「没同步」。
+     *
+     * 借 JSONObject 的 JSON 解析器完成解码：把原文重新包成合法 JSON 字符串再取出，
+     * 避免手写 unicode / 转义状态机。无转义时原样返回，解析失败也原样返回（不误伤数据）。
+     */
+    fun decodeJsonStringLiteral(raw: String): String {
+        if (!raw.contains('\\')) return raw
+        return try {
+            JSONObject("{\"v\":\"$raw\"}").optString("v")
+        } catch (_: Exception) {
+            raw
+        }
+    }
+
+    /**
+     * 徽章归一化：站点 b2zy_badges 真源是对象（{personal:{name,display,...}}），
+     * 旧代码只认数组 → "我的"页徽章永远为空。统一转成前端 normalizeProfile 认识的
+     * 字符串数组，取 name → display → title；数组元素照原样兼容。
+     */
+    fun badgeNames(value: Any?): JSONArray {
+        val out = JSONArray()
+        when (value) {
+            is JSONArray -> {
+                for (i in 0 until value.length()) {
+                    val v = value.opt(i)
+                    val s = when (v) {
+                        is JSONObject -> v.optString("name").ifEmpty { v.optString("display") }
+                            .ifEmpty { v.optString("title") }
+                        else -> v?.toString().orEmpty()
+                    }.trim()
+                    if (s.isNotEmpty()) out.put(s)
+                }
+            }
+            is JSONObject -> {
+                for (k in value.keys()) {
+                    val v = value.optJSONObject(k) ?: continue
+                    val s = v.optString("name").ifEmpty { v.optString("display") }
+                        .ifEmpty { v.optString("title") }.trim()
+                    if (s.isNotEmpty()) out.put(s)
+                }
+            }
+        }
+        return out
+    }
+
     private fun looksLikeUrl(v: Any?): Boolean {
         if (v !is String) return false
         val s = v.trim()

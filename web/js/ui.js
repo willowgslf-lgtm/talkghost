@@ -40,6 +40,26 @@
       target.src = lazySrc;
       return;
     }
+    // 列表封面：真机 WebView 冷启动时网络栈尚未就绪、或 CDN 首次握手抖动，
+    // 首个图片请求可能瞬时失败。旧实现一次 error 就把 <img> 永久替换成首字占位，
+    // 用户看到的就是「封面框里没有图」。这里改为先重试真实 URL，再走本地代理回源，
+    // 最后才降级为占位 —— 全程只使用 articles.js 里的真实 CDN 地址，不用假图。
+    const coverSrc = target.getAttribute('data-cover-src');
+    if (coverSrc) {
+      const retry = Number(target.getAttribute('data-tg-retry') || '0');
+      if (retry < 2) {
+        target.setAttribute('data-tg-retry', String(retry + 1));
+        // 第一次重试用原 URL（可命中 CDN 缓存）；第二次加时间戳绕开 WebView 的失败缓存。
+        target.src = retry === 0 ? coverSrc : coverSrc + (coverSrc.indexOf('?') >= 0 ? '&' : '?') + 'tgretry=' + Date.now();
+        return;
+      }
+      // 直连 CDN 仍失败（设备网络策略 / DNS 拦截）：由本地代理回源同一真实 URL。
+      const proxySrc = '/api/image?url=' + encodeURIComponent(coverSrc);
+      if (target.getAttribute('src') !== proxySrc) {
+        target.src = proxySrc;
+        return;
+      }
+    }
     const span = document.createElement('span');
     span.className = host.classList.contains('tg-avatar') ? 'tg-avatar__ph' : 'tg-cover__ph';
     span.textContent = ph;
@@ -55,22 +75,57 @@
   /**
    * 封面（严格 3:4，尺寸由 sizeCls 决定）。
    * 缺图时不渲染 img，直接给「首字」占位，绝不出现破图图标或渐变。
+   *
+   * 真机 WebView 适配（3.1.3 之后仍报「封面框里没图」的真因对策）：
+   *   1. 所有列表封面统一 loading="eager" —— 书库整屏在 display:none 时插入，
+   *      真机 WebView 不会在容器转可见后补算 lazy 图；发现页同样不再依赖 lazy。
+   *   2. referrerpolicy="no-referrer" —— 页面 origin 是 http://127.0.0.1:端口，
+   *      不给 CDN 带本地 Referer，规避防盗链 / WAF 对 localhost Referer 的策略。
+   *   3. data-cover-src 保留真实 URL，供失败重试与容器激活后补刷使用（绝不用假图）。
+   *
    * @param {Object} item 文章对象
    * @param {string} sizeCls tg-cover--f | --r | --c | --d | --mini
-   * @param {{eager?:boolean}} [opts] eager=true 时用 loading="eager"，供在
-   *   display:none 容器中一次性插入的场景（书库）使用：真机 WebView 不会在容器
-   *   转可见后重新计算 lazy 图，封面会永久空白。缺图仍走首字占位降级。
+   * @param {{eager?:boolean}} [opts] 保留参数兼容旧调用；现在无论取值都用 eager。
    */
   function cover(item, sizeCls, opts) {
     const article = item || {};
-    const o = opts || {};
-    const src = article.image ? String(article.image) : '';
+    const raw = article.image ? String(article.image) : '';
+    // 基线数据里有 1 条把 mp4 写进了 image 字段（id 130709），它不是图片；
+    // 直接走首字占位，避免为它重试 3 次再从代理回源一次视频。
+    const src = /\.(?:mp4|webm|mov|m4v|avi)(?:\?|#|$)/i.test(raw) ? '' : raw;
     const ch = U.firstChar(article.title);
-    const loading = o.eager ? 'eager' : 'lazy';
     const inner = src
-      ? '<img class="tg-cover__img" src="' + esc(src) + '" alt="" loading="' + loading + '" decoding="async" data-ph="' + esc(ch) + '">'
+      ? '<img class="tg-cover__img" src="' + esc(src) + '" alt="" loading="eager" decoding="async"' +
+        ' referrerpolicy="no-referrer" data-ph="' + esc(ch) + '" data-cover-src="' + esc(src) + '" data-tg-retry="0">'
       : '<span class="tg-cover__ph">' + esc(ch) + '</span>';
     return '<span class="tg-cover ' + (sizeCls || '') + '">' + inner + '</span>';
+  }
+
+  /**
+   * 容器从 display:none 转可见后补刷未加载的真实封面（每张最多补刷一次）。
+   *
+   * 真机 WebView 在隐藏容器里发起的图片请求即使失败，也不会在容器可见后自动重试；
+   * 这里只处理 naturalWidth===0 的图，已加载的不碰，避免闪烁与重复流量。
+   * @param {HTMLElement} root 刚激活的 screen 节点
+   * @param {{force?:boolean}} [opts] force=true 时连「仍在加载中」的图也补刷
+   *   （用于延迟二次检查：真机 WebView 隐藏容器里的图可能既不完成也不报错）
+   */
+  function refreshCovers(root, opts) {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    const force = !!(opts && opts.force);
+    const imgs = root.querySelectorAll('img.tg-cover__img');
+    for (let i = 0; i < imgs.length; i += 1) {
+      const img = imgs[i];
+      if (!img.isConnected || img.naturalWidth > 0) continue;
+      // 默认只处理已经明确失败（complete=true 但 naturalWidth=0）的图，
+      // 不打断正常 in-flight 请求；force 才处理「既不完成也不报错」的悬挂图。
+      if (!force && !img.complete) continue;
+      const src = img.getAttribute('data-cover-src') || img.getAttribute('src');
+      if (!src) continue;
+      if (Number(img.getAttribute('data-tg-refresh') || '0') >= 1) continue;
+      img.setAttribute('data-tg-refresh', '1');
+      img.src = src + (src.indexOf('?') >= 0 ? '&' : '?') + 'tgrefresh=' + Date.now();
+    }
   }
 
   /**
@@ -647,6 +702,7 @@
   TG.ui = {
     icon: icon,
     cover: cover,
+    refreshCovers: refreshCovers,
     avatar: avatar,
     mark: mark,
     metaShort: metaShort,

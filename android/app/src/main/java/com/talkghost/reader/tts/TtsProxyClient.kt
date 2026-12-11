@@ -9,6 +9,7 @@ import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.RemoteException
 import android.util.Log
+import com.talkghost.reader.proxy.AndroidTtsEngine
 import com.talkghost.reader.proxy.TtsEngine
 import com.talkghost.reader.proxy.TtsFailKind
 import com.talkghost.reader.proxy.TtsOutcome
@@ -151,6 +152,8 @@ class TtsProxyClient(context: Context) : TtsEngine {
      */
     override fun isReady(): Boolean {
         if (degraded) return false
+        // 3.1.4：模型不进 APK，必须先下载落地；否则 :tts 进程没有可加载的模型。
+        if (!TtsModelDownloader.isReady(appContext)) return false
         return !isLowMemoryDevice()
     }
 
@@ -200,8 +203,19 @@ class TtsProxyClient(context: Context) : TtsEngine {
         }
     }
 
-    /** 内嵌引擎只有单一音色，列表由 Router 回退到内置白名单。 */
-    override fun voices(): List<TtsVoice> = emptyList()
+    /** 3.1.4：模型就绪后暴露单一离线音色；面板会标注「离线可用」。 */
+    override fun voices(): List<TtsVoice> = if (isReady()) {
+        listOf(
+            TtsVoice(
+                AndroidTtsEngine.LOCAL_VOICE_ID,
+                "晓文（离线）",
+                "女",
+                listOf("离线可用", "本地", "女声"),
+            )
+        )
+    } else {
+        emptyList()
+    }
 
     /**
      * 登录后的 fire-and-forget 预加载：只拉起 :tts 进程并投递指令，立即返回。

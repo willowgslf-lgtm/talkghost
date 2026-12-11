@@ -53,14 +53,42 @@
     { kind: 'seg', minutes: 0, label: '本段结束后' }
   ];
 
-  // 3.0.9：产品决策改为「纯云端音色」。离线 sherpa-onnx 引擎已从 APK 移除，
-  // 不再提供假的离线音色；未配置云端 TTS 服务时音色面板明确提示，不静默降级。
+  // 3.1.4：音色主数据源是网关 GET /voices（经 Kotlin /api/tts/status 的 caps.voices 透传）。
+  // 这份内置表只作兜底：云端已就绪但音色目录尚未拉到时，仍能看到 20+ 个真实 edge-tts 音色。
+  // 离线 sherpa-onnx 引擎已从 APK 移除，未配置云端服务时音色面板明确提示，不静默降级。
   const FALLBACK_VOICES = [
-    { id: 'zh-CN-XiaoxiaoNeural', name: '晓晓', gender: '女', tags: ['云端', '女声'] },
-    { id: 'zh-CN-XiaoyiNeural', name: '晓伊', gender: '女', tags: ['云端', '女声'] },
-    { id: 'zh-CN-YunxiNeural', name: '云希', gender: '男', tags: ['云端', '男声'] },
-    { id: 'zh-CN-YunjianNeural', name: '云间', gender: '男', tags: ['云端', '男声'] }
+    // 女声（微软 Edge 免费接口真实提供的基础音色）
+    { id: 'zh-CN-XiaoxiaoNeural', name: '晓晓', gender: '女', tags: ['普通话', '女声'] },
+    { id: 'zh-CN-XiaoyiNeural', name: '晓伊', gender: '女', tags: ['普通话', '女声'] },
+    { id: 'zh-HK-HiuMaanNeural', name: '晓曼', gender: '女', tags: ['粤语', '香港', '女声'] },
+    { id: 'zh-HK-HiuGaaiNeural', name: '晓佳', gender: '女', tags: ['粤语', '香港', '女声'] },
+    { id: 'zh-TW-HsiaoChenNeural', name: '晓臻', gender: '女', tags: ['台湾', '女声'] },
+    { id: 'zh-TW-HsiaoYuNeural', name: '晓雨', gender: '女', tags: ['台湾', '女声'] },
+    // 普通话 · 男声
+    { id: 'zh-CN-YunjianNeural', name: '云间', gender: '男', tags: ['普通话', '男声'] },
+    { id: 'zh-CN-YunxiNeural', name: '云希', gender: '男', tags: ['普通话', '男声'] },
+    { id: 'zh-CN-YunxiaNeural', name: '云夏', gender: '男', tags: ['普通话', '男声'] },
+    { id: 'zh-CN-YunyangNeural', name: '云扬', gender: '男', tags: ['普通话', '男声'] },
+    { id: 'zh-HK-WanLungNeural', name: '云龙', gender: '男', tags: ['粤语', '香港', '男声'] },
+    { id: 'zh-TW-YunJheNeural', name: '云哲', gender: '男', tags: ['台湾', '男声'] },
+    // 方言
+    { id: 'zh-CN-liaoning-XiaobeiNeural', name: '小北', gender: '女', tags: ['方言', '辽宁话', '女声'] },
+    { id: 'zh-CN-shaanxi-XiaoniNeural', name: '小妮', gender: '女', tags: ['方言', '陕西话', '女声'] },
+    // 演绎变体（网关用 pitch/rate 实现，标签明确标注「变体」）
+    { id: 'zh-CN-XiaoxiaoNeural::gentle', name: '晓晓 · 温柔', gender: '女', tags: ['变体', '温柔', '普通话', '女声'] },
+    { id: 'zh-CN-XiaoxiaoNeural::lively', name: '晓晓 · 活力', gender: '女', tags: ['变体', '活力', '普通话', '女声'] },
+    { id: 'zh-CN-XiaoyiNeural::sweet', name: '晓伊 · 甜美', gender: '女', tags: ['变体', '甜美', '普通话', '女声'] },
+    { id: 'zh-CN-YunxiNeural::steady', name: '云希 · 沉稳', gender: '男', tags: ['变体', '沉稳', '普通话', '男声'] },
+    { id: 'zh-CN-YunjianNeural::deep', name: '云间 · 磁性', gender: '男', tags: ['变体', '磁性', '普通话', '男声'] },
+    { id: 'zh-CN-YunyangNeural::news', name: '云扬 · 播报', gender: '男', tags: ['变体', '播报', '普通话', '男声'] },
+    { id: 'zh-HK-HiuMaanNeural::slow', name: '晓曼 · 慢速粤语', gender: '女', tags: ['变体', '慢速', '粤语', '香港', '女声'] },
+    { id: 'zh-TW-HsiaoChenNeural::soft', name: '晓臻 · 轻柔', gender: '女', tags: ['变体', '轻柔', '台湾', '女声'] },
+    { id: 'zh-CN-liaoning-XiaobeiNeural::slow', name: '小北 · 慢速东北话', gender: '女', tags: ['变体', '慢速', '方言', '辽宁话', '女声'] },
+    { id: 'zh-CN-shaanxi-XiaoniNeural::soft', name: '小妮 · 轻柔陕西话', gender: '女', tags: ['变体', '轻柔', '方言', '陕西话', '女声'] }
   ];
+
+  /** 本地 sherpa-onnx 兜底音色 id（与 Android AndroidTtsEngine.LOCAL_VOICE_ID 一致）。 */
+  const LOCAL_VOICE_ID = 'xiaowen_offline';
 
   const CLOUD_UNCONFIGURED_HINT =
     '云端音色未启用。需在 android/app/src/main/assets/tts-cloud.json 填入可用的云端 TTS 服务地址（必要时含 apiKey）后重新打包；' +
@@ -1294,13 +1322,22 @@
       caps.cloudAvailable === true || fields.cloudAvailable === true;
   }
 
+  /** 本地 sherpa-onnx 离线模型是否已就绪（3.1.4 第 2 层兜底）。 */
+  function isLocalVoiceCaps(caps) {
+    const fields = caps.statusFields || {};
+    return caps.localAvailable === true || fields.localAvailable === true ||
+      (Array.isArray(caps.voices) && caps.voices.some(function (v) {
+        return v && v.id === LOCAL_VOICE_ID;
+      }));
+  }
+
   /**
-   * 当前是否具备真实可用的云端朗读能力。
-   * 纯云端版不再把 Web Speech 当兜底：没探到云端就绪就不启动任何合成。
+   * 当前是否具备真实可用的朗读能力（云端或本地离线），不把 Web Speech 当兜底。
    * @returns {boolean}
    */
   function canReadAloud() {
-    return isCloudVoiceCaps(TG.env.ttsCaps || {});
+    const caps = TG.env.ttsCaps || {};
+    return isCloudVoiceCaps(caps) || isLocalVoiceCaps(caps);
   }
 
   /**
@@ -1310,22 +1347,70 @@
   function cloudReadHint() {
     const caps = TG.env.ttsCaps || {};
     const reason = String(caps.reason || '');
+    if (isLocalVoiceCaps(caps)) {
+      return '云端语音暂不可用，可在「音色」里选择「晓文（离线）」离线朗读。';
+    }
     if (!isCloudConfigured(caps) || reason === 'tts_not_configured') return CLOUD_READ_HINT;
     return '云端语音服务暂不可用（' + (reason || '未就绪') +
       '），请稍后重试；若持续不可用，请联系管理员检查云端 TTS 配置。';
   }
 
   /**
-   * 当前真实可选的云端音色（3.0.9：不再有离线音色）。
-   * 原生 /api/tts/status 报告列表时优先使用真实列表；仅确认云端可用时才用内置兜底。
+   * 当前真实可选的云端音色（3.1.4：主数据源为网关动态目录）。
+   * 原生 /api/tts/status 报告列表时优先使用真实列表；仅当列表为空时才用内置兜底。
    */
   function voicesOf() {
     const caps = TG.env.ttsCaps || {};
-    if (!isCloudVoiceCaps(caps)) return [];
-    const real = Array.isArray(caps.voices) ? caps.voices.filter(function (v) {
-      return v && v.id;
-    }) : [];
-    return real.length ? real : FALLBACK_VOICES.slice();
+    const cloudOk = isCloudVoiceCaps(caps);
+    const localOk = isLocalVoiceCaps(caps);
+    if (!cloudOk && !localOk) return [];
+    const seen = Object.create(null);
+    const out = [];
+    function add(v) {
+      if (!v || typeof v !== 'object') return;
+      const id = String(v.id || '').trim();
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      out.push({
+        id: id,
+        name: String(v.name || v.displayName || id),
+        gender: String(v.gender || ''),
+        tags: Array.isArray(v.tags) ? v.tags.map(String).filter(Boolean) : []
+      });
+    }
+    (Array.isArray(caps.voices) ? caps.voices : []).forEach(add);
+    // 内置兜底只代表在线音色：云端未就绪时绝不能凭空列出假音色。
+    if (cloudOk && !out.some(function (v) { return v.id !== LOCAL_VOICE_ID; })) {
+      FALLBACK_VOICES.forEach(add);
+    }
+    // 本地模型已就绪但 caps 未带出来时补上（向前兼容旧版 Router）。
+    if (localOk && !seen[LOCAL_VOICE_ID]) {
+      add({ id: LOCAL_VOICE_ID, name: '晓文（离线）', gender: '女', tags: ['离线可用', '本地', '女声'] });
+    }
+    return out;
+  }
+
+  /** 方言/地区标签优先，其次按性别分组，供音色 sheet 渲染分组标题。 */
+  function voiceGroupOf(v) {
+    const text = [v.gender || ''].concat(v.tags || []).join(' ');
+    if (/离线可用|本地/.test(text)) return '离线兜底';
+    if (/小米|MiMo/.test(text)) return '小米 MiMo 音色';
+    if (/方言|粤语|香港|台湾|辽宁|陕西|四川|东北|闽南/.test(text)) return '方言与地区';
+    if (/女/.test(text)) return '普通话 · 女声';
+    if (/男/.test(text)) return '普通话 · 男声';
+    return '其他音色';
+  }
+
+  function groupVoices(list) {
+    const order = ['普通话 · 女声', '普通话 · 男声', '方言与地区', '小米 MiMo 音色', '离线兜底', '其他音色'];
+    const map = {};
+    list.forEach(function (v) {
+      const g = voiceGroupOf(v);
+      (map[g] || (map[g] = [])).push(v);
+    });
+    return order.filter(function (g) { return map[g] && map[g].length; }).map(function (g) {
+      return { label: g, items: map[g] };
+    });
   }
 
   function sheetShell(title, body) {
@@ -1344,8 +1429,8 @@
     const caps = TG.env.ttsCaps || {};
     const realVoices = voicesOf();
     const reprobeBtn = '<button class="tg-btn tg-btn--ghost tg-btn--block tg-vsheet__reprobe" type="button" data-action="player-reprobe">重新探测音色</button>';
-    // 纯云端版：云端未配置 / 未就绪时不显示任何假音色，直接给出可操作的提示。
-    if (!isCloudVoiceCaps(caps)) {
+    // 云端与本地离线都不可用时才显示提示，绝不列出假音色。
+    if (!isCloudVoiceCaps(caps) && !isLocalVoiceCaps(caps)) {
       const reason = String(caps.reason || '');
       const hint = !isCloudConfigured(caps)
         ? CLOUD_UNCONFIGURED_HINT
@@ -1353,19 +1438,23 @@
           ? CLOUD_UNCONFIGURED_HINT
           : '云端语音服务暂不可用（' + (reason || '未就绪') + '）。请检查网络与 tts-cloud.json 配置后重试。');
       return '<div class="tg-vsheet__system">' + esc(hint) + '</div>' +
-        '<div class="tg-vsheet__hint">离线引擎已移除，App 仅提供云端音色。</div>' + reprobeBtn;
+        '<div class="tg-vsheet__hint">离线语音包会在联网后自动下载，下载完成即可离线朗读。</div>' + reprobeBtn;
     }
     const list = realVoices.length
-      ? '<div class="tg-vsheet">' + realVoices.map(function (v) {
-        const active = v.id === P.voice;
-        const tags = (v.tags || []).join(' · ');
-        return '<button class="tg-vsheet__item' + (active ? ' is-active' : '') + '" type="button" ' +
-          'data-action="player-pick-voice" data-id="' + esc(v.id) + '">' +
-          '<span class="tg-vsheet__name">' + esc(v.name || v.id) + '</span>' +
-          '<span class="tg-vsheet__tags">' + esc(tags || v.gender || '') + '</span>' +
-          (active ? '<span class="tg-vsheet__check">' + icon('i-check') + '</span>' : '') +
-          '</button>';
-      }).join('') + '</div>'
+      ? '<div class="tg-vsheet__hint">可用音色 ' + realVoices.length + ' 个（云端 + 离线兜底）</div>' +
+        groupVoices(realVoices).map(function (group) {
+          return '<div class="tg-vsheet__hint">' + esc(group.label) + '（' + group.items.length + '）</div>' +
+            '<div class="tg-vsheet">' + group.items.map(function (v) {
+              const active = v.id === P.voice;
+              const tags = (v.tags || []).join(' · ');
+              return '<button class="tg-vsheet__item' + (active ? ' is-active' : '') + '" type="button" ' +
+                'data-action="player-pick-voice" data-id="' + esc(v.id) + '">' +
+                '<span class="tg-vsheet__name">' + esc(v.name || v.id) + '</span>' +
+                '<span class="tg-vsheet__tags">' + esc(tags || v.gender || '') + '</span>' +
+                (active ? '<span class="tg-vsheet__check">' + icon('i-check') + '</span>' : '') +
+                '</button>';
+            }).join('') + '</div>';
+        }).join('')
       : '<div class="tg-vsheet__empty">云端已就绪但尚未读到音色列表，点下方「重新探测」。</div>';
     return list +
       '<button class="tg-btn tg-btn--ghost tg-btn--block tg-vsheet__preview" type="button" data-action="player-preview">试听 3 秒</button>' +
@@ -1678,10 +1767,10 @@
       openSheet('voice');
       const caps = TG.env.ttsCaps || {};
       const n = voicesOf().length;
-      if (isCloudVoiceCaps(caps)) {
-        TG.toast(n ? '已读到 ' + n + ' 个云端音色' : '云端语音已就绪，但未读到音色列表', n ? '' : 'warn');
+      if (isCloudVoiceCaps(caps) || isLocalVoiceCaps(caps)) {
+        TG.toast(n ? '已读到 ' + n + ' 个可用音色' : '语音服务已就绪，但未读到音色列表', n ? '' : 'warn');
       } else {
-        TG.toast('云端音色不可用：请配置云端 TTS 地址或检查网络', 'warn');
+        TG.toast('音色不可用：请配置云端 TTS 地址，或联网下载离线语音包', 'warn');
       }
     });
   });

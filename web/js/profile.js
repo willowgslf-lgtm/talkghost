@@ -321,6 +321,47 @@
   }
 
   /**
+   * 站点部分账号的 display_name 实际存的是 uid / 机器生成串（真机站点数据实测：
+   * "fef4ffa6"、"z5904"、"5914" 等），直接当昵称显示就成了「我的页显示 uid」。
+   * 这里只识别明显的机器值；真实昵称即使看起来奇怪也不会被改写。
+   * @param {*} value
+   * @returns {boolean}
+   */
+  function uidLikeName(value) {
+    const s = String(value == null ? '' : value).trim();
+    if (!s) return true;
+    if (/^\d{4,}$/.test(s)) return true;
+    if (/^[0-9a-f]{8,}$/i.test(s)) return true;
+    if (/^(?:user|uid)[_\-]?\d+$/i.test(s)) return true;
+    return false;
+  }
+
+  /**
+   * 从站点真实资料里挑昵称：昵称优先于 display_name，再退回 nicename / 登录名。
+   * 只使用站点返回的字段，不造名字；全是机器值时取原值，交给站点数据负责。
+   * @param {Object} src 站点用户资料（session.user 或 getUserInfo.user_data）
+   * @returns {string}
+   */
+  function profileName(src) {
+    const s = src || {};
+    const candidates = [s.nickname, s.display_name, s.name, s.user_nicename, s.user_login];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const v = String(candidates[i] == null ? '' : candidates[i]).trim();
+      if (v && !uidLikeName(v)) return v;
+    }
+    for (let i = 0; i < candidates.length; i += 1) {
+      const v = String(candidates[i] == null ? '' : candidates[i]).trim();
+      if (v) return v;
+    }
+    return '';
+  }
+
+  /** 账号区显示名：登录态用站点真实昵称，未登录给固定文案。 */
+  function displayName(user) {
+    return profileName(user) || '夜行客';
+  }
+
+  /**
    * 合并展示用资料：登录响应字段优先，localStorage 缓存补齐缺失字段
    * （其他工程师尚未完成 /api/login 扩展时，用上次 getUserInfo 的缓存顶上）。
    * @returns {Object}
@@ -357,8 +398,12 @@
     const src = session && session.ok && session.user ? profileSourceOf(session.user) : {};
     const lv = readLv(src.lv).level;
     const badges = src.b2zy_badges;
-    return !!(src.cover || String(src.desc || '').trim() || src.user_title ||
+    const nameOk = !uidLikeName(profileName(src));
+    const profileFields = !!(src.cover || String(src.desc || '').trim() || src.user_title ||
       src.verify !== undefined || (Array.isArray(badges) && badges.length) || lv !== null);
+    // 昵称是 uid 形态时必须回源 getUserInfo 用真实 nickname/display_name 纠正；
+    // 否则 profileFields 齐全会跳过回源，"我的"页就一直显示 uid。
+    return nameOk && profileFields;
   }
 
   /**
@@ -375,10 +420,15 @@
     profileFetching = TG.api.call('getUserInfo', {}).then(function (env) {
       profileFetching = null;
       if (!env || !env.ok || !env.data) return;
-      const fields = normalizeProfile(profileSourceOf(env.data));
+      const src = profileSourceOf(env.data);
+      const fields = normalizeProfile(src);
       const cur = TG.state.get('session');
       if (!cur || !cur.ok) return;
       const user = Object.assign({}, cur.user || {}, fields);
+      // 登录响应里的 name 可能就是 uid；getUserInfo 的 nickname/display_name 才是
+      // 站点真实昵称，回源时一并纠正（无更优值则保留原值，绝不编造）。
+      const realName = profileName(src);
+      if (realName) user.name = realName;
       TG.state.set({
         session: { ok: true, user: user, expiresAt: cur.expiresAt || '' }
       });
@@ -493,14 +543,15 @@
         '转生码 <span data-el="rebirth-code">' + esc(rebirthCode || rebirthHint || '—') + '</span></div>'
       : '';
     const badges = badgesHTML(p);
+    const name = session.ok ? displayName(user) : '未登录';
     const head = badges
       ? '<div class="tg-account__head">' +
-        '<div class="tg-account__name">' + esc(session.ok ? (user.name || '夜行客') : '未登录') + '</div>' +
+        '<div class="tg-account__name">' + esc(name) + '</div>' +
         '<div class="tg-account__badges">' + badges + '</div>' +
         '</div>'
-      : '<div class="tg-account__name">' + esc(session.ok ? (user.name || '夜行客') : '未登录') + '</div>';
+      : '<div class="tg-account__name">' + esc(name) + '</div>';
     return '<div class="tg-account">' +
-      ui.avatar(session.ok ? (user.name || '夜行客') : '灵', user.avatar, 'tg-avatar--56') +
+      ui.avatar(session.ok ? displayName(user) : '灵', user.avatar, 'tg-avatar--56') +
       '<div class="tg-account__main">' +
         head +
         '<div class="tg-account__sub">' + esc(sub) + '</div>' +

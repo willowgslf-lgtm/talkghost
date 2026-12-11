@@ -139,6 +139,42 @@ class RouterTest {
     }
 
     @Test
+    fun loginUsesRealSiteJwtFieldNames() {
+        // 真机站点 jwt-auth/v1/token 实测字段：id / name / avatar / cover / desc /
+        // user_title / verify / b2zy_badges / lv（没有 user_id / user_display_name）。
+        // 旧实现把 name 回退成登录输入的邮箱 —— 这是「我的页显示账号而非昵称」真因。
+        val remote = FakeRemote()
+        remote.postHandler = { path, data, _ ->
+            when {
+                path.startsWith("jwt-auth/v1/token") -> {
+                    200 to JSONObject(
+                        """{"token":"JWT_REAL","id":"1371","name":"昵称真源","user_code":"slugx","avatar":"https://cdn.talkghost.com/a.webp","cover":"https://cdn.talkghost.com/c.webp","desc":"简介","user_title":"称号","verify":1,"b2zy_badges":{"personal":{"type":"personal","name":"个人认证"}},"lv":{"vip":{},"lv":{"name":"通灵学徒","lv":"lv1"}}}""",
+                    )
+                }
+                path.startsWith("b2/v1/getUserInfo") -> {
+                    // 真机 user_data 在顶层，不在 data.user_data
+                    200 to JSONObject("""{"user_data":{"id":"1371","name":"昵称真源","user_code":"slugx"}}""")
+                }
+                else -> 404 to JSONObject()
+            }
+        }
+        val r = router(remote)
+        val res = r.handle(req("POST", "/api/login", body = """{"username":"someone@example.com","password":"pw"}"""))
+        assertEquals(200, res.status)
+        val user = JSONObject(String(res.body, Charsets.UTF_8)).getJSONObject("user")
+        assertEquals("1371", user.optString("id"))
+        assertEquals("昵称真源", user.optString("name"))
+        assertFalse(user.optString("name") == "someone@example.com")
+        assertEquals("slugx", user.optString("user_code"))
+        assertEquals("https://cdn.talkghost.com/a.webp", user.optString("avatar"))
+        assertEquals("https://cdn.talkghost.com/c.webp", user.optString("cover"))
+        assertEquals("称号", user.optString("user_title"))
+        assertEquals(1, user.optInt("verify"))
+        assertEquals("个人认证", user.getJSONArray("b2zy_badges").optString(0))
+        assertEquals("lv1", user.getJSONObject("lv").getJSONObject("lv").optString("lv"))
+    }
+
+    @Test
     fun loginEmptyFields() {
         val r = router(FakeRemote())
         val res = r.handle(req("POST", "/api/login", body = """{"username":"u","password":""}"""))
@@ -898,6 +934,49 @@ class RouterTest {
         val lv = identity.getJSONObject("lv").getJSONObject("lv")
         assertEquals("lv3", lv.optString("lv"))
         assertEquals("通灵大师", lv.optString("name"))
+    }
+
+    @Test
+    fun authorIdentityDecodesEscapedUnicodeBadgesAndTags() {
+        // 真机根因：站点用户页把中文写成 \uXXXX 转义串（实测 aBwyuCuBm 的
+        // "authorBadges"/"authorTags"），原生侧旧实现用正则原样下发，
+        // 作者页 tag 显示成字面 `\u7ad9\u957f` 而不是「站长」。
+        val remote = FakeRemote()
+        remote.postHandler = { path, data, _ ->
+            if (path == "b2/v1/getUserPublicData") {
+                assertEquals("3", data!!["user_id"])
+                200 to JSONObject("""{"name":"中国灵异网","user_title":"中国灵异网官方账号","verify":1,"lv":{"lv":{"name":"通灵学士","lv":"lv2"}}}""")
+            } else {
+                404 to JSONObject()
+            }
+        }
+        remote.getHandler = { url ->
+            if (url.endsWith("/users/aBwyuCuBm")) {
+                // 用普通字符串 + 双反斜杠构造字面 `\uXXXX`，避免 Kotlin 编译器把它提前解码。
+                200 to (
+                    "<html><head><meta property=\"og:title\" content=\"中国灵异网的基本信息 _ 中国灵异网\"></head>" +
+                        "<body><span id=\"userDisplayName\">中国灵异网</span><script>" +
+                        "{\"authorId\":\"3\",\"authorBadges\":{\"official\":{\"type\":\"official\"," +
+                        "\"name\":\"\\u4e2d\\u56fd\\u7075\\u5f02\\u7f51\\u5b98\\u65b9\\u8d26\\u53f7\"," +
+                        "\"display\":\"\\u4e2d\\u56fd\\u7075\\u5f02\\u7f51\\u5b98\\u65b9\\u8d26\\u53f7\"," +
+                        "\"title\":\"\\u5b98\\u65b9\\u8d26\\u53f7\\u8ba4\\u8bc1\",\"official\":true}}," +
+                        "\"authorTags\":[{\"key\":\"owner\",\"source\":\"manual\",\"name\":\"\\u7ad9\\u957f\"," +
+                        "\"color\":\"#ef4444\",\"desc\":\"\\u7ad9\\u70b9\\u7ad9\\u957f\"}],\"badgeText\":\"\"}" +
+                        "</script></body></html>"
+                    )
+            } else {
+                404 to ""
+            }
+        }
+        val r = router(remote)
+        val res = r.handle(req("GET", "/api/author/aBwyuCuBm"))
+        assertEquals(200, res.status)
+        val identity = JSONObject(String(res.body, Charsets.UTF_8)).getJSONObject("identity")
+        assertEquals("中国灵异网官方账号", identity.optString("badgeName"))
+        val tags = identity.getJSONArray("tags")
+        assertEquals(1, tags.length())
+        assertEquals("站长", tags.optString(0))
+        assertEquals("中国灵异网", identity.optString("name"))
     }
 
     @Test

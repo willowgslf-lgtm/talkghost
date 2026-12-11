@@ -53,3 +53,8 @@ tts-model-mirror/
 # 诊断日志本地落盘（含用户设备信息，绝不入库）
 diag/
 __pycache__/
+
+# 诊断上报密钥与 CI 注入产物（CI 从 GitHub Secrets 生成，绝不入库）
+android/app/src/main/assets/diag-config.json
+scripts/diag-fetch.env
+.env

@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.talkghost.reader.proxy.TtsFailKind
 import com.talkghost.reader.proxy.TtsOutcome
+import com.talkghost.reader.proxy.TtsVoice
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -20,8 +22,16 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * 云端 TTS 客户端（三层保障的第二层）。
  *
- * App 只发文本 + 音色 + 语速，合成在云端完成；本类只读有界音频字节，
+ * App 只发文本 + 音色 + 语速，合成在海外 edge-tts 网关完成；本类只读有界音频字节，
  * 不加载任何 63MB 模型，LOW 档设备上也可安全使用。
+ *
+ * 合成契约（无需随网关音色数量变化）：
+ * - GET  /health -> 200 且 ready/model_loaded=true
+ * - POST /tts    <- {"text","voice","rate","format":"mp3"} -> MP3 字节流
+ *
+ * 多音色扩展（3.1.4）：GET /voices -> {"voices":[{"id","name","gender","tags"}]}，
+ * 结果缓存 5 分钟，失败只沿用缓存、绝不影响合成链路；由 Router 的
+ * /api/tts/status 透传给前端音色面板。
  *
  * 配置来源：assets/tts-cloud.json（随包默认），SharedPreferences `tg_tts_cloud`
  * 可运行时覆盖，便于云端域名变更后无需重编包（也可走 /api/tts/cloud/config）。
@@ -42,6 +52,10 @@ class CloudTtsClient(private val context: Context) {
          */
         private const val READ_TIMEOUT_MS = 10_000
         private const val WARMUP_TIMEOUT_MS = 3_000
+        /** /voices 是能力展示，超时更短；失败绝不拖慢 /api/tts/status。 */
+        private const val VOICES_TIMEOUT_MS = 3_000
+        private const val VOICES_TTL_MS = 5 * 60_000L
+        private const val MAX_VOICES = 64
         /**
          * 不在客户端重试：段落级重试已由 player.js 的 FAIL_LIMIT 负责，
          * 两层重试叠加会让「云端挂了」的等待时间翻倍（10s → 20s）。
@@ -87,6 +101,15 @@ class CloudTtsClient(private val context: Context) {
     @Volatile
     private var healthOk: Boolean = false
 
+    /** 网关动态音色缓存（3.1.4）；只作为展示数据，与合成熔断完全解耦。 */
+    @Volatile
+    private var voicesCache: List<TtsVoice> = emptyList()
+
+    @Volatile
+    private var voicesFetchedAt: Long = 0L
+
+    private val voicesLock = Any()
+
     /** 配置是否可用（纯内存判断，绝不在此做网络请求）。 */
     fun isConfigured(): Boolean {
         val c = config
@@ -114,6 +137,7 @@ class CloudTtsClient(private val context: Context) {
         "configured" to isConfigured(),
         "url" to config.url,
         "degraded" to isDegraded(),
+        "voices" to voicesCache.size,
     )
 
     /** 运行时覆盖云端配置（写入 SharedPreferences，重启后仍生效）。 */
@@ -128,8 +152,13 @@ class CloudTtsClient(private val context: Context) {
         resetFailures()
         healthAt = 0L
         healthOk = false
+        synchronized(voicesLock) {
+            voicesCache = emptyList()
+            voicesFetchedAt = 0L
+        }
         warmupStarted.set(false)
         Log.i(TAG, "云端 TTS 配置已更新: enabled=$enabled, url=$normalized")
+        fetchVoicesAsync(force = true)
     }
 
     /**
@@ -160,6 +189,8 @@ class CloudTtsClient(private val context: Context) {
             healthOk = ok
             try { conn?.disconnect() } catch (_: Throwable) { }
         }
+        // 云端已就绪时顺带刷新音色目录（异步、有界，失败不影响健康结论）。
+        if (ok) fetchVoicesAsync()
         return ok
     }
 
@@ -169,6 +200,91 @@ class CloudTtsClient(private val context: Context) {
         Thread({
             if (health()) Log.i(TAG, "云端 TTS 预热完成")
         }, "tg-tts-cloud-warmup").apply { isDaemon = true }.start()
+    }
+
+    // ---------------------------------------------------------------------- //
+    // 多音色：网关 /voices 探测与缓存
+    // ---------------------------------------------------------------------- //
+
+    /**
+     * 当前已知音色（非阻塞）。缓存过期时在后台刷新，本调用立即返回旧值。
+     * 空列表表示尚未拉到，Router 会回退到内置 12 音色表。
+     */
+    fun voices(): List<TtsVoice> {
+        val cached = voicesCache
+        if (cached.isNotEmpty() && System.currentTimeMillis() - voicesFetchedAt < VOICES_TTL_MS) {
+            return cached
+        }
+        fetchVoicesAsync()
+        return cached
+    }
+
+    /** 后台刷新音色目录；重复调用自动合并。 */
+    fun fetchVoicesAsync(force: Boolean = false) {
+        if (!isConfigured()) return
+        val stale = System.currentTimeMillis() - voicesFetchedAt >= VOICES_TTL_MS
+        if (!force && voicesCache.isNotEmpty() && !stale) return
+        Thread({ fetchVoices(force = force) }, "tg-tts-voices").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 同步拉取 GET /voices（有界超时）。成功则整体替换缓存；失败只保留旧缓存，
+     * 且不计入合成熔断——音色列表拉不到不影响继续朗读。
+     */
+    fun fetchVoices(force: Boolean = true): List<TtsVoice> {
+        if (!isConfigured()) return voicesCache
+        if (!force && voicesCache.isNotEmpty() &&
+            System.currentTimeMillis() - voicesFetchedAt < VOICES_TTL_MS
+        ) {
+            return voicesCache
+        }
+        var conn: HttpURLConnection? = null
+        try {
+            conn = URL(config.url.trimEnd('/') + "/voices").openConnection() as HttpURLConnection
+            conn.requestMethod = "GET"
+            conn.connectTimeout = VOICES_TIMEOUT_MS
+            conn.readTimeout = VOICES_TIMEOUT_MS
+            if (config.apiKey.isNotBlank()) {
+                conn.setRequestProperty("X-API-Key", config.apiKey)
+            }
+            if (conn.responseCode == 200) {
+                val bytes = readCappedBytes(conn.inputStream, 512 * 1024)
+                    ?: return voicesCache
+                val root = JSONObject(String(bytes, Charsets.UTF_8))
+                val arr: JSONArray = root.optJSONArray("voices") ?: return voicesCache
+                val parsed = mutableListOf<TtsVoice>()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val id = item.optString("id", "").trim()
+                    if (id.isEmpty()) continue
+                    val name = item.optString("name", "").ifEmpty { id }
+                    val gender = item.optString("gender", "").ifEmpty { "中" }
+                    val tags = mutableListOf<String>()
+                    item.optJSONArray("tags")?.let { tagArr ->
+                        for (j in 0 until tagArr.length()) {
+                            val tag = tagArr.optString(j).trim()
+                            if (tag.isNotEmpty()) tags.add(tag)
+                        }
+                    }
+                    parsed.add(TtsVoice(id, name, gender, tags))
+                    if (parsed.size >= MAX_VOICES) break
+                }
+                if (parsed.isNotEmpty()) {
+                    synchronized(voicesLock) {
+                        voicesCache = parsed.toList()
+                        voicesFetchedAt = System.currentTimeMillis()
+                    }
+                    Log.i(TAG, "云端音色已更新: ${parsed.size} 个")
+                }
+            } else {
+                Log.w(TAG, "云端 /voices 返回 HTTP ${conn.responseCode}")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "拉取云端音色失败(${t.javaClass.simpleName})，沿用缓存 ${voicesCache.size} 个")
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) { }
+        }
+        return voicesCache
     }
 
     /**

@@ -10,7 +10,10 @@ name: Build and Release APK
 #   KEYSTORE_PASSWORD  store password
 #   KEY_ALIAS          key alias
 #   KEY_PASSWORD       key password
-# When these secrets are absent only a debug APK is produced.
+#   COS_SECRET_ID      diag upload sub-account SecretId (optional)
+#   COS_SECRET_KEY     diag upload sub-account SecretKey (optional)
+# When keystore secrets are absent only a debug APK is produced.
+# When COS secrets are absent diag reports stay local-only on the device.
 
 on:
   workflow_dispatch:
@@ -69,6 +72,18 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
 
+      # 3.1.4: sherpa-onnx AAR for the offline TTS fallback. Downloaded at build
+      # time via a mirror (GitHub Releases are blocked on some networks) and
+      # never committed to the repository.
+      - name: Download sherpa-onnx AAR
+        run: |
+          mkdir -p android/app/libs
+          MIRROR="https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-2.0.3.aar"
+          DIRECT="https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-2.0.3.aar"
+          curl -fL --retry 3 --max-time 300 -o android/app/libs/sherpa-onnx-2.0.3.aar "$MIRROR" \
+            || curl -fL --retry 3 --max-time 300 -o android/app/libs/sherpa-onnx-2.0.3.aar "$DIRECT"
+          stat -c '%n %s bytes' android/app/libs/sherpa-onnx-2.0.3.aar
+
       - name: Cache Gradle
         uses: actions/cache@v4
         with:
@@ -86,6 +101,39 @@ jobs:
 
       - name: Capacitor copy
         run: npx cap copy android
+
+      # Router.kt reads assets/diag-config.json at runtime. Never store it in git.
+      # Use a restricted CAM sub-account: PutObject on talkghost/diag/* only.
+      - name: Inject diag upload config
+        env:
+          DIAG_COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          DIAG_COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          sid = os.environ.get("DIAG_COS_SECRET_ID", "")
+          skey = os.environ.get("DIAG_COS_SECRET_KEY", "")
+          target = pathlib.Path("android/app/src/main/assets/diag-config.json")
+          if not sid or not skey:
+              if target.exists():
+                  target.unlink()
+              print("Diag upload config not injected: COS_SECRET_ID/COS_SECRET_KEY unset")
+              raise SystemExit(0)
+          target.parent.mkdir(parents=True, exist_ok=True)
+          config = {
+              "enabled": True,
+              "secretId": sid,
+              "secretKey": skey,
+              "bucket": "willow-1540374946",
+              "region": "ap-nanjing",
+              "prefix": "talkghost/diag/",
+          }
+          target.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+          print("Diag upload config injected (not printed)")
+          PY
 
       - name: Inject version into build.gradle
         run: |

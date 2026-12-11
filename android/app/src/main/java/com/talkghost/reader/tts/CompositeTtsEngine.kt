@@ -2,26 +2,24 @@ package com.talkghost.reader.tts
 
 import android.content.Context
 import android.util.Log
+import com.talkghost.reader.proxy.AndroidTtsEngine
 import com.talkghost.reader.proxy.TtsEngine
 import com.talkghost.reader.proxy.TtsFailKind
 import com.talkghost.reader.proxy.TtsOutcome
 import com.talkghost.reader.proxy.TtsVoice
 
 /**
- * 三层朗读保障编排器（3.0.6），Router 只 Inject 这一个实例，前端契约不变。
+ * 三层朗读保障编排器（3.1.4），Router 只 Inject 这一个实例，前端契约不变。
  *
- * 层次：
- * 1. [local] = TtsProxyClient → Binder → `:tts` 独立进程的 Sherpa-ONNX。
- *    **所有档位**都先试本地；设备档位只影响诊断信息与云端预热，不再是开关。
- *    真正的内存闸门在 [TtsProxyClient.isReady]（isLowRamDevice / heap / MemAvailable）。
- * 2. [cloud] = CloudTtsClient → 云端合成，App 只收音频字节。本地失败或熔断后兜底。
- * 3. 系统 speechSynthesis：由前端 player.js 在本引擎返回 Failure（HTTP 500/503）
- *    后切换，保证任何机型最终都能出声。
+ * 层次与顺序：
+ * 1. [cloud] 海外 edge-tts / 小米 MiMo 网关 —— 20+ 在线音色，音质最好；
+ * 2. [local] sherpa-onnx chaowen-int8（13.4MB，模型按需下载到 filesDir）——
+ *    无网 / 海外网关不通时兜底，单音色「晓文（离线）」；
+ * 3. 系统 speechSynthesis —— 前两层都失败时由 player.js 切换。
  *
- * 关键安全性质：
- * - 主进程任何路径都不构造 OfflineTts，native OOM 无法杀主进程；
- * - [preload] 本地可用时只向 :tts 投递加载，否则仅做云端 health 探测；主进程不加载模型；
- * - [isReady] 非阻塞：只读内存指标与 :tts 最近一次回报的状态，不发网络、不拉进程。
+ * 采用「云端优先、本地兜底」而不是「本地优先」：用户明确要的是多音色，有网时
+ * 应优先听到选中的在线音色；本地音色只有在选择「晓文（离线）」或云端失败时才用。
+ * native 引擎仍跑在 `:tts` 独立进程，主进程任何路径都不加载 native 库。
  */
 class CompositeTtsEngine(context: Context) : TtsEngine {
 
@@ -35,14 +33,11 @@ class CompositeTtsEngine(context: Context) : TtsEngine {
         private const val HEALTH_MAX_AGE_MS = 60_000L
     }
 
+    private val appContext = context.applicationContext
     private val tier: DeviceTier = DeviceTierDetector.detect(context)
     private val local = TtsProxyClient(context)
     private val cloud = CloudTtsClient(context)
 
-    /**
-     * 3.0.6：初值恒为 false —— LOW 档也允许试一次本地（`:tts` 独立进程兜住 native OOM）。
-     * 只有真的连续失败才熔断；熔断后可被前端「重新探测音色」重置。
-     */
     @Volatile
     private var localCircuitBroken = false
 
@@ -53,108 +48,128 @@ class CompositeTtsEngine(context: Context) : TtsEngine {
     @Volatile
     private var lastMime = "audio/wav"
 
-    /**
-     * 最近一次失败语义（Router 依据它决定 HTTP status/reason）。
-     *
-     * 初值必须是 `tts_not_attempted`：新实例还没跑过任何一次合成，
-     * 若初值写成 `tts_all_engines_failed`，Router 的「未尝试」分支就会误判成「确证全灭」，
-     * 用户被一发踢到系统语音（3.0.5 的静音复现路径之一）。
-     */
     @Volatile
     private var lastFailureReason = "tts_not_attempted"
 
     init {
-        Log.i(TAG, "TTS 三层引擎就绪: tier=${tier.name}, cloud=${cloud.isConfigured()}, local=$!localCircuitBroken")
-        // LOW 档首选云端：冷启动阶段预热（纯 HTTP，不加载模型、不阻塞登录）。
+        Log.i(
+            TAG,
+            "TTS 三层引擎就绪: tier=${tier.name}, cloud=${cloud.isConfigured()}, " +
+                "localModel=${TtsModelDownloader.isReady(appContext)}",
+        )
         if (tier == DeviceTier.LOW) cloud.warmUpAsync()
     }
 
+    /** 本地链路是否值得尝试：模型已下载 + 内存闸门通过 + 未熔断。 */
+    private fun localAvailable(): Boolean =
+        !localCircuitBroken && local.isReady() && TtsModelDownloader.isReady(appContext)
+
     /**
-     * 能力探测（GET /api/tts/status 调用）：非阻塞。
-     *
-     * 本地可用性不再只看内存闸门，还要求 :tts 没有报过 FAILED —— 否则 3.0.5 会出现
-     * 「status 说 edge 可用、每次朗读都失败两次才切系统」的体验。
-     * 云端明确就绪时同样放行；健康未知/过期时放行到合成前补探。
+     * 能力探测（GET /api/tts/status）：非阻塞。云端或本地任一明确就绪即放行。
      */
     override fun isReady(): Boolean {
-        // 3.0.9：离线引擎已从 APK 移除，只有云端一条合成链路。
         if (cloud.isReadyForUse()) return true
-        // 健康未知/过期时允许进入 synthesize 做一次同步补探；明确失败则不再放行。
+        if (localAvailable()) return true
         return cloud.isConfigured() && !cloud.isDegraded() && cloud.healthAgeMs() > HEALTH_MAX_AGE_MS
     }
 
     /**
-     * 本地链路当前是否值得尝试：内存闸门（[TtsProxyClient.isReady]）+ 未熔断 + 未确认失败。
-     *
-     * 3.0.6 起与设备档位解耦：LOW 档不再一刀切。:tts 是独立进程，native OOM 只杀子进程，
-     * 主进程 WebView 无感——这份安全余量不该在最需要出声的时候把闸门关死。
-     * 真正内存吃紧的机器由 [TtsProxyClient.isReady] 的内存闸门自然拦下（等于软限流）。
-     */
-    private fun localAvailable(): Boolean = false // 3.0.9：纯云端版，离线引擎已移除
-
-    /**
-     * 登录后预加载入口（兼容旧前端，虽然 overlays.js 已移除该调用）。
-     * 本地可用时只向 :tts 独立进程投递 preload；本地不可用时仅探测云端 /health。
-     * 主进程始终不加载 63MB 模型。
+     * 登录后预加载：云端做轻量健康探测；本地模型缺失时后台下载（默认仅 Wi-Fi）。
      */
     override fun preload() {
-        // 显式 preload = 「现在就要用语音」的信号：清掉上一次的熔断/降级，
-        // 让曾经失败过的机器（含 LOW 档）重新试一次本地。
-        // 3.0.9 纯云端：不绑定 :tts，只做一次轻量健康检查（不计入熔断、不触发付费合成）。
         if (cloud.isConfigured()) cloudHealthAsync()
+        ensureLocalModelAsync(allowCellular = false)
     }
 
-    /**
-     * 清空本地熔断计数与 :tts 降级标记；只由显式 preload（前端「重新探测音色」）触发。
-     * :tts 停在 FAILED 时 TtsProxyClient 会结束该进程，下一次合成立即拉起干净进程。
-     */
-    private fun resetLocalState() {
-        if (localCircuitBroken || localFailures > 0) {
-            Log.i(TAG, "重置本地 TTS 状态（circuit=$localCircuitBroken, failures=$localFailures）")
-        }
-        localFailures = 0
-        localCircuitBroken = false
-        local.resetDegradation()
+    /** 后台下载离线模型；已就绪或非 Wi-Fi 时自动跳过。 */
+    fun ensureLocalModelAsync(allowCellular: Boolean) {
+        if (TtsModelDownloader.isReady(appContext)) return
+        Thread({
+            val ok = TtsModelDownloader.ensureDownloaded(appContext, allowCellular = allowCellular)
+            Log.i(TAG, "离线语音包检查结果: $ok")
+        }, "tg-tts-model").apply { isDaemon = true }.start()
     }
 
-    /** 供 /api/tts/preload 异步预热云端；返回后立即响应前端。 */
+    /** 供 /api/tts/preload 异步预热云端并返回后立即响应前端。 */
     fun cloudHealthAsync() {
         Thread({
             val healthy = cloud.health()
             Log.i(TAG, "云端 TTS 健康探测: $healthy")
+            cloud.fetchVoices(force = true)
         }, "tg-tts-cloud-health").apply { isDaemon = true }.start()
     }
 
-    /** 主进程从不加载模型，恒为 false。 */
-    override fun isModelLoaded(): Boolean = false
+    /** 「重新探测音色」同步刷新云端音色目录；顺带重试一次离线模型下载。 */
+    fun refreshVoicesSync() {
+        cloud.fetchVoices(force = true)
+        ensureLocalModelAsync(allowCellular = false)
+    }
 
-    /** 音色白名单由 Router 回退到内置表，三层共用同一份音色 id。 */
-    override fun voices(): List<TtsVoice> = emptyList()
+    /** 主进程从不加载模型；仅 :tts 进程持有 native 引擎。 */
+    override fun isModelLoaded(): Boolean = local.isModelLoaded()
+
+    /** 云端动态音色 + 本地「晓文（离线）」，供 Router /api/tts/status 透传。 */
+    override fun voices(): List<TtsVoice> = cloud.voices() + local.voices()
 
     /**
-     * 统一合成入口（POST /api/tts 调用）：
-     * 本地优先 → 云端兜底 → 都失败则返回 Failure，前端切系统语音。
+     * 统一合成入口：云端优先 → 本地兜底 → Failure（前端切系统语音）。
+     * 用户显式选择离线音色时反转为「本地优先 → 云端兜底」。
      */
     override fun synthesize(text: String, voice: String, rate: Float): TtsOutcome {
-        // 3.0.9：纯云端。不再构造/绑定本地引擎，也不会因 native OOM 杀 :tts 进程。
-        if (!cloud.isConfigured()) {
-            lastFailureReason = "tts_not_configured"
-            return TtsOutcome.Failure(TtsFailKind.ENGINE)
+        val wantsLocal = voice == AndroidTtsEngine.LOCAL_VOICE_ID || voice.startsWith("offline:")
+        if (wantsLocal) {
+            if (localAvailable()) {
+                val outcome = safeLocal(text, voice, rate)
+                if (outcome is TtsOutcome.Success) return outcome
+            } else {
+                // 用户明确点离线音色 = 允许用移动网络下载一次 13.4MB 模型。
+                ensureLocalModelAsync(allowCellular = true)
+            }
         }
-        refreshCloudHealthIfStale()
-        val outcome = try {
-            cloud.synthesize(text, voice, rate)
-        } catch (t: Throwable) {
-            Log.e(TAG, "云端引擎异常(${t.javaClass.simpleName})")
-            TtsOutcome.Failure(TtsFailKind.ENGINE)
+
+        if (cloud.isConfigured()) {
+            refreshCloudHealthIfStale()
+            try {
+                val outcome = cloud.synthesize(text, voice, rate)
+                if (outcome is TtsOutcome.Success) {
+                    lastMime = "audio/mpeg"
+                    lastFailureReason = ""
+                    return outcome
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "云端引擎异常(${t.javaClass.simpleName})")
+            }
         }
+
+        if (!wantsLocal && localAvailable()) {
+            val outcome = safeLocal(text, AndroidTtsEngine.LOCAL_VOICE_ID, rate)
+            if (outcome is TtsOutcome.Success) return outcome
+        }
+
+        lastFailureReason = if (!cloud.isConfigured() && !localAvailable()) {
+            "tts_not_configured"
+        } else {
+            "tts_all_engines_failed"
+        }
+        return TtsOutcome.Failure(TtsFailKind.ENGINE)
+    }
+
+    /** 本地合成永远不把异常抛回 Router。 */
+    private fun safeLocal(text: String, voice: String, rate: Float): TtsOutcome = try {
+        val outcome = local.synthesize(text, voice, rate)
         if (outcome is TtsOutcome.Success) {
-            lastMime = "audio/mpeg"
+            lastMime = "audio/wav"
             lastFailureReason = ""
-            return outcome
+            localFailures = 0
+            outcome
+        } else {
+            noteLocalFailure()
+            outcome
         }
-        lastFailureReason = if (cloud.isReadyForUse()) "engine" else "tts_all_engines_failed"
-        return outcome
+    } catch (t: Throwable) {
+        Log.e(TAG, "本地引擎异常(${t.javaClass.simpleName})")
+        noteLocalFailure()
+        TtsOutcome.Failure(TtsFailKind.ENGINE)
     }
 
     /** 健康结果过期时同步补探一次；熔断或未配置时绝不发探测请求。 */
@@ -164,15 +179,17 @@ class CompositeTtsEngine(context: Context) : TtsEngine {
         }
     }
 
-    /** Router 读取：云端是否明确就绪；裸 {"ok":true} 的坏服务必须返回 false。 */
+    /** Router 读取：云端是否明确就绪。 */
     fun cloudUsable(): Boolean = cloud.isReadyForUse()
+
+    /** Router 读取：本地是否明确可用（用于 /api/tts/status 的本地兜底分支）。 */
+    fun localUsable(): Boolean = localAvailable()
 
     /** Router 读取：本次失败是否已确认两层链路都不可用。 */
     fun lastFailureReason(): String = lastFailureReason
 
     /** Router 读取：最近成功音频的 Content-Type。 */
     override fun audioContentType(): String = lastMime
-
 
     /** POST /api/tts/cloud：绕过本地，强制云端合成（LOW 档与联调使用）。 */
     fun cloudSynthesize(text: String, voice: String, rate: Float): TtsOutcome =
@@ -189,11 +206,12 @@ class CompositeTtsEngine(context: Context) : TtsEngine {
         "tier" to tier.name.lowercase(),
         "cloudAvailable" to cloud.isReadyForUse(),
         "cloudConfigured" to cloud.isConfigured(),
-        "cloudOnly" to true,
+        "cloudOnly" to false,
         "modelState" to modelState(),
-        "localAvailable" to false,
-        "localError" to "offline_engine_removed",
+        "localAvailable" to localAvailable(),
+        "localError" to if (localAvailable()) "" else "model_not_ready",
         "lastFailureReason" to lastFailureReason,
+        "voicesCount" to voices().size,
     )
 
     /** 供 /api/status 回报云端配置（不暴露 apiKey）。 */
@@ -201,23 +219,23 @@ class CompositeTtsEngine(context: Context) : TtsEngine {
 
     private fun activeEngineName(): String = when {
         cloud.isReadyForUse() -> "cloud"
+        localAvailable() -> "local"
         else -> "none"
     }
 
-    /** 0=idle 1=loading 2=ready 3=failed，与 :tts 的 statusCode 对齐。 */
-    /** 离线模型已彻底移除；诊断字段保持枚举语义之外的明确值。 */
-    private fun modelState(): String = "removed"
+    /** 0=idle 1=loading 2=ready 3=failed（与 :tts statusCode 对齐）。 */
+    private fun modelState(): String = when {
+        local.isModelLoaded() -> "ready"
+        TtsModelDownloader.isReady(appContext) -> "idle"
+        else -> "absent"
+    }
 
     /** 本地失败计数：达到阈值后熔断，避免反复拉起 native OOM 进程。 */
     private fun noteLocalFailure() {
         localFailures += 1
-        if (localFailures >= LOCAL_CIRCUIT_THRESHOLD) {
-            if (!localCircuitBroken) {
-                localCircuitBroken = true
-                Log.w(TAG, "本地引擎连续失败 $localFailures 次，熔断，后续只用云端")
-            }
-            return
+        if (localFailures >= LOCAL_CIRCUIT_THRESHOLD && !localCircuitBroken) {
+            localCircuitBroken = true
+            Log.w(TAG, "本地引擎连续失败 $localFailures 次，熔断，后续只用云端")
         }
-        Log.w(TAG, "本地引擎失败 $localFailures 次，本次转云端")
     }
 }

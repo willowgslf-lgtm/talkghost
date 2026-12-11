@@ -498,6 +498,23 @@
       if (!el) return;
       el.classList.toggle('is-active', name === tab);
     });
+    // 封面补刷：真机 WebView 在 display:none 容器里发起的图片请求，容器转可见后
+    // 不会自动重试。发现页「最新」与书库都依赖这条路径，补刷只针对 naturalWidth=0
+    // 的真实封面（每张最多一次），已显示的图不动，不会产生闪烁或假图。
+    const active = screen(tab);
+    if (active && TG.ui && typeof TG.ui.refreshCovers === 'function') {
+      window.requestAnimationFrame(function () {
+        window.setTimeout(function () {
+          if (!active.classList.contains('is-active')) return;
+          TG.ui.refreshCovers(active);
+          // 延迟二次检查：隐藏容器里的图在部分 WebView 上既不完成也不报错，
+          // 此时 complete=false，需要强制补刷一次；每张图仍最多只补刷一次。
+          window.setTimeout(function () {
+            if (active.classList.contains('is-active')) TG.ui.refreshCovers(active, { force: true });
+          }, 1500);
+        }, 0);
+      });
+    }
   }
 
   function render(tab, root) {

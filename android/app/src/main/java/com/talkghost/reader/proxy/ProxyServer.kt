@@ -4,12 +4,18 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.res.AssetManager
 import android.util.Log
+import com.k2fsa.sherpa.onnx.OfflineTts
+import com.k2fsa.sherpa.onnx.OfflineTtsConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import com.talkghost.reader.tts.CompositeTtsEngine
+import com.talkghost.reader.tts.TtsModelDownloader
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FileReader
 import java.io.IOException
 import java.io.InputStream
@@ -18,6 +24,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -367,27 +375,138 @@ class AssetStaticProvider(private val assets: AssetManager) : StaticProvider {
 }
 
 /**
- * 离线 TTS 兼容壳（3.0.9 起只剩空实现）。
+ * 离线 TTS 引擎（3.1.4 恢复）：sherpa-onnx + Piper chaowen-int8。
  *
- * 产品决策改为纯云端音色：APK 不再打包 sherpa-onnx.aar 与 63MB 模型，
- * 因此本类不再引用任何 native 类，只保留 :tts 进程与 AIDL 的二进制契约。
- * 朗读统一由 CompositeTtsEngine → CloudTtsClient 完成；本壳永远报告不可用。
+ * 只运行在 `:tts` 独立进程：native OOM 只会杀子进程，主进程 WebView / 登录态无感。
+ * 模型不进 APK，由主进程 [TtsModelDownloader] 下载到共享 filesDir；本类只读文件。
+ * 单一离线音色「晓文」由 CompositeTtsEngine 透传到前端音色面板，标注「离线可用」。
  */
 class AndroidTtsEngine(context: Context) : TtsEngine {
 
-    /** 固定失败状态，供 TtsService.statusCode() 回报（3 = STATUS_FAILED）。 */
-    fun statusCode(): Int = 3
+    companion object {
+        private const val TAG = "TalkGhostOfflineTts"
+        const val LOCAL_VOICE_ID = "xiaowen_offline"
 
-    override fun isReady(): Boolean = false
+        private const val STATUS_IDLE = 0
+        private const val STATUS_READY = 2
+        private const val STATUS_FAILED = 3
+        private const val WAV_HEADER_SIZE = 44
+    }
 
-    override fun isModelLoaded(): Boolean = false
+    private val appContext = context.applicationContext
 
-    override fun preload() = Unit
+    /** native 引擎引用：构造昂贵，懒加载一次后在进程存活期复用。 */
+    @Volatile
+    private var tts: OfflineTts? = null
 
-    override fun voices(): List<TtsVoice> = emptyList()
+    @Volatile
+    private var nativeFailed = false
 
-    override fun synthesize(text: String, voice: String, rate: Float): TtsOutcome =
-        TtsOutcome.Failure(TtsFailKind.ENGINE)
+    private val lock = Any()
+
+    /** 供 TtsService.statusCode() 回报：0=idle 2=ready 3=failed。 */
+    fun statusCode(): Int = when {
+        nativeFailed -> STATUS_FAILED
+        tts != null -> STATUS_READY
+        else -> STATUS_IDLE
+    }
+
+    override fun isReady(): Boolean = TtsModelDownloader.isReady(appContext) && !nativeFailed
+
+    override fun isModelLoaded(): Boolean = tts != null
+
+    override fun preload() {
+        // 模型下载由主进程负责；这里只做进程内引擎预热，绝不阻塞 Binder 线程下载 13MB。
+        if (isReady()) ensureEngine()
+    }
+
+    override fun voices(): List<TtsVoice> = if (isReady()) {
+        listOf(
+            TtsVoice(
+                LOCAL_VOICE_ID,
+                "晓文（离线）",
+                "女",
+                listOf("离线可用", "本地", "女声"),
+            )
+        )
+    } else {
+        emptyList()
+    }
+
+    override fun synthesize(text: String, voice: String, rate: Float): TtsOutcome {
+        if (text.isBlank() || !isReady()) return TtsOutcome.Failure(TtsFailKind.ENGINE)
+        val engine = ensureEngine() ?: return TtsOutcome.Failure(TtsFailKind.ENGINE)
+        return try {
+            val audio = engine.generate(text = text, sid = 0, speed = rate.coerceIn(0.5f, 2.0f))
+            val wav = encodeWav(audio.samples, audio.sampleRate)
+            if (wav.size <= WAV_HEADER_SIZE) {
+                TtsOutcome.Failure(TtsFailKind.ENGINE)
+            } else {
+                TtsOutcome.Success(wav)
+            }
+        } catch (t: Throwable) {
+            // native 侧 malloc 失败通常直接杀进程；这里只兜 JVM 异常。
+            Log.e(TAG, "离线合成失败(${t.javaClass.simpleName})")
+            nativeFailed = true
+            TtsOutcome.Failure(TtsFailKind.ENGINE)
+        }
+    }
+
+    /** 懒加载 OfflineTts；模型目录来自共享 filesDir，绝不用 assets。 */
+    private fun ensureEngine(): OfflineTts? {
+        val current = tts
+        if (current != null) return current
+        if (nativeFailed || !TtsModelDownloader.isReady(appContext)) return null
+        return synchronized(lock) {
+            tts ?: try {
+                val dir = TtsModelDownloader.modelDir(appContext)
+                val config = OfflineTtsConfig(
+                    model = OfflineTtsModelConfig(
+                        vits = OfflineTtsVitsModelConfig(
+                            model = TtsModelDownloader.modelPath(appContext),
+                            lexicon = File(dir, "lexicon.txt").absolutePath,
+                            tokens = File(dir, "tokens.txt").absolutePath,
+                        ),
+                        numThreads = 2,
+                        debug = false,
+                    ),
+                    ruleFsts = TtsModelDownloader.ruleFsts(appContext),
+                )
+                OfflineTts(config = config).also {
+                    tts = it
+                    Log.i(TAG, "离线引擎加载完成: sampleRate=${it.sampleRate()}")
+                }
+            } catch (t: Throwable) {
+                nativeFailed = true
+                Log.e(TAG, "离线引擎构造失败(${t.javaClass.simpleName}): ${t.message}")
+                null
+            }
+        }
+    }
+
+    /** FloatArray → 16-bit PCM mono WAV（TtsService 按 WAV 写盘给前端播放）。 */
+    private fun encodeWav(samples: FloatArray, sampleRate: Int): ByteArray {
+        val dataBytes = samples.size * 2
+        val buffer = ByteBuffer.allocate(WAV_HEADER_SIZE + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        buffer.put("RIFF".toByteArray(Charsets.US_ASCII))
+        buffer.putInt(36 + dataBytes)
+        buffer.put("WAVE".toByteArray(Charsets.US_ASCII))
+        buffer.put("fmt ".toByteArray(Charsets.US_ASCII))
+        buffer.putInt(16)             // PCM chunk size
+        buffer.putShort(1.toShort())  // PCM format
+        buffer.putShort(1.toShort())  // mono
+        buffer.putInt(sampleRate)
+        buffer.putInt(sampleRate * 2) // byte rate = sampleRate * blockAlign
+        buffer.putShort(2.toShort())  // block align
+        buffer.putShort(16.toShort()) // bits per sample
+        buffer.put("data".toByteArray(Charsets.US_ASCII))
+        buffer.putInt(dataBytes)
+        for (sample in samples) {
+            val clipped = sample.coerceIn(-1.0f, 1.0f)
+            buffer.putShort((clipped * 32767.0f).toInt().toShort())
+        }
+        return buffer.array()
+    }
 }
 
 /** 进程级单例：代理随 App 启动（Application.onCreate 拉起），提供实际端口给 WebView 加载。 */
