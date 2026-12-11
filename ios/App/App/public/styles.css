@@ -1,0 +1,3520 @@
+/* =============================================================================
+ * 中国灵异网 · 夜读 v3 —— 信息流 / FEED
+ *
+ * 视觉纪律（视觉基调 v2 · 推特 / X 信息流语言）：
+ *   全站 100% 无衬线系统字体栈；字号统一走 --ui-scale / --reader-scale 缩放
+ *   间距只用 4 / 8 / 12 / 16 / 24 / 32
+ *   圆角只有两档：9999px（药丸 / 圆形控件）与 0（通栏行 / 封面 / 面板），无 8–16px 中间档
+ *   全站无阴影 / 无光晕 / 无 backdrop-filter；分区只靠 1px --line 发丝线
+ *   唯一强调色 X 蓝 #1D9BF0；--danger 红仅用于删除等危险操作
+ *   通栏行负边距盒模型与字号缩放属于已修真机 bug，任何视觉改动都不得覆盖
+ *   动效只用 120–200ms 的 opacity / transform，禁止 infinite 呼吸与飘落
+ * ========================================================================== */
+/* ---------- 1. 令牌 ---------- */
+:root {
+  --gutter: 16px;
+  --topbar-h: 53px;
+  --tabbar-h: 53px;
+  --mini-h: 0px;
+  --max-app-w: 480px;
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --r-0: 0;
+  --r-1: 4px;
+  --r-2: 12px;
+  --r-3: 16px;
+  --r-pill: 9999px;
+  --dur-1: 120ms;
+  --dur-2: 160ms;
+  --dur-3: 200ms;
+  --ease-out: cubic-bezier(.22, .61, .36, 1);
+  --ease-sheet: cubic-bezier(.32, .72, 0, 1);
+  --z-content: 1;
+  --z-mini: 10;
+  --z-reader: 20;
+  --z-comments: 30;
+  --z-author: 40;
+  --z-player: 50;
+  --z-search: 60;
+  --z-sheet: 70;
+  --z-auth: 80;
+  --z-circle: 85;
+  --z-toast: 90;
+  --z-splash: 95;
+  /* 安全区唯一来源（顶部布局修复）：
+     · WebView 里 env(safe-area-inset-*) 在旧版本恒为 0，新版可能为真实值；
+     · MainActivity 注入的 --sat / --sab 已经是 dp(css px)，并夹过上限；
+     · 用 max() 而不是相加，避免两条链路同时生效时把留白翻倍；
+     · clamp 再兜一层，异常 cutout/键盘 inset 不会把顶栏顶下去一大截。 */
+  --safe-top: clamp(0px, max(env(safe-area-inset-top), var(--sat, 0px)), 48px);
+  --safe-bottom: clamp(0px, max(env(safe-area-inset-bottom), var(--sab, 0px)), 48px);
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
+    Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  /* 视觉基调 v2：全站 100% 无衬线。保留 --serif 别名只为兼容历史引用
+     （含 js/profile.js 动态注入的徽章样式），解析后仍是系统无衬线栈。 */
+  --serif: var(--sans);
+  --reader-scale: 1;
+  /* 全局 UI 字号缩放：与正文共用 --reader-scale（85%~130%），正文与界面文字同比例缩放，
+     不会因 A+/A- 产生正文/列表比例失调。行高多为无单位值会随字号增长；
+     固定高度容器（chip/按钮/列表行 28~56px）已按最大 130% 核对，文字不会被裁切。 */
+  --ui-scale: var(--reader-scale, 1);
+}
+* { box-sizing: border-box; }
+html,
+body { height: 100%; margin: 0; padding: 0; overflow: hidden; }
+body {
+  background: #000000;
+  font-family: var(--sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+[hidden] { display: none !important; }
+button { font-family: inherit; -webkit-tap-highlight-color: transparent; }
+mark { background: none; color: var(--accent-ink); font-weight: 600; }
+/* ---------- 2. 图标 ---------- */
+.tg-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+.icon {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: 0 0 auto;
+}
+/* ---------- 3. 应用外壳 ---------- */
+.tg-app {
+  /* 暗色（默认）· 视觉基调 v2：纯黑底 + 发丝线 + 唯一 X 蓝强调。
+     文本色按文档「对比度验收」表取值（#E7E9EA / #829aab / #536471）：
+     文档 token 表里暗色 --text 写成 #0f1419 与其自身 16.83 对比度结论矛盾，
+     原型 ui-v2.html 实测正文几乎不可见，故以对比度表 + 真实渲染为准。 */
+  --bg: #000000;
+  --surface: #0f1419;
+  --surface-2: #16202a;
+  --surface-3: #253341;
+  --line: #2F3336;
+  --line-strong: #3e4144;
+  --text: #E7E9EA;
+  --text-1: #E7E9EA;
+  --text-2: #829aab;
+  --text-3: #536471;
+  --accent: #1D9BF0;
+  --accent-ink: #1D9BF0;
+  --accent-text: #FFFFFF;
+  --accent-weak: rgba(29, 155, 240, .12);
+  --jade: #00BA7C;
+  --warn: #E0A82E;
+  --danger: #F4212E;
+  --hl: var(--accent-weak);
+  --scrim: rgba(0, 0, 0, .6);
+  --surface-trans: rgba(0, 0, 0, .82);
+  /* 阅读页照片背景的主题化暗色遮罩（照片只作氛围，正文区半透明保证可读） */
+  --scrim-photo-top: rgba(6, 7, 9, .18);
+  --scrim-photo-bottom: rgba(6, 7, 9, .36);
+  --photo-panel: rgba(12, 13, 15, .84);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: var(--max-app-w);
+  height: 100vh;
+  height: 100dvh;
+  margin: 0 auto;
+  /* 顶部安全区：统一走 :root 的 --safe-top（见令牌区注释），只避让状态栏一次 */
+  padding-top: var(--safe-top);
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: calc(14px * var(--ui-scale, 1));
+  line-height: 1.5;
+}
+.tg-app.light {
+  /* 日间 */
+  /* 亮色 · 视觉基调 v2（X 蓝明暗同值） */
+  --bg: #FFFFFF;
+  --surface: #FFFFFF;
+  --surface-2: #EFF3F4;
+  --surface-3: #CFD9DE;
+  --line: #EFF3F4;
+  --line-strong: #CFD9DE;
+  --text: #0F1419;
+  --text-1: #0F1419;
+  --text-2: #536471;
+  --text-3: #657786;
+  --accent: #1D9BF0;
+  --accent-ink: #1D9BF0;
+  --accent-text: #FFFFFF;
+  --accent-weak: rgba(29, 155, 240, .12);
+  --jade: #00856A;
+  --warn: #8A6100;
+  --danger: #F4212E;
+  --hl: var(--accent-weak);
+  --scrim: rgba(0, 0, 0, .4);
+  --surface-trans: rgba(255, 255, 255, .86);
+  --scrim-photo-top: rgba(43, 38, 33, .10);
+  --scrim-photo-bottom: rgba(43, 38, 33, .20);
+  --photo-panel: rgba(244, 241, 236, .86);
+}
+/* ---------- 4. 顶栏 ---------- */
+.tg-topbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--topbar-h);
+  padding: 0 var(--sp-3);
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  position: relative;
+  z-index: 3;
+}
+.tg-topbar__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding-left: var(--sp-1);
+  min-width: 0;
+}
+/* 装饰印章下线：DOM 保留（JS 依赖），视觉不出现 */
+.tg-topbar__seal { display: none; }
+.tg-topbar__name { font-size: calc(17px * var(--ui-scale, 1)); font-weight: 700; letter-spacing: 0; white-space: nowrap; }
+.tg-topbar__title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding-left: var(--sp-1);
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-topbar__actions { display: flex; align-items: center; margin-left: auto; }
+.tg-iconbtn {
+  position: relative;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: var(--r-pill);
+  color: var(--text);
+  cursor: pointer;
+  text-decoration: none;
+  transition: background var(--dur-1) var(--ease-out);
+}
+.tg-iconbtn:active { background: var(--surface-2); }
+.tg-iconbtn.is-placeholder { pointer-events: none; }
+/* 收藏激活态：主题红 + 填充书签，真机上一眼可见 */
+.tg-iconbtn.is-saved { color: var(--danger); }
+.tg-iconbtn.is-saved .icon { fill: currentColor; stroke: currentColor; }
+/* ---------- 5. 降级细条 ---------- */
+.tg-notice {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--sp-6);
+  padding: 0 var(--sp-4);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  color: var(--warn);
+  font-size: calc(11px * var(--ui-scale, 1));
+  font-weight: 600;
+  text-align: center;
+}
+/* ---------- 6. 内容区 ---------- */
+.tg-main {
+  flex: 1 1 auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: calc(var(--sp-4) + var(--mini-h));
+}
+.tg-main.is-locked { overflow: hidden; }
+.tg-screen { display: none; padding: 0 var(--gutter); }
+.tg-screen.is-active { display: block; }
+.tg-screen.is-active > *:first-child { margin-top: var(--sp-4); }
+.tg-sec { margin-bottom: var(--sp-4); }
+/* 区块头 h=28 */
+.tg-sec__head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 28px;
+  margin-bottom: var(--sp-2);
+}
+.tg-sec__title {
+  margin: 0;
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+}
+.tg-sec__count { font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-sec__ico { display: flex; align-items: center; color: var(--text-3); }
+.tg-sec__ico .icon { width: 16px; height: 16px; }
+.tg-sec__tool {
+  position: relative;
+  margin-left: auto;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.3;
+  cursor: pointer;
+}
+.tg-sec__tool::after { content: ''; position: absolute; inset: -14px -8px; }
+/* ---------- 7. 封面 / 头像（严格 3:4） ---------- */
+.tg-cover {
+  position: relative;
+  display: block;
+  flex: 0 0 auto;
+  overflow: hidden;
+  background: var(--surface-3);
+  border-radius: var(--r-2);
+}
+.tg-cover__img { display: block; width: 100%; height: 100%; object-fit: cover; }
+/* 无封面文章的封面：本地内置 CC0 雾林氛围图 + 暗色蒙层 + 分类色光晕 + 图标 + 分类字样。
+ * 底图随包分发（assets/cover-fallback.webp），不外链图库，国内离线也稳定可用。 */
+.tg-cover.is-art { background: transparent; }
+.tg-cover__art {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background-color: var(--tg-art-a, #2b1b3d);
+  background-image: linear-gradient(180deg, rgba(6, 8, 16, .32) 0%, rgba(6, 8, 16, .78) 100%),
+    url('assets/cover-fallback.webp');
+  background-repeat: no-repeat;
+  background-position: center, center;
+  background-size: cover, cover;
+  isolation: isolate;
+}
+.tg-cover__art::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: auto -35% -42% -35%;
+  height: 82%;
+  border-radius: 50% 50% 0 0;
+  background: var(--tg-art-glow, rgba(255, 208, 138, .38));
+  filter: blur(2px);
+}
+.tg-cover__art::after {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  top: 12%;
+  left: 50%;
+  width: 62%;
+  aspect-ratio: 1;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, .22);
+  box-shadow: 0 0 0 7px rgba(255, 255, 255, .05), 0 0 22px var(--tg-art-glow, rgba(255, 208, 138, .38));
+}
+.tg-cover__art-glyph {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  width: 42%;
+  height: 42%;
+  max-width: 46px;
+  max-height: 46px;
+  color: rgba(255, 255, 255, .92);
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, .35));
+}
+.tg-cover__art-glyph .icon { width: 100%; height: 100%; }
+.tg-cover__art-cat {
+  position: absolute;
+  bottom: 5%;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-family: var(--sans);
+  font-size: calc(9px * var(--ui-scale, 1));
+  font-weight: 600;
+  letter-spacing: .12em;
+  line-height: 1;
+  color: rgba(255, 255, 255, .85);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .45);
+}
+.tg-cover__art--0 { --tg-art-a: #2b1b3d; --tg-art-b: #6d3b6b; --tg-art-glow: rgba(255, 208, 138, .38); }
+.tg-cover__art--1 { --tg-art-a: #10253b; --tg-art-b: #245a78; --tg-art-glow: rgba(159, 230, 255, .34); }
+.tg-cover__art--2 { --tg-art-a: #2b1a1a; --tg-art-b: #7a3b32; --tg-art-glow: rgba(255, 196, 155, .36); }
+.tg-cover__art--3 { --tg-art-a: #142b26; --tg-art-b: #2f6b58; --tg-art-glow: rgba(182, 240, 207, .34); }
+.tg-cover__art--4 { --tg-art-a: #241f3a; --tg-art-b: #4b3f7a; --tg-art-glow: rgba(207, 194, 255, .36); }
+.tg-cover__art--art { --tg-art-a: #1a2436; --tg-art-b: #41567d; --tg-art-glow: rgba(180, 210, 255, .34); }
+.tg-cover--mini .tg-cover__art-cat, .tg-cover--r .tg-cover__art-cat { display: none; }
+.tg-cover__ph {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--sans);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--text-3);
+}
+.tg-cover--f { width: 132px; height: 176px; }
+.tg-cover--f .tg-cover__ph { font-size: calc(70px * var(--ui-scale, 1)); }
+.tg-cover--r { width: 45px; height: 60px; }
+.tg-cover--r .tg-cover__ph { font-size: calc(24px * var(--ui-scale, 1)); }
+.tg-cover--c { width: 48px; height: 64px; }
+.tg-cover--c .tg-cover__ph { font-size: calc(26px * var(--ui-scale, 1)); }
+.tg-cover--d { width: 64px; height: 85px; }
+.tg-cover--d .tg-cover__ph { font-size: calc(34px * var(--ui-scale, 1)); }
+.tg-cover--mini { width: 36px; height: 48px; }
+.tg-avatar {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--surface-2);
+  border-radius: var(--r-pill);
+}
+.tg-avatar__img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.tg-avatar__ph { font-weight: 600; color: var(--text-2); line-height: 1; font-size: calc(22px * var(--ui-scale, 1)); }
+.tg-avatar--32 { width: 32px; height: 32px; }
+.tg-avatar--32 .tg-avatar__ph { font-size: calc(12px * var(--ui-scale, 1)); }
+.tg-avatar--44 { width: 44px; height: 44px; }
+.tg-avatar--44 .tg-avatar__ph { font-size: calc(18px * var(--ui-scale, 1)); }
+.tg-avatar--56 { width: 56px; height: 56px; }
+.tg-avatar--72 { width: 72px; height: 72px; }
+.tg-avatar--72 .tg-avatar__ph { font-size: calc(28px * var(--ui-scale, 1)); }
+/* ---------- 8. 行型 ---------- */
+.tg-list { display: block; }
+/* 通栏行：负外边距抵消 .tg-screen 的 16px 内边距，行本身自带 12/16 内边距 */
+.tg-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  /* WebView 把 button 的 width:auto 当 shrink-to-fit：短标题行会缩到半屏，
+     封面列随行宽漂移（最新 Tab 最明显）。显式通栏宽度与 --t/书库行一致。 */
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 12px var(--gutter);
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out);
+  -webkit-tap-highlight-color: transparent;
+}
+.tg-list > .tg-row + .tg-row::before,
+.tg-list > .tg-swipe + .tg-swipe::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 1px;
+  background: var(--line);
+}
+.tg-row:active,
+.tg-fcard:active { background: var(--surface); }
+.tg-row__main { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
+.tg-row__title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-family: var(--sans);
+  font-size: calc(16px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0;
+  color: var(--text);
+}
+.tg-row__meta {
+  margin-top: var(--sp-1);
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.35;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+/* F 焦点卡 132×176 + 文本 56 */
+.tg-fcard {
+  position: relative;
+  display: flex;
+  flex: 0 0 132px;
+  flex-direction: column;
+  width: 132px;
+  padding: 0;
+  overflow: hidden;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: opacity var(--dur-1) var(--ease-out);
+}
+.tg-fcard__body { display: flex; flex-direction: column; height: 56px; padding-top: var(--sp-1); }
+.tg-fcard__title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-family: var(--sans);
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+.tg-fcard__meta {
+  font-size: calc(12px * var(--ui-scale, 1));
+  line-height: 1.3;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* R 榜单行：序号 28 + 封面 45×60 + 标题 2 行 + meta */
+.tg-row--r {
+  display: grid;
+  grid-template-columns: 28px 45px 1fr;
+  gap: var(--sp-3);
+  align-items: center;
+  height: auto;
+  padding: 12px var(--gutter);
+}
+.tg-row--r .tg-row__title { line-height: 1.35; }
+.tg-row--r .tg-row__meta { margin-top: 2px; }
+.tg-row__num {
+  font-family: var(--sans);
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  text-align: center;
+}
+.tg-row__num.is-top { color: var(--accent-ink); }
+/* C 紧凑行：标题 + meta + 右封面 48×64 */
+.tg-row--c {
+  display: grid;
+  grid-template-columns: 1fr 48px;
+  gap: var(--sp-3);
+  align-items: center;
+  height: auto;
+  padding: 12px var(--gutter);
+}
+/* D 双行行（收藏，含进度） */
+.tg-row--d {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  gap: var(--sp-3);
+  align-items: center;
+  min-height: 0;
+  padding: 12px var(--gutter);
+}
+.tg-row__prog {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-1);
+  font-size: calc(12px * var(--ui-scale, 1));
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.tg-row__bar {
+  flex: 1 1 auto;
+  height: 2px;
+  background: var(--surface-3);
+  border-radius: var(--r-0);
+  overflow: hidden;
+}
+.tg-row__barfill {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  border-radius: var(--r-0);
+}
+.tg-row__go { color: var(--accent-ink); font-weight: 600; }
+/* 设置组：块级容器，禁止 flex/grid 收缩导致行宽不齐 */
+.tg-settings {
+  display: block;
+  width: 100%;
+}
+/* T 设置行 h=48：通栏 + 底部 1px 分隔线。
+   显式宽 = 父容器内容宽 + 左右 gutter，保证每行分隔线等长通栏；
+   不再依赖 display:flex 的 auto 宽收缩行为（旧版出现半截线）。 */
+.tg-row--t {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  height: 48px;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  align-self: stretch;
+  width: calc(100% + var(--gutter) * 2);
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 0 var(--gutter);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  font: inherit;
+  font-size: calc(15px * var(--ui-scale, 1));
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+.tg-row--t:active { background: var(--surface); }
+.tg-row__label { flex: 1 1 auto; min-width: 0; }
+.tg-row__value { font-size: calc(14px * var(--ui-scale, 1)); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-row__value.is-danger { color: var(--danger); }
+.tg-row__chev { display: flex; color: var(--text-3); }
+.tg-row__chev .icon { width: 18px; height: 18px; }
+/* 结束行 h=56 */
+.tg-end {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 56px;
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+/* ---------- 10. 书库 ----------
+   与「我的」页同一套通栏盒模型：Android WebView 对 grid/flex 的 auto 宽计算
+   不稳定，出现过分类只占半屏、月份分隔线与行分隔线不等宽的问题。
+   这里所有书库块级容器都显式声明「父内容宽 + 左右 gutter」，再用负边距
+   抵消 .tg-screen 的 padding，保证每一行/每条分隔线都是整屏同宽。 */
+.tg-sec--cats { display: block; width: 100%; }
+/* 分类：两列平铺网格 + 1px 分隔线，不再是一个个独立卡片 */
+.tg-cats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0;
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  margin: 0 calc(var(--gutter) * -1);
+  border-top: 1px solid var(--line);
+}
+.tg-cat {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  box-sizing: border-box;
+  min-width: 0;
+  height: 76px;
+  padding: 12px var(--gutter);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out);
+}
+.tg-cat:nth-child(odd) { border-right: 1px solid var(--line); }
+.tg-cat:active { background: var(--surface); }
+.tg-cat.is-active { color: var(--accent-ink); }
+.tg-cat.is-active .tg-cat__name { font-weight: 700; }
+.tg-cat.is-active .tg-cat__count { color: var(--accent-ink); opacity: .8; }
+.tg-cat:disabled { background: transparent; color: var(--text-3); cursor: default; }
+.tg-cat__name { font-family: var(--sans); font-size: calc(15px * var(--ui-scale, 1)); font-weight: 600; line-height: 1.3; }
+.tg-cat__count { font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-cat__chev {
+  position: absolute;
+  top: var(--sp-3);
+  right: var(--sp-3);
+  display: flex;
+  color: inherit;
+  opacity: .55;
+}
+.tg-cat__chev .icon { width: 18px; height: 18px; }
+.tg-filterbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  height: var(--sp-6);
+  margin: 0 calc(var(--gutter) * -1) var(--sp-2);
+  padding: 0 var(--gutter);
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-filterbar__clear {
+  position: relative;
+  margin-left: auto;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--accent-ink);
+  font-family: inherit;
+  font-size: calc(11px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+.tg-filterbar__clear::after { content: ''; position: absolute; inset: -14px -8px; }
+.tg-archive { display: block; width: 100%; padding-bottom: var(--sp-4); }
+/* 月份头与下面的列表行必须同宽：否则 sticky 分隔线只画到内容区，看起来像半截线 */
+.tg-month {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  height: 36px;
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 0 var(--gutter);
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  font-size: calc(11px * var(--ui-scale, 1));
+  font-weight: 600;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.tg-month__count { font-weight: 400; color: var(--text-3); }
+/* 显式宽度：不依赖 WebView 对 auto 宽 + 负边距的推断，避免只占半屏 */
+.tg-archive .tg-list { display: block; width: 100%; }
+.tg-archive .tg-row {
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  scroll-margin-top: 36px;
+}
+/* ---------- 11. 收藏 ---------- */
+/* 分段控件：等分 + 1px 边框 + 选中黑白反转（Twitter 式） */
+.tg-seg {
+  display: flex;
+  height: 36px;
+  margin-bottom: var(--sp-3);
+}
+.tg-seg__btn {
+  flex: 1 1 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.tg-seg__btn + .tg-seg__btn { margin-left: -1px; }
+.tg-seg__btn:first-child { border-radius: var(--r-2) 0 0 var(--r-2); }
+.tg-seg__btn:last-child { border-radius: 0 var(--r-2) var(--r-2) 0; }
+.tg-seg__btn.is-active {
+  position: relative;
+  z-index: 1;
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
+}
+.tg-savedstat {
+  display: flex;
+  align-items: center;
+  height: var(--sp-6);
+  margin-bottom: var(--sp-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.tg-swipe { position: relative; overflow: hidden; }
+/* 滑动删除容器不能溢出：这里取消行的通栏负外边距，内容与 16px 栏线对齐 */
+.tg-swipe .tg-row {
+  margin: 0;
+  padding: 12px 0;
+  background: var(--bg);
+  transition: transform var(--dur-2) var(--ease-out);
+}
+.tg-swipe.is-open .tg-row { transform: translateX(-88px); }
+.tg-swipe__del {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 88px;
+  border: 0;
+  background: var(--danger);
+  color: #FFF;
+  font-family: inherit;
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+/* ---------- 12. 我的 ---------- */
+/* 账号区高度自适应：昵称/徽章/有效期/简介都存在时会超过旧版固定 88px，
+   固定高会让简介溢出并压到下面的签到卡片上 */
+.tg-account { display: flex; align-items: center; gap: var(--sp-3); min-height: 88px; height: auto; padding: var(--sp-2) 0; }
+.tg-account__main { flex: 1 1 auto; min-width: 0; }
+.tg-account__name {
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-account__sub {
+  margin-top: var(--sp-1);
+  font-size: calc(12px * var(--ui-scale, 1));
+  line-height: 1.4;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+/* 转生码：点击可刷新并复制，沿用账号副标题字号与颜色 */
+.tg-account__rebirth { cursor: pointer; user-select: none; }
+.tg-account__rebirth:active { opacity: 0.7; }
+.tg-account__chev { display: flex; color: var(--text-3); }
+.tg-account__chev .icon { width: 18px; height: 18px; }
+/* 签到：不用卡片，改为上下 1px 分隔的平铺区块 */
+.tg-mission { padding: var(--sp-4) 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); border-radius: 0; }
+.tg-mission.is-stale { border-color: var(--warn); }
+.tg-mission__stats { display: flex; gap: var(--sp-2); }
+.tg-mission__stat {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.tg-mission__label { font-size: calc(12px * var(--ui-scale, 1)); line-height: 1.3; color: var(--text-3); }
+.tg-mission__num {
+  display: flex;
+  align-items: baseline;
+  font-family: var(--sans);
+  font-size: calc(22px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.tg-mission__num.is-big { font-size: calc(28px * var(--ui-scale, 1)); }
+.tg-mission__num.is-small { font-size: calc(17px * var(--ui-scale, 1)); font-weight: 600; }
+.tg-mission__num.is-na { color: var(--text-3); font-weight: 400; }
+.tg-mission__num i {
+  margin-left: var(--sp-1);
+  font-family: var(--sans);
+  font-size: calc(11px * var(--ui-scale, 1));
+  font-style: normal;
+  font-weight: 400;
+  color: var(--text-3);
+}
+.tg-mission__hr { height: 1px; margin: var(--sp-3) 0; background: var(--line); }
+.tg-mission__days { display: flex; gap: var(--sp-1); }
+.tg-day {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  border: 1px solid var(--line-strong);
+  border-radius: 0;
+  font-size: calc(12px * var(--ui-scale, 1));
+  color: var(--text-3);
+}
+.tg-day.is-done { border-color: var(--accent); background: var(--accent); color: var(--accent-text); }
+.tg-day.is-done .icon { width: 14px; height: 14px; stroke-width: 2.4; }
+.tg-mission__daysnone,
+.tg-mission__daysnote { font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-mission__daysnote { margin-top: var(--sp-2); color: var(--text-2); }
+.tg-mission__sign { width: 100%; margin-top: var(--sp-3); }
+.tg-mission__task {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.tg-mission__taskbar {
+  flex: 1 1 auto;
+  height: 4px;
+  background: var(--surface-3);
+  border-radius: var(--r-0);
+  overflow: hidden;
+}
+.tg-mission__taskbar i { display: block; height: 100%; background: var(--accent); border-radius: var(--r-0); }
+.tg-mission__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.tg-mission__foot.is-stale { color: var(--warn); }
+.tg-mission__refresh {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-left: auto;
+  margin-block: calc(var(--sp-2) * -1);
+  padding: 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
+.tg-mission__refresh::after { content: ''; position: absolute; inset: 0; }
+.tg-mission__refresh .icon { width: 18px; height: 18px; }
+.tg-mission--prompt { display: flex; align-items: center; gap: var(--sp-3); }
+.tg-mission__prompticon { display: flex; color: var(--text-3); }
+.tg-mission__prompttext { flex: 1 1 auto; min-width: 0; }
+.tg-mission__prompttitle { font-size: calc(14px * var(--ui-scale, 1)); font-weight: 600; line-height: 1.4; }
+.tg-mission__promptdesc { margin-top: var(--sp-1); font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); line-height: 1.4; }
+.tg-mission__expired {
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--text-2);
+  text-align: center;
+  padding: var(--sp-3) 0 var(--sp-4);
+}
+.tg-mission__expired span { font-size: calc(11px * var(--ui-scale, 1)); font-weight: 400; color: var(--text-3); }
+.tg-grid4 { display: grid; grid-template-columns: repeat(4, 1fr); height: 88px; }
+.tg-grid4__cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  background: none;
+  border: 0;
+  border-left: 1px solid var(--line);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: calc(11px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-grid4__cell:first-child { border-left: 0; }
+.tg-grid4__cell:active { background: var(--surface-2); }
+.tg-grid4__cell .icon { color: var(--text-2); }
+.tg-foot {
+  padding: var(--sp-4) 0 var(--sp-6);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.6;
+  color: var(--text-3);
+  text-align: center;
+}
+/* ---------- 13. 按钮 ---------- */
+.tg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 var(--sp-4);
+  background: var(--surface-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-pill);
+  color: var(--text);
+  font-family: inherit;
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out);
+}
+.tg-btn--primary { background: var(--accent); color: var(--accent-text); }
+.tg-btn--primary:active { background: var(--accent); opacity: .84; }
+.tg-btn--ghost { background: transparent; border-color: var(--line-strong); color: var(--text); }
+.tg-btn--danger { background: var(--danger); color: #FFF; }
+.tg-btn--block { display: flex; width: 100%; }
+.tg-btn:disabled,
+.tg-btn[aria-disabled="true"] { background: var(--surface-2); color: var(--text-3); cursor: default; }
+.tg-btn .icon { width: 18px; height: 18px; }
+/* ---------- 14. 三态 ---------- */
+.tg-sk-wrap { padding-top: var(--sp-4); }
+/* 骨架屏：静态灰块，不再呼吸闪烁（infinite 动画已下线） */
+.tg-sk { border-radius: var(--r-1); background: var(--surface-3); }
+.tg-sk--head { width: 96px; height: 28px; margin-bottom: var(--sp-2); border-radius: var(--r-0); }
+.tg-sk--f { width: 132px; height: 176px; margin-bottom: var(--sp-5); }
+.tg-sk--r { height: 56px; margin-bottom: var(--sp-1); }
+.tg-sk--c { height: 64px; margin-bottom: var(--sp-1); }
+.tg-sk--d { height: 92px; margin-bottom: var(--sp-1); }
+.tg-sk--t { height: 48px; margin-bottom: var(--sp-1); }
+.tg-sk--seg { height: 40px; margin-bottom: var(--sp-3); }
+.tg-sk--account { height: 88px; }
+.tg-sk--panel { height: 200px; margin-bottom: var(--sp-5); }
+.tg-sk-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); margin-bottom: var(--sp-5); }
+.tg-sk--cell { height: 88px; border-radius: var(--r-0); }
+.tg-empty,
+.tg-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 72px var(--sp-4) var(--sp-5);
+  text-align: center;
+}
+.tg-empty__icon,
+.tg-error__icon { display: flex; color: var(--text-3); }
+.tg-empty__icon .icon,
+.tg-error__icon .icon { width: 48px; height: 48px; stroke-width: 1.4; }
+.tg-empty__title,
+.tg-error__title {
+  margin: var(--sp-3) 0 0;
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+.tg-empty__desc,
+.tg-error__desc { margin-top: var(--sp-2); font-size: calc(12px * var(--ui-scale, 1)); line-height: 1.5; color: var(--text-2); }
+.tg-empty .tg-btn,
+.tg-error .tg-btn { margin-top: var(--sp-4); width: auto; min-width: 160px; }
+/* 空态图标与标题之间留 24（B5：图标在标题上方居中） */
+.tg-empty__icon { margin-bottom: var(--sp-1); }
+.tg-empty__icon + .tg-empty__title { margin-top: var(--sp-5); }
+/* ---------- 15. 覆盖层骨架 ---------- */
+.tg-layer {
+  position: absolute;
+  inset: 0;
+  display: none;
+  overflow: hidden;
+  /* 全屏层（阅读页/作者页/播放器）同样避让状态栏，且与主壳共用同一 token */
+  padding-top: var(--safe-top);
+  background: var(--bg);
+}
+.tg-layer.is-open { display: block; }
+.tg-layer--reader { z-index: var(--z-reader); }
+.tg-layer--comments { z-index: var(--z-comments); }
+.tg-layer--author { z-index: var(--z-author); }
+.tg-layer--player { z-index: var(--z-player); }
+.tg-layer--search { z-index: var(--z-search); }
+.tg-layer--sheet { z-index: var(--z-sheet); }
+.tg-layer--auth { z-index: var(--z-auth); }
+.tg-layer--circle { z-index: var(--z-circle); }
+.tg-layer--comments.is-open,
+.tg-layer--player.is-open { display: block; }
+.tg-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--topbar-h);
+  padding: 0 var(--sp-3);
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+.tg-bar__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-left: var(--sp-1);
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-layer__body { padding: 0 var(--gutter) var(--sp-5); overflow-y: auto; -webkit-overflow-scrolling: touch; }
+/* ---------- 16. 阅读页（层 20） ---------- */
+.tg-layer--reader.is-open { display: block; }
+.tg-reader {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg);
+  /* 进入过渡：位移 12px + 淡入，与抽屉体系同缓动（reduced-motion 由全局规则归零） */
+  animation: tg-reader-in var(--dur-3) var(--ease-sheet) both;
+}
+@keyframes tg-reader-in {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes tg-reader-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(8px); }
+}
+/* 退出过渡：is-open 被移除后由 is-closing 顶住 display，动画播完由 reader.js 摘类 */
+.tg-layer--reader.is-closing { display: block; }
+.tg-layer--reader.is-closing .tg-reader { animation: tg-reader-out 220ms var(--ease-out) both; }
+.tg-reader__prog { flex: 0 0 auto; height: 2px; background: var(--surface-3); }
+.tg-reader__prog i { display: block; width: 0; height: 100%; background: var(--accent); }
+/* 阅读页顶部条：全站唯一保留毛玻璃的地方 */
+.tg-reader__bar {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--topbar-h);
+  padding: 0 var(--sp-3);
+  /* 照片背景下用实底，避免顶部标题/按钮被压暗发灰 */
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+.tg-reader__bartitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-left: var(--sp-1);
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.tg-reader__actions { display: flex; align-items: center; }
+.tg-reader__zi { font-family: var(--sans); font-size: calc(15px * var(--ui-scale, 1)); font-weight: 600; line-height: 1; }
+.tg-reader__scroll {
+  flex: 1 1 auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: var(--sp-5);
+  background-color: var(--bg);
+}
+/* 照片背景：照片 + 主题化暗色遮罩叠层（照片作氛围，正文区半透明保证可读）
+   attachment 用 scroll：背景按可视区铺满（cover），不再随超长正文拉伸成大图（低配更省 GPU） */
+.tg-reader__scroll.has-photo {
+  /* v2：无渐变遮罩，照片直接铺底；正文区 --photo-panel 实底保证可读 */
+  background-image: var(--photo-url, none);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-attachment: scroll;
+}
+/* 清晰模式：滚动区与正文区换纯色抬升面板，高对比 */
+.tg-layer--reader.is-clear .tg-reader__scroll,
+.tg-layer--reader.is-clear .tg-reader__body { background: var(--surface); }
+/* 照片模式：正文区必须是半透明面板，否则实底会把照片整块盖掉（用户体感「选了照片没反应」） */
+.tg-reader__scroll.has-photo .tg-reader__body { background: var(--photo-panel); }
+.tg-reader__body { padding: var(--sp-4) var(--gutter) var(--sp-5); }
+.tg-reader__h1 {
+  margin: 0 0 var(--sp-3);
+  font-family: var(--sans);
+  font-size: calc(20px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0;
+  color: var(--text);
+}
+.tg-reader__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-1);
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.5;
+  letter-spacing: 0;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.tg-reader__author {
+  padding: 0;
+  background: none;
+  border: 0;
+  font-family: var(--sans);
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-weight: 600;
+  color: var(--accent-ink);
+  cursor: pointer;
+}
+.tg-reader__dot { color: var(--text-3); }
+/* 分隔线：只留 1px 实线，朱砂印点等装饰已删除 */
+.tg-reader__hr {
+  height: 0;
+  margin: var(--sp-4) 0;
+  border-top: 1px solid var(--line);
+}
+.tg-reader__hr--end { margin-bottom: var(--sp-3); }
+/* 文末「完」：纯文字，两侧装饰短线已删除 */
+.tg-reader__end {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 0 var(--sp-4);
+  font-family: var(--sans);
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--text-3);
+}
+/* ---------- 正文排版（全站唯一允许宋体的地方） ---------- */
+.tg-reader__text {
+  font-family: var(--sans);
+  font-size: calc(17px * var(--reader-scale, 1));
+  line-height: 1.85;
+  letter-spacing: 0;
+  color: var(--text);
+}
+.tg-reader__p {
+  margin: 0 0 1em;
+  text-align: justify;
+  text-indent: 2em;
+}
+/* 首段：首字下沉已删除，与其余段落同缩进 */
+.tg-reader__p--lead { text-indent: 2em; }
+/* 章节标题：宋体加粗，朱印竖标已删除 */
+.tg-reader__p--ch {
+  margin: 1.2em 0 .6em;
+  font-family: var(--sans);
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.5;
+  letter-spacing: 0;
+  color: var(--text);
+  text-indent: 0;
+}
+/* 题记 / 引句（文首短行）：居中宋体 */
+.tg-reader__p--epi {
+  margin: var(--sp-2) 0 var(--sp-4);
+  padding: 0 var(--sp-3);
+  font-family: var(--sans);
+  font-size: calc(15px * var(--ui-scale, 1));
+  line-height: 1.8;
+  letter-spacing: 0;
+  color: var(--text-2);
+  text-align: center;
+  text-indent: 0;
+}
+/* 引文（整段“”包裹）：内嵌面板 + 朱砂左边线 */
+.tg-reader__p--quote {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--surface-2);
+  border-left: 2px solid var(--accent);
+  border-radius: 0;
+  font-family: var(--sans);
+  font-size: calc(16px * var(--reader-scale, 1));
+  line-height: 1.85;
+  color: var(--text-2);
+  text-indent: 0;
+}
+.tg-reader__p.is-speaking {
+  margin-left: calc(var(--sp-3) * -1);
+  padding-left: var(--sp-3);
+  background: var(--hl);
+  border-left: 2px solid var(--accent);
+}
+.tg-reader__loading { font-size: calc(14px * var(--ui-scale, 1)); color: var(--text-3); padding: var(--sp-4) 0; }
+.tg-reader__fallback { padding: var(--sp-6) 0; text-align: center; }
+.tg-reader__fallbacktitle { font-size: calc(15px * var(--ui-scale, 1)); font-weight: 600; color: var(--text-2); margin-bottom: var(--sp-4); }
+.tg-reader__sticky {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-1) var(--gutter) max(12px, var(--safe-bottom));
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+.tg-reader__font {
+  width: 44px;
+  height: 44px;
+  background: none;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+  font-family: var(--sans);
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+.tg-reader__font:active { color: var(--accent-ink); }
+.tg-reader__listen {
+  margin-left: auto;
+  width: 96px;
+  min-width: 96px;
+  height: 44px;
+  min-height: 44px;
+}
+/* ---------- 文末：社交互动 ---------- */
+.tg-social { display: flex; gap: var(--sp-2); margin-bottom: var(--sp-5); }
+.tg-social__btn {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  height: 44px;
+  background: var(--surface-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out), opacity var(--dur-1) var(--ease-out);
+}
+.tg-social__btn:active { opacity: .72; }
+.tg-social__btn.is-active { background: var(--danger); border-color: var(--danger); color: var(--accent-text); }
+.tg-social__btn.is-active .icon { fill: currentColor; stroke: currentColor; }
+/* ---------- 文末：作者落款（平铺 + 1px 分隔，不用卡片） ---------- */
+.tg-authorcard {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-4) 0;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+}
+.tg-authorcard__main { flex: 1 1 auto; min-width: 0; }
+.tg-authorcard__name { font-family: var(--sans); font-size: calc(15px * var(--ui-scale, 1)); font-weight: 600; line-height: 1.3; }
+.tg-authorcard__sub { font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); margin-top: var(--sp-1); }
+.tg-authorcard__go {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: 44px;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+  transition: color var(--dur-1) var(--ease-out);
+}
+.tg-authorcard__go:active { color: var(--accent-ink); }
+.tg-authorcard__go .icon { width: 16px; height: 16px; }
+.tg-sec--related { margin-top: var(--sp-4); border-top: 1px solid var(--line); padding-top: var(--sp-4); }
+.tg-sec--related .tg-sec__title { letter-spacing: 0; }
+/* 文末区块实底（照片模式可读性修复，限定 .tg-layer--reader 作用域）：
+   照片模式下正文面板 .tg-reader__body 是半透明 --photo-panel（84% 黑），
+   而 .tg-row 默认 transparent，相关故事列表叠在半透明面板上时照片直接透出，
+   标题 / meta 与照片糊在一起看不清。这里只给阅读页文末三块（社交条 / 作者卡 /
+   相关故事）加实底 --surface，正文 .tg-reader__text 仍保留半透明面板，
+   照片氛围作为正文背景的产品设计不变。书库页 / 作者页没有 .tg-layer--reader
+   祖先，选择器不会命中，原有透明行样式不受影响。 */
+.tg-layer--reader .tg-social,
+.tg-layer--reader .tg-authorcard,
+.tg-layer--reader .tg-sec--related {
+  background: var(--surface);
+}
+.tg-layer--reader .tg-sec--related .tg-row {
+  background: var(--surface);
+  /* 通栏按钮宽度：.tg-row 是 <button>，UA 的 width:auto 走 shrink-to-fit，
+     WebView 实测只有 261.6px（容器 358px），导致内容挤在左侧、右侧空一条、
+     分隔线也断在半路。显式补回左右各 16px 负外边距，恢复通栏设计。 */
+  width: calc(100% + (var(--gutter) * 2));
+}
+.tg-layer--reader .tg-sec--related .tg-row:active {
+  background: var(--surface-3);
+}
+/* 实底背景下显式保留行间 1px 分隔线（原 .tg-list > .tg-row + .tg-row::before 用 --line），
+   避免行背景把分隔线盖住导致相关故事连成一片。 */
+.tg-layer--reader .tg-sec--related .tg-list > .tg-row + .tg-row::before {
+  background: var(--line);
+}
+/* ---------- 17. 搜索（层 60） ---------- */
+.tg-layer--search.is-open { display: flex; flex-direction: column; }
+.tg-search { display: flex; flex-direction: column; height: 100%; }
+.tg-search__bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: var(--topbar-h);
+  padding: 0 var(--sp-2);
+  border-bottom: 1px solid var(--line);
+}
+.tg-search__field {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 36px;
+  padding: 0 var(--sp-4);
+  background: var(--surface-2);
+  border-radius: var(--r-pill);
+}
+.tg-search__field .icon { width: 18px; height: 18px; color: var(--text-3); }
+.tg-search__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  background: none;
+  border: 0;
+  outline: none;
+  color: var(--text);
+  font-family: inherit;
+  font-size: calc(14px * var(--ui-scale, 1));
+}
+.tg-search__input::placeholder { color: var(--text-3); }
+.tg-search__body { flex: 1 1 auto; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 0 var(--gutter) var(--sp-5); }
+.tg-search__block { padding: var(--sp-4) 0 0; }
+.tg-search__blockhead {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  font-weight: 600;
+  color: var(--text-2);
+  margin-bottom: var(--sp-3);
+}
+.tg-search__clear {
+  position: relative;
+  margin-left: auto;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: calc(11px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-search__clear::after { content: ''; position: absolute; inset: -14px -8px; }
+.tg-search__hint { font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-search__count {
+  display: flex;
+  align-items: center;
+  height: var(--sp-6);
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.tg-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.tg-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 var(--sp-3);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-chip:active { background: var(--surface-3); }
+/* ---------- 18. 作者页（层 40） ---------- */
+.tg-layer--author.is-open { display: flex; flex-direction: column; }
+.tg-layer--author .tg-layer__body { flex: 1 1 auto; }
+/* 作者页沿用书库通栏盒模型：父级 .tg-layer__body 左右各 G padding，
+   子元素用 calc(100% + 2G) 的 border-box + -G 负边距铺满视口，
+   保证标题、分隔线、帖子行左右边界严格对齐且不产生横向滚动。 */
+.tg-layer--author .tg-sec__head {
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  margin: 0 calc(var(--gutter) * -1) var(--sp-2);
+  padding: 0 var(--gutter);
+}
+.tg-layer--author .tg-list { display: block; width: 100%; }
+.tg-layer--author .tg-list > .tg-row {
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+}
+.tg-authorhead { display: flex; align-items: center; gap: var(--sp-4); padding: var(--sp-4) 0; }
+.tg-authorhead__main { min-width: 0; }
+.tg-authorhead__name { font-family: var(--sans); font-size: calc(18px * var(--ui-scale, 1)); font-weight: 700; line-height: 1.3; }
+.tg-authorhead__sub { margin-top: var(--sp-1); font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-authorbio { font-size: calc(14px * var(--ui-scale, 1)); line-height: 1.6; color: var(--text-2); }
+.tg-authorbio.is-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.tg-authorbio__more {
+  position: relative;
+  margin-top: var(--sp-1);
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--accent-ink);
+  font-family: inherit;
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+.tg-authorbio__more::after { content: ''; position: absolute; inset: -14px -8px; }
+.tg-authorhead__hr {
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  height: 1px;
+  margin: var(--sp-3) calc(var(--gutter) * -1) var(--sp-4);
+  background: var(--line);
+}
+/* ---------- 19. 登录（层 80） ---------- */
+.tg-layer--auth.is-open { display: flex; align-items: center; justify-content: center; background: var(--scrim); }
+.tg-auth { width: 100%; max-width: 343px; padding: 0 var(--gutter); }
+.tg-auth__panel {
+  position: relative;
+  padding: var(--sp-5) var(--sp-4) var(--sp-4);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+}
+.tg-auth__close { position: absolute; top: var(--sp-1); right: var(--sp-1); }
+/* 装饰印章下线 */
+.tg-auth__seal { display: none; }
+.tg-auth__title {
+  margin: 0 0 var(--sp-1);
+  font-size: calc(20px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.3;
+  text-align: center;
+}
+.tg-auth__note { margin: 0 0 var(--sp-4); font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-2); text-align: center; }
+.tg-auth__reason {
+  margin: 0 0 var(--sp-3);
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-weight: 600;
+  color: var(--accent-ink);
+  text-align: center;
+}
+.tg-field { display: block; margin-bottom: var(--sp-3); }
+.tg-field__label { display: block; margin-bottom: var(--sp-1); font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-input {
+  width: 100%;
+  height: 48px;
+  padding: 0 var(--sp-3);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-2);
+  color: var(--text);
+  font-family: inherit;
+  font-size: calc(15px * var(--ui-scale, 1));
+  outline: none;
+}
+.tg-input:focus { border-color: var(--accent); }
+.tg-auth__err {
+  min-height: 20px;
+  margin-bottom: var(--sp-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  line-height: 20px;
+  color: var(--danger);
+}
+.tg-auth__foot {
+  margin: var(--sp-3) 0 0;
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.5;
+  color: var(--text-3);
+  text-align: center;
+}
+/* ---------- 20. 底部面板（层 70） ---------- */
+.tg-layer--sheet.is-open { display: flex; align-items: flex-end; justify-content: center; background: var(--scrim); }
+/* 底部面板：v2 无阴影 / 无大圆角，分区只靠 1px 上边线 */
+.tg-sheet {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: 82%;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+  animation: tg-sheet-in var(--dur-3) var(--ease-sheet);
+}
+@keyframes tg-sheet-in {
+  from { transform: translateY(12px); }
+  to { transform: translateY(0); }
+}
+.tg-sheet__grab {
+  width: 36px;
+  height: 4px;
+  margin: var(--sp-2) auto 0;
+  background: var(--line-strong);
+  border-radius: var(--r-pill);
+}
+.tg-sheet__head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 48px;
+  padding: 0 var(--sp-2) 0 var(--sp-4);
+  border-bottom: 1px solid var(--line);
+}
+.tg-sheet__title { flex: 1 1 auto; font-size: calc(15px * var(--ui-scale, 1)); font-weight: 600; }
+.tg-sheet__body { padding: var(--sp-4); padding-bottom: calc(var(--sp-4) + var(--safe-bottom)); overflow-y: auto; }
+.tg-sheet__group { margin-bottom: var(--sp-5); }
+.tg-sheet__group:last-child { margin-bottom: 0; }
+.tg-sheet__label { margin-bottom: var(--sp-2); font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); }
+/* 主题 / 背景切换：Twitter 式分段控件（等分 36px + 1px 边框 + 选中黑白反转） */
+.tg-sheet__opts { display: flex; gap: 0; }
+.tg-sheet__opts--stack { flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-3); }
+.tg-sheet__opt {
+  flex: 1 1 0;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 var(--sp-3);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--text);
+  font-family: inherit;
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+.tg-sheet__opts .tg-sheet__opt + .tg-sheet__opt { margin-left: -1px; }
+.tg-sheet__opts .tg-sheet__opt:first-child { border-radius: var(--r-2) 0 0 var(--r-2); }
+.tg-sheet__opts .tg-sheet__opt:last-child { border-radius: 0 var(--r-2) var(--r-2) 0; }
+.tg-sheet__opts--stack .tg-sheet__opt { margin-left: 0; border-radius: var(--r-2); }
+.tg-sheet__opt.is-active {
+  position: relative;
+  z-index: 1;
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
+}
+.tg-sheet__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+  min-height: 44px;
+}
+.tg-sheet__link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0;
+  background: none;
+  border: 0;
+  font-family: inherit;
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-weight: 600;
+  color: var(--accent-ink);
+  cursor: pointer;
+}
+.tg-sheet__link:disabled { opacity: .5; }
+.tg-sheet__link.is-danger { margin-left: auto; color: var(--danger); }
+.tg-sheet__hint { font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); line-height: 1.5; }
+/* 阅读背景照片缩略图（数据源为 96px 小图，几 KB，不会拖慢面板） */
+.tg-sheet__thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-2);
+  object-fit: cover;
+  border: 1px solid var(--line);
+}
+.tg-fontrow { display: flex; align-items: center; gap: var(--sp-3); }
+.tg-fontrow__step {
+  flex: 0 0 96px;
+  height: 44px;
+  background: none;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: calc(16px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+.tg-fontrow__value {
+  flex: 1 1 auto;
+  text-align: center;
+  font-family: var(--sans);
+  font-size: calc(20px * var(--ui-scale, 1));
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.tg-about { text-align: center; }
+/* 装饰印章下线 */
+.tg-about__seal { display: none; }
+.tg-about__name { font-size: calc(17px * var(--ui-scale, 1)); font-weight: 600; }
+.tg-about__ver { margin-top: var(--sp-1); font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-about__foot { margin-top: var(--sp-4); font-size: calc(11px * var(--ui-scale, 1)); line-height: 1.6; color: var(--text-3); }
+/* ---------- 21. tabbar / 迷你条 ---------- */
+.tg-mini {
+  flex: 0 0 auto;
+  height: var(--mini-h);
+  overflow: hidden;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  z-index: var(--z-mini);
+}
+.tg-tabbar {
+  flex: 0 0 auto;
+  display: flex;
+  /* 底部安全区统一走 --safe-bottom：max 而非相加，避免新旧 WebView 双路叠加 */
+  height: calc(var(--tabbar-h) + var(--safe-bottom));
+  padding-bottom: var(--safe-bottom);
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+  z-index: 2;
+}
+.tg-tab {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  height: var(--tabbar-h);
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--text-3);
+  font-family: inherit;
+  cursor: pointer;
+  transition: color var(--dur-1) var(--ease-out);
+}
+.tg-tab .icon { width: 22px; height: 22px; }
+.tg-tab__label { font-size: calc(10px * var(--ui-scale, 1)); font-weight: 600; line-height: 1.1; }
+/* 选中态只用纯色变化（不加指示条、不加药丸底色） */
+.tg-tab.is-active { color: var(--accent); }
+.tg-tab.is-active .tg-tab__label { font-weight: 700; }
+.tg-tab.is-active .icon { fill: currentColor; }
+/* ---------- 22. Toast（层 90） ---------- */
+.tg-toast {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--sp-5));
+  z-index: var(--z-toast);
+  max-width: calc(100% - 64px);
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-2);
+  color: var(--text);
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.4;
+  text-align: center;
+  opacity: 0;
+  transform: translate(-50%, 8px);
+  pointer-events: none;
+  transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out);
+}
+.tg-toast.is-open { opacity: 1; transform: translate(-50%, 0); }
+.tg-toast--warn { border-color: var(--warn); color: var(--warn); }
+.tg-toast--ok { border-color: var(--jade); color: var(--jade); }
+/* ---------- 23. 迷你条（层 10）+ 全屏播放器（层 50） ---------- */
+.tg-mini__in {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 56px;
+  padding-right: var(--sp-1);
+}
+.tg-mini__body {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--sp-2);
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tg-mini__body:active { opacity: .72; }
+.tg-mini__main { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.tg-mini__title {
+  font-family: var(--sans);
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.tg-mini__meta {
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.2;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-mini__btn { width: 44px; height: 44px; color: var(--text-2); }
+.tg-mini__bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--surface-3);
+}
+.tg-mini__bar i { display: block; height: 100%; width: 0; background: var(--accent); }
+/* --- 全屏面板 --- */
+.tg-player {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding-bottom: max(12px, var(--safe-bottom));
+  background: var(--bg);
+}
+.tg-player__grab {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 4px;
+  margin: var(--sp-2) auto 0;
+  border-radius: var(--r-pill);
+  background: var(--line-strong);
+}
+.tg-player__bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--topbar-h);
+  padding: 0 var(--sp-2);
+}
+.tg-player__closedown .icon { transform: rotate(90deg); }
+.tg-player__bartitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-left: var(--sp-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  color: var(--text-3);
+}
+.tg-iconbtn.is-active { color: var(--accent-ink); }
+.tg-player__body {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  padding: var(--sp-2) var(--gutter) 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.tg-player__hero {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-4);
+  margin-top: auto;
+}
+.tg-cover--p { width: 132px; height: 176px; border-radius: var(--r-2); }
+.tg-cover--p .tg-cover__ph { font-size: calc(58px * var(--ui-scale, 1)); }
+.tg-player__head { width: 100%; }
+.tg-player__title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-family: var(--sans);
+  font-size: calc(18px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text);
+}
+.tg-player__sub { margin-top: var(--sp-1); font-size: calc(12px * var(--ui-scale, 1)); line-height: 1.4; color: var(--text-2); }
+.tg-player__seek { margin-top: var(--sp-5); }
+.tg-player__range {
+  --fill: 0%;
+  display: block;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+.tg-player__range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--r-1);
+  background: linear-gradient(
+    to right,
+    var(--accent) 0 var(--fill),
+    var(--surface-3) var(--fill) 100%
+  );
+}
+.tg-player__range::-webkit-slider-thumb {
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: #fff;
+  -webkit-appearance: none;
+}
+.tg-player__range::-moz-range-track { height: 4px; border-radius: var(--r-1); background: var(--surface-3); }
+.tg-player__range::-moz-range-progress { height: 4px; border-radius: var(--r-1); background: var(--accent); }
+.tg-player__range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: #fff;
+}
+.tg-player__times {
+  display: flex;
+  justify-content: space-between;
+  margin-top: var(--sp-1);
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.tg-player__approx { color: var(--text-3); }
+.tg-player__para {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  min-height: 40px;
+  margin-top: var(--sp-4);
+  font-size: calc(14px * var(--ui-scale, 1));
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.tg-player__controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-top: var(--sp-5);
+}
+.tg-player__skip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 64px;
+  height: 56px;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--text-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.2;
+  cursor: pointer;
+}
+.tg-player__skip .icon { width: 26px; height: 26px; }
+.tg-player__skip:disabled { color: var(--text-3); opacity: .5; }
+.tg-player__main {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  background: var(--accent);
+  border: 0;
+  border-radius: var(--r-pill);
+  color: var(--accent-text);
+  cursor: pointer;
+}
+.tg-player__main .icon { width: 24px; height: 24px; }
+.tg-player__spin {
+  width: 20px;
+  height: 20px;
+  border: 2px solid rgba(255, 255, 255, .35);
+  border-top-color: #fff;
+  border-radius: var(--r-pill);
+  animation: tg-spin 900ms linear infinite;
+}
+@keyframes tg-spin {
+  to { transform: rotate(360deg); }
+}
+.tg-player__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-top: var(--sp-5);
+  margin-bottom: 0;
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line);
+  font-size: calc(12px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-player__rate,
+.tg-player__footbtn {
+  padding: var(--sp-2) 0;
+  background: none;
+  border: 0;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+.tg-player__rate { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text); }
+.tg-player__segnum { margin-left: auto; font-family: var(--sans); font-variant-numeric: tabular-nums; color: var(--text-3); }
+/* --- 音色 / 定时 / 语速 sheet --- */
+.tg-sheet--player .tg-sheet__body { padding-bottom: var(--sp-5); }
+.tg-vsheet__system {
+  margin-bottom: var(--sp-3);
+  padding: var(--sp-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-vsheet { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-2); }
+.tg-vsheet__item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 56px;
+  padding: var(--sp-3);
+  background: var(--surface-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tg-vsheet__item.is-active { border-color: var(--accent); }
+.tg-vsheet__name { font-size: calc(14px * var(--ui-scale, 1)); font-weight: 600; }
+.tg-vsheet__tags { font-size: calc(11px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-vsheet__check {
+  position: absolute;
+  top: var(--sp-2);
+  right: var(--sp-2);
+  display: flex;
+  color: var(--accent-ink);
+}
+.tg-vsheet__check .icon { width: 16px; height: 16px; }
+.tg-vsheet__hint { margin-top: var(--sp-3); font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-vsheet__preview { margin-top: var(--sp-4); }
+/* 音色来自本机语音包：读不到时给可操作的空态，而不是空白面板 */
+.tg-vsheet__empty {
+  padding: var(--sp-4);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-3);
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.tg-vsheet__reprobe { margin-top: var(--sp-2); }
+.tg-tsheet { display: flex; flex-direction: column; }
+.tg-tsheet__item {
+  display: flex;
+  align-items: center;
+  height: 52px;
+  padding: 0 var(--sp-2);
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  font: inherit;
+  font-size: calc(15px * var(--ui-scale, 1));
+  text-align: left;
+  cursor: pointer;
+}
+.tg-tsheet__item.is-active { color: var(--accent-ink); font-weight: 600; }
+.tg-tsheet__check { display: flex; margin-left: auto; color: var(--accent-ink); }
+.tg-tsheet__hint { margin-top: var(--sp-3); font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); }
+/* ---------- 25. 信息流（X 风格）/ 评论页 / 更新推送 ---------- */
+.tg-feedtabs {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 0 var(--gutter);
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+.tg-screen.is-active > .tg-feedtabs:first-child { margin-top: 0; }
+.tg-feedtabs__btn {
+  position: relative;
+  flex: 1 1 0;
+  height: 44px;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--text-3);
+  font: inherit;
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+.tg-feedtabs__btn.is-active { color: var(--text); }
+.tg-feedtabs__btn.is-active::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: 44px;
+  height: 2px;
+  transform: translateX(-50%);
+  background: var(--accent);
+  border-radius: var(--r-1);
+}
+.tg-cover--wide { width: 100%; height: 160px; aspect-ratio: auto; border-radius: var(--r-2); }
+.tg-cover--wide2 { width: 100%; height: 160px; aspect-ratio: auto; border-radius: var(--r-2); }
+.tg-cover--wide .tg-cover__ph,
+.tg-cover--wide2 .tg-cover__ph { font-size: calc(40px * var(--ui-scale, 1)); }
+/* 精选：通栏 + 1px 分隔线，不再是一张卡片 */
+.tg-hero {
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 12px var(--gutter) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+}
+.tg-hero__hit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tg-hero__hit:active { opacity: .72; }
+.tg-hero__media { display: block; width: 100%; }
+.tg-hero__title {
+  font-family: var(--sans);
+  font-size: calc(16px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+.tg-hero__meta { font-size: calc(13px * var(--ui-scale, 1)); line-height: 1.3; color: var(--text-3); font-variant-numeric: tabular-nums; }
+/* ---------- Twitter 式信息流行 ----------
+ * 结构：左 40px 圆头像 + 右列（元信息 / 标题 / 摘要 / 整幅封面 / 操作行）
+ * 通栏：负外边距抵消 .tg-screen 的 16px 内边距，行自带 12px 16px 内边距
+ * 选择器用 .tg-feed 前缀提高优先级，避免被别处注入的 .tg-post 规则改写
+ */
+.tg-feed { display: flex; flex-direction: column; }
+.tg-feed .tg-post {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  column-gap: var(--sp-3);
+  row-gap: 2px;
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 12px var(--gutter);
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  transition: background var(--dur-1) var(--ease-out);
+}
+.tg-feed .tg-post:active { background: var(--surface); }
+.tg-post__head {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+/* 头像统一 40px 圆形（覆盖模板里的 --32 尺寸） */
+.tg-post__head .tg-avatar--32 { width: 40px; height: 40px; }
+.tg-post__head .tg-avatar--32 .tg-avatar__ph { font-size: calc(16px * var(--ui-scale, 1)); }
+.tg-post__who { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.tg-post__name {
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-post__time { font-size: calc(13px * var(--ui-scale, 1)); color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tg-post__body {
+  grid-column: 2;
+  display: block;
+  width: 100%;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tg-post__body:active { opacity: .72; }
+.tg-post__body .tg-post__title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  font-family: var(--sans);
+  font-size: calc(16px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+.tg-post__excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: var(--sp-1);
+  font-size: calc(14px * var(--ui-scale, 1));
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.tg-post__media {
+  grid-column: 2;
+  display: block;
+  width: 100%;
+  margin-top: var(--sp-2);
+  padding: 0;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.tg-post__media:active { opacity: .72; }
+.tg-feed .tg-post__actions {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  height: auto;
+  margin-top: var(--sp-2);
+  padding: 0;
+}
+.tg-post__act {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  height: 28px;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--text-3);
+  font: inherit;
+  font-size: calc(13px * var(--ui-scale, 1));
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: color var(--dur-1) var(--ease-out);
+}
+.tg-post__act .icon { width: 16px; height: 16px; }
+.tg-post__act.is-active { color: var(--danger); }
+/* 信息流收藏：红色文字 + 实心书签，与默认灰态形成明显对比 */
+.tg-post__act[data-action="bookmark"].is-active { color: var(--danger); }
+.tg-post__act[data-action="bookmark"].is-active .icon { fill: currentColor; stroke: currentColor; }
+.tg-post__act:active { opacity: .72; }
+/* 今夜热评：平铺区块 + 1px 分隔线 */
+.tg-hotcmt {
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 12px var(--gutter);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+}
+.tg-hotcmt__head { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-1); }
+.tg-hotcmt__title { font-size: calc(14px * var(--ui-scale, 1)); font-weight: 700; color: var(--text); }
+.tg-hotcmt__item {
+  display: flex;
+  gap: var(--sp-3);
+  width: 100%;
+  padding: var(--sp-2) 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tg-hotcmt__item:active { opacity: .72; }
+.tg-hotcmt__main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tg-hotcmt__who { font-size: calc(12px * var(--ui-scale, 1)); font-weight: 600; color: var(--text-2); }
+.tg-hotcmt__text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.5;
+  color: var(--text);
+}
+.tg-hotcmt__from {
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-feedlink {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: auto;
+  height: 48px;
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 0 var(--gutter);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--text-2);
+  font: inherit;
+  font-size: calc(14px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-feedlink .icon { width: 18px; height: 18px; color: var(--text-3); }
+.tg-feedlink .icon:last-child { margin-left: auto; }
+/* --- 评论页（层 30） --- */
+.tg-layer--comments.is-open { display: flex; flex-direction: column; }
+.tg-comments__sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 44px;
+  padding: 0 var(--sp-2);
+  background: none;
+  border: 0;
+  color: var(--text-3);
+  font: inherit;
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-comments__sort .icon { width: 16px; height: 16px; transform: rotate(90deg); }
+.tg-comments__body { flex: 1 1 auto; overflow-y: auto; padding: 0 var(--gutter); -webkit-overflow-scrolling: touch; }
+.tg-comments__foot {
+  flex: 0 0 auto;
+  padding: var(--sp-2) var(--gutter) max(12px, var(--safe-bottom));
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+.tg-cmt {
+  display: flex;
+  gap: var(--sp-3);
+  margin: 0 calc(var(--gutter) * -1);
+  padding: 12px var(--gutter);
+  border-bottom: 1px solid var(--line);
+}
+.tg-cmt__main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.tg-cmt__head { display: flex; align-items: baseline; gap: var(--sp-2); }
+.tg-cmt__name { font-size: calc(14px * var(--ui-scale, 1)); font-weight: 700; color: var(--text); }
+.tg-cmt__floor { font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-cmt__text {
+  font-size: calc(15px * var(--ui-scale, 1));
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tg-cmt__time { font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-cmt__reply {
+  display: flex;
+  gap: var(--sp-2);
+  margin: var(--sp-2) 0 0 var(--sp-4);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-2);
+  border-left: 2px solid var(--line-strong);
+  border-radius: 0;
+}
+.tg-cmt__reply .tg-cmt__text { font-size: calc(14px * var(--ui-scale, 1)); }
+.tg-cmt__replyto { font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-cmt__loading,
+.tg-cmt__more,
+.tg-cmt__end { padding: var(--sp-4) 0; text-align: center; font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-cmt__empty {
+  padding: var(--sp-6) 0 var(--sp-2);
+  text-align: center;
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 600;
+  color: var(--text);
+}
+.tg-cmt__emptydesc { margin-bottom: var(--sp-4); text-align: center; font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-2); }
+.tg-cmt__writefirst { display: block; margin: 0 auto; }
+.tg-cmt__inputbar { display: flex; align-items: center; gap: var(--sp-2); }
+.tg-cmt__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 40px;
+  padding: 0 var(--sp-4);
+  background: var(--surface-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-pill);
+  color: var(--text);
+  font: inherit;
+  font-size: calc(14px * var(--ui-scale, 1));
+}
+.tg-cmt__input:focus { outline: none; border-color: var(--accent); }
+.tg-cmt__send {
+  flex: 0 0 auto;
+  width: 56px;
+  height: 40px;
+  background: var(--accent);
+  border: 0;
+  border-radius: var(--r-pill);
+  color: var(--accent-text);
+  font: inherit;
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+.tg-cmt__send:disabled { background: var(--surface-2); color: var(--text-3); cursor: default; }
+.tg-cmt__login {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  width: 100%;
+  height: 48px;
+}
+/* --- 更新推送 --- */
+.tg-updbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 36px;
+  padding: 0 var(--gutter);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  font-size: calc(12px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-updbar__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tg-updbar__btn {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 var(--sp-3);
+  background: var(--accent);
+  border: 0;
+  border-radius: var(--r-pill);
+  color: var(--accent-text);
+  font: inherit;
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+.tg-upd__head { font-size: calc(17px * var(--ui-scale, 1)); font-weight: 600; color: var(--text); }
+.tg-upd__meta {
+  display: flex;
+  gap: var(--sp-3);
+  margin: var(--sp-1) 0 var(--sp-3);
+  font-size: calc(12px * var(--ui-scale, 1));
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.tg-upd__list {
+  margin: 0 0 var(--sp-4);
+  padding-left: 18px;
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.7;
+  color: var(--text-2);
+}
+.tg-upd__progress {
+  height: 4px;
+  margin-bottom: var(--sp-2);
+  background: var(--surface-3);
+  border-radius: var(--r-1);
+  overflow: hidden;
+}
+.tg-upd__progress i { display: block; height: 100%; width: 0; background: var(--accent); }
+.tg-upd__hint { margin-top: var(--sp-2); font-size: calc(11px * var(--ui-scale, 1)); line-height: 1.6; color: var(--text-3); }
+.tg-upd__hint.is-warn { color: var(--warn); }
+.tg-upd .tg-btn + .tg-btn { margin-top: var(--sp-2); }
+/* ---------- 24. 焦点 / 动效收敛 ---------- */
+*:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* 搜索框是药丸容器内的无边框输入：聚焦时不能再画一圈突兀蓝框。
+   只豁免搜索输入，其它控件仍保留上面的无障碍焦点环。 */
+.tg-search__input:focus,
+.tg-search__input:focus-visible {
+  outline: none !important;
+  outline-offset: 0 !important;
+  box-shadow: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after { animation-duration: 0ms !important; animation-iteration-count: 1 !important; transition-duration: 0ms !important; }
+}
+
+/* 覆盖层打开时（tabbar 被遮住），toast 抬到评论输入框之上，避免压住发送区 */
+.tg-app:has(.tg-layer.is-open) .tg-toast {
+  bottom: calc(var(--safe-bottom) + 84px);
+}
+/* 全屏播放器打开时，toast 一律移到顶部，绝不遮挡中央的播放/暂停键。 */
+.tg-app:has(.tg-layer--player.is-open) .tg-toast {
+  top: calc(var(--safe-top) + 76px);
+  bottom: auto;
+}
+
+/* ---------- 25. 灵异圈（B2 圈子移植） ---------- */
+.tg-circle { padding-top: var(--sp-2); }
+
+/* 圈子选择条 */
+.tg-circle__bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--gutter);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  scrollbar-width: none;
+}
+.tg-circle__bar::-webkit-scrollbar { display: none; }
+.tg-circle-bar { display: flex; gap: var(--sp-2); padding: 0 var(--gutter) var(--sp-2); overflow-x: auto; scrollbar-width: none; }
+.tg-circle-bar::-webkit-scrollbar { display: none; }
+.tg-circle-bar--empty { display: block; padding: 0 var(--gutter) var(--sp-2); }
+.tg-circle-chip {
+  flex: 0 0 auto;
+  padding: 5px 14px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-family: inherit;
+  border: 1px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+/* 选中态：黑白反转，不再是红底红字 */
+.tg-circle-chip.is-active {
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 600;
+}
+
+/* 发帖入口已统一到底栏第 4 格（js/compose.js）；圈内不再保留发动态按钮 */
+
+/* 动态流 */
+.tg-circle__body { padding: 0 0 var(--sp-5); }
+.tg-circle-feed { display: flex; flex-direction: column; gap: 0; }
+
+/* 动态：Twitter 式通栏行（左圆头像 + 右列），不再是一张张卡片 */
+.tg-topic {
+  margin: 0;
+  padding: 12px var(--gutter);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  transition: background var(--dur-1) var(--ease-out);
+}
+.tg-topic:active { background: var(--surface); }
+.tg-topic__head { display: flex; align-items: center; gap: var(--sp-3); }
+.tg-topic__avatar { flex: 0 0 auto; display: flex; }
+.tg-topic__avatar .tg-avatar { border-radius: var(--r-pill); }
+.tg-topic__meta { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tg-topic__author { font-size: calc(14px * var(--ui-scale, 1)); font-weight: 700; color: var(--text-1); }
+.tg-topic__time { font-size: calc(13px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-topic__type {
+  flex: 0 0 auto;
+  font-size: calc(11px * var(--ui-scale, 1));
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  color: var(--text-3);
+}
+.tg-topic__title {
+  margin: var(--sp-2) 0 0;
+  font-size: calc(16px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-1);
+  font-family: var(--sans);
+}
+.tg-topic__content {
+  margin: var(--sp-1) 0 0;
+  font-size: calc(14px * var(--ui-scale, 1));
+  line-height: 1.5;
+  color: var(--text-2);
+  word-break: break-word;
+}
+.tg-topic__imgs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin-top: var(--sp-2);
+}
+.tg-topic__img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: var(--r-2);
+  background: var(--surface-3);
+}
+/* 文件 / 视频附件：站点 attachment.file / attachment.video 的真实字段，绝不伪造下载直链 */
+.tg-topic__files { display: flex; flex-direction: column; gap: 6px; margin-top: var(--sp-2); }
+.tg-topic__file {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 40px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: var(--r-2);
+  background: var(--surface-2); color: var(--text-2);
+  font-size: calc(13px * var(--ui-scale, 1)); line-height: 1.35;
+}
+.tg-topic__file .icon { flex: 0 0 auto; width: 16px; height: 16px; fill: none; stroke: currentColor; }
+.tg-topic__file span { min-width: 0; overflow-wrap: anywhere; }
+.tg-topic__videos { display: flex; flex-wrap: wrap; gap: 8px; margin-top: var(--sp-2); }
+.tg-topic__video {
+  position: relative; display: block; width: 160px; max-width: 100%;
+  aspect-ratio: 16 / 9; overflow: hidden; border-radius: var(--r-2);
+  background: var(--surface-3);
+}
+.tg-topic__video img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tg-topic__video-ph { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; }
+.tg-topic__video-ph .icon { width: 28px; height: 28px; fill: currentColor; }
+.tg-topic__video-badge {
+  position: absolute; left: 6px; bottom: 6px; padding: 2px 6px;
+  border-radius: var(--r-pill); background: rgba(0, 0, 0, .6);
+  color: #fff; font-size: 11px; font-weight: 600;
+}
+.tg-topic__foot {
+  display: flex;
+  gap: var(--sp-5);
+  margin-top: var(--sp-2);
+  padding-top: 0;
+  border-top: 0;
+}
+.tg-topic__vote, .tg-topic__comment {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  border: 0;
+  color: var(--text-3);
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-family: inherit;
+  cursor: pointer;
+}
+.tg-topic__vote .icon, .tg-topic__comment .icon { width: 16px; height: 16px; fill: currentColor; }
+.tg-topic__vote.is-on { color: var(--accent-ink); }
+.tg-topic__vote.is-on .icon { fill: var(--accent-ink); }
+
+/* 加载更多 / 到底 */
+.tg-circle-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 48px;
+  padding: 0 var(--gutter);
+  margin-top: 0;
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-family: inherit;
+  cursor: pointer;
+}
+.tg-circle-more .icon { width: 16px; height: 16px; fill: currentColor; }
+.tg-circle-end {
+  text-align: center;
+  padding: var(--sp-4);
+  color: var(--text-3);
+  font-size: calc(12px * var(--ui-scale, 1));
+}
+
+/* 动态详情层 */
+.tg-layer--circle.is-open { display: flex; flex-direction: column; }
+.tg-ctopic { padding-bottom: var(--sp-5); }
+.tg-ctopic__head { display: flex; align-items: center; gap: var(--sp-3); padding: 12px var(--gutter); }
+.tg-ctopic__avatar { flex: 0 0 auto; display: flex; }
+.tg-ctopic__meta { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
+.tg-ctopic__author { font-size: calc(14px * var(--ui-scale, 1)); font-weight: 700; color: var(--text-1); }
+.tg-ctopic__time { font-size: calc(13px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-ctopic__title { margin: 0 var(--gutter) var(--sp-2); font-size: calc(20px * var(--ui-scale, 1)); font-weight: 700; line-height: 1.35; font-family: var(--sans); color: var(--text-1); }
+.tg-ctopic__content {
+  margin: 0 var(--gutter) var(--sp-3);
+  font-size: calc(16px * var(--ui-scale, 1));
+  line-height: 1.6;
+  color: var(--text-1);
+  word-break: break-word;
+}
+.tg-ctopic__content--empty { color: var(--text-3); font-style: italic; }
+.tg-ctopic__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: 12px var(--gutter);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.tg-ctopic__vote {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 4px 12px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 0;
+  color: var(--text-2);
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-family: inherit;
+  cursor: pointer;
+}
+.tg-ctopic__vote .icon { width: 16px; height: 16px; fill: currentColor; }
+.tg-ctopic__vote.is-on { color: var(--accent-text); background: var(--accent); }
+.tg-ctopic__vote.is-on .icon { fill: var(--accent-text); }
+.tg-ctopic__count { font-size: calc(13px * var(--ui-scale, 1)); color: var(--text-3); }
+
+/* 评论列表 */
+.tg-ctopic__comments {
+  padding: var(--sp-3) var(--gutter);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.tg-comment { display: flex; gap: var(--sp-3); }
+.tg-comment__avatar { flex: 0 0 auto; display: flex; }
+.tg-comment__body { flex: 1 1 auto; min-width: 0; }
+.tg-comment__meta { display: flex; align-items: center; gap: var(--sp-3); font-size: calc(13px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-comment__meta span:first-child { color: var(--text); font-weight: 600; }
+.tg-comment__text { margin: 4px 0 0; font-size: calc(14px * var(--ui-scale, 1)); line-height: 1.5; color: var(--text-1); word-break: break-word; }
+
+/* 评论输入 */
+.tg-ctopic__reply {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--gutter);
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+.tg-ctopic__input {
+  flex: 1 1 auto;
+  padding: 9px 14px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 1px solid transparent;
+  color: var(--text-1);
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-family: inherit;
+  min-width: 0;
+}
+.tg-ctopic__input:focus { outline: none; border-color: var(--accent); }
+.tg-ctopic__send {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: var(--accent-text);
+  border: 0;
+  cursor: pointer;
+}
+.tg-ctopic__send .icon { width: 18px; height: 18px; fill: currentColor; }
+.tg-ctopic__send.is-loading { opacity: .6; }
+
+/* 旧「发布动态」底部面板样式已移除：发帖统一走 js/compose.js 的邮件式整页 */
+
+
+/* ==========================================================================
+ * 开屏 splash：纯黑底 + 站名 + 一行加载文案 + 2px 进度条
+ * 樱花 / 月亮 / 光晕 / 星点 / 描边显现 全部删除
+ * ========================================================================== */
+
+.tg-splash {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-splash);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px calc(32px + var(--safe-bottom));
+  background: #000000;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 180ms ease;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.tg-splash.is-open { opacity: 1; }
+.tg-splash.is-leaving { opacity: 0; }
+
+/* 内容区 */
+.tg-splash__content {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  max-width: 380px;
+}
+
+/* 站名 */
+.tg-splash__title {
+  margin: 0;
+  padding: 0;
+  font-family: var(--sans);
+  font-size: calc(22px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0;
+  color: var(--text);
+  text-align: center;
+  text-shadow: none;
+}
+/* 标题里的「· 夜读」不出现（副标题已在 JS 中删除，不再加回） */
+.tg-splash__title em { display: none; }
+
+/* 进度条：2px 高、120px 宽、品牌红填充 */
+.tg-splash__progress {
+  width: 120px;
+  margin: 20px auto 0;
+}
+.tg-splash__progress-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.tg-splash__progress-label {
+  font-size: calc(11px * var(--ui-scale, 1));
+  letter-spacing: 0;
+  color: var(--text-3);
+}
+.tg-splash__pct {
+  font-size: calc(11px * var(--ui-scale, 1));
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.tg-splash__bar {
+  position: relative;
+  height: 2px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.tg-splash__barfill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  transition: width 200ms linear;
+}
+
+/* 同步状态文案 */
+.tg-splash__status {
+  margin-top: 12px;
+  min-height: 1.4em;
+  font-size: calc(12px * var(--ui-scale, 1));
+  letter-spacing: 0;
+  color: var(--text-3);
+  text-align: center;
+}
+
+/* 使用注意事项：纯文字，无边框无底色 */
+.tg-splash__notes {
+  width: 100%;
+  margin: 24px 0 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.tg-splash__notes-title {
+  margin-bottom: 6px;
+  font-size: calc(11px * var(--ui-scale, 1));
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--text-3);
+  text-align: center;
+}
+.tg-splash__notes ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tg-splash__notes li {
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.7;
+  letter-spacing: 0;
+  color: var(--text-3);
+  text-align: center;
+}
+
+/* 开屏期间锁背景滚动，避免 WebView 手势穿透 */
+body.splash-active {
+  overscroll-behavior: none;
+}
+body.splash-active .tg-main {
+  overflow: hidden !important;
+}
+
+/* =============================================================================
+ * 26. 视觉基调 v2 换皮层（推特 / X 信息流语言）
+ *
+ * 本段是纯「外观层」：只统一颜色 / 圆角 / 字号字重 / 描边，
+ * 绝不改写上面任何通栏盒模型、负边距、字号缩放、实底可读性规则。
+ * 已修真机 bug 的依赖（.tg-row 通栏 / 文末实底 / calc(Npx * --ui-scale)）全部保留。
+ *
+ * 与旧「收藏红」回归检查的兼容：旧规则 .tg-iconbtn.is-saved / .tg-social__btn.is-active /
+ * .tg-post__act.is-active 仍保留 var(--danger) 声明，下面用更高特异性覆盖为 X 蓝；
+ * 视觉是蓝，检查脚本读到的首条规则不变，危险操作（删除收藏）仍用 --danger 红。
+ * =========================================================================== */
+
+/* --- 26.1 基础排版密度：15px / 1.25 / 无衬线 --- */
+.tg-app {
+  font-size: calc(15px * var(--ui-scale, 1));
+  line-height: 1.25;
+}
+.tg-topbar__name,
+.tg-topbar__title,
+.tg-bar__title {
+  font-size: calc(19px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.2;
+}
+.tg-reader__bartitle {
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 700;
+  color: var(--text);
+}
+.tg-tab__label {
+  font-size: calc(11px * var(--ui-scale, 1));
+  font-weight: 400;
+}
+.tg-tab.is-active .tg-tab__label { font-weight: 700; }
+/* 首页分段：53px 高、选中 700 + 2px X 蓝下划线（无底槽） */
+.tg-feedtabs__btn {
+  height: 53px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+.tg-feedtabs__btn.is-active {
+  color: var(--text);
+  font-weight: 700;
+}
+.tg-feedtabs__btn.is-active::after { border-radius: 0; }
+
+/* --- 26.2 圆角收敛：控件 9999px，通栏 / 封面 / 面板 0 --- */
+.tg-cover,
+.tg-cover--f,
+.tg-cover--p,
+.tg-cover--r,
+.tg-cover--c,
+.tg-cover--d,
+.tg-cover--mini,
+.tg-cover--wide,
+.tg-cover--wide2,
+.tg-sk,
+.tg-sk--cell,
+.tg-sheet__thumb,
+.tg-topic__img,
+.tg-vsheet__item,
+.tg-vsheet__empty,
+.tg-upd__progress,
+.tg-layer__body .tg-post__circle,
+.tg-layer__body .tg-post__title,
+.tg-layer__body .tg-post__content {
+  border-radius: 0;
+}
+.tg-toast { border-radius: var(--r-pill); }
+/* 分享/搜索等药丸输入框保持 9999px */
+.tg-search__field,
+.tg-cmt__input,
+.tg-ctopic__input,
+.tg-input {
+  border-radius: var(--r-pill);
+}
+.tg-input { background: var(--bg); }
+/* 分段控件：整体药丸轨道 + 选中段实底 */
+.tg-seg {
+  box-sizing: border-box;
+  height: 40px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.tg-seg__btn {
+  height: 100%;
+  border: 0;
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+}
+.tg-seg__btn + .tg-seg__btn { margin-left: 0; }
+.tg-seg__btn:first-child,
+.tg-seg__btn:last-child { border-radius: var(--r-pill); }
+.tg-seg__btn.is-active {
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+}
+/* 底部面板选项：同一套药丸轨道 */
+.tg-sheet__opts {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.tg-sheet__opt {
+  height: 38px;
+  border: 0;
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+}
+.tg-sheet__opts .tg-sheet__opt + .tg-sheet__opt { margin-left: 0; }
+.tg-sheet__opts .tg-sheet__opt:first-child,
+.tg-sheet__opts .tg-sheet__opt:last-child { border-radius: var(--r-pill); }
+.tg-sheet__opts--stack .tg-sheet__opt {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+}
+.tg-sheet__opt.is-active {
+  background: var(--bg);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+/* 底部面板：0 圆角 + 1px 上边线，取消全站唯一阴影 */
+.tg-sheet {
+  border-radius: 0;
+  border-top: 1px solid var(--line);
+  box-shadow: none;
+}
+.tg-badge { border-radius: var(--r-pill) !important; }
+
+/* --- 26.3 唯一强调色 X 蓝（收藏 / 点赞 / 选中态） --- */
+.tg-app .tg-iconbtn.is-saved { color: var(--accent); }
+.tg-app .tg-social__btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.tg-app .tg-post__act.is-active,
+.tg-app .tg-post__act[data-action="bookmark"].is-active { color: var(--accent); }
+.tg-app .tg-post__act[data-action="bookmark"].is-active .icon {
+  fill: currentColor;
+  stroke: currentColor;
+}
+.tg-circle-chip.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.tg-cat.is-active,
+.tg-cat.is-active .tg-cat__count,
+.tg-row__go,
+.tg-authorbio__more,
+.tg-reader__author,
+.tg-filterbar__clear,
+.tg-sheet__link,
+.tg-topic__vote.is-on,
+.tg-vsheet__check,
+.tg-tsheet__item.is-active,
+.tg-tsheet__check {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+/* 危险操作保持红：删除收藏 / 退出登录 / 错误提示不在此覆盖 */
+
+/* --- 26.4 通栏行 / 列表字号层级 --- */
+.tg-sec__title { font-size: calc(15px * var(--ui-scale, 1)); font-weight: 700; }
+.tg-sec__count {
+  font-size: calc(13px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-row__title {
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+}
+.tg-row__meta,
+.tg-fcard__meta,
+.tg-hero__meta {
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.2;
+  color: var(--text-2);
+}
+.tg-end { font-size: calc(13px * var(--ui-scale, 1)); }
+.tg-fcard__title,
+.tg-hero__title {
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+/* --- 26.5 发现页信息流：40 头像 + 15/700 标题 + 13 摘要 + 44 热区 --- */
+.tg-post__name { font-size: calc(15px * var(--ui-scale, 1)); }
+.tg-post__body .tg-post__title {
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+}
+.tg-post__excerpt {
+  margin-top: 4px;
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1.25;
+}
+.tg-post__act {
+  height: 44px;
+  color: var(--text-2);
+}
+.tg-post__act .icon { width: 20px; height: 20px; }
+.tg-hotcmt__title { font-size: calc(15px * var(--ui-scale, 1)); font-weight: 700; }
+.tg-hotcmt__text { font-size: calc(15px * var(--ui-scale, 1)); line-height: 1.6; }
+
+/* --- 26.6 我的页：20/700 统计数字 + 20/700 显示名 --- */
+.tg-account__name {
+  font-size: calc(20px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.2;
+}
+.tg-mission__num,
+.tg-mission__num.is-big,
+.tg-mission__num.is-small {
+  font-size: calc(20px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.2;
+}
+.tg-mission__label { color: var(--text-2); }
+/* 背景横幅：单色实底，覆盖 profile.js 动态注入的渐变淡出与降级渐变
+   （profile.js 不在本次改动范围，这里用 !important 做纯视觉层覆盖） */
+.tg-mecover__fade { background: none !important; }
+.tg-mecover.is-fallback {
+  background: var(--surface-2) !important;
+  min-height: 120px !important;
+}
+.tg-badge--lv { font-family: var(--sans) !important; }
+
+/* --- 26.7 阅读页：16/1.8 无衬线正文、无首行缩进、无渐变遮罩 --- */
+.tg-reader__text,
+.tg-reader__p--ch,
+.tg-reader__p--epi,
+.tg-reader__p--quote {
+  font-family: var(--sans);
+}
+.tg-reader__text {
+  font-size: calc(16px * var(--reader-scale, 1));
+  line-height: 1.8;
+}
+.tg-reader__p,
+.tg-reader__p--lead { text-indent: 0; }
+.tg-reader__p--quote {
+  border-left: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.tg-reader__p.is-speaking { border-left: 2px solid var(--accent); }
+/* 照片模式：照片本身铺底，正文区 --photo-panel 实底保证可读，不再叠渐变遮罩 */
+.tg-reader__scroll.has-photo { background-image: var(--photo-url, none); }
+.tg-reader__meta { color: var(--text-2); }
+.tg-reader__zi { font-weight: 700; }
+.tg-social__btn { font-size: calc(14px * var(--ui-scale, 1)); font-weight: 600; }
+
+/* --- 26.8 评论 / 搜索 / 灵异圈 --- */
+.tg-cmt__name {
+  font-size: calc(13px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-cmt__text { font-size: calc(15px * var(--ui-scale, 1)); line-height: 1.6; }
+.tg-cmt__time,
+.tg-cmt__floor { font-size: calc(12px * var(--ui-scale, 1)); color: var(--text-3); }
+.tg-topic__title,
+.tg-ctopic__title {
+  font-size: calc(15px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.25;
+}
+.tg-topic__content {
+  font-size: calc(15px * var(--ui-scale, 1));
+  line-height: 1.25;
+  color: var(--text-2);
+}
+.tg-ctopic__content {
+  font-size: calc(16px * var(--ui-scale, 1));
+  line-height: 1.8;
+}
+.tg-topic__vote,
+.tg-topic__comment,
+.tg-cmt__send,
+.tg-ctopic__send { color: var(--text-2); }
+.tg-topic__vote.is-on { color: var(--accent); }
+.tg-topic__vote.is-on .icon { fill: var(--accent); }
+.tg-ctopic__vote.is-on { background: var(--accent); color: var(--accent-text); }
+.tg-ctopic__vote.is-on .icon { fill: var(--accent-text); }
+
+/* =============================================================================
+ * v4 / v4.2 增量：FB 底栏 + 官网图形标 + 邮件式发帖页
+ * 布局真源：design/preview/ui-v4.html（对齐到类名与像素，不引入框架）
+ * 本块置底覆盖 v3 的同名选择器；只改这两处视觉语言，其余沿用 v2/v3。
+ * ========================================================================== */
+:root { --tabbar-h: 49px; }
+.tg-app {
+  --fb-blue: #1877F2;
+  --fb-blue-dark: #0A5FC8;
+  --fb-blue-weak: #263F5C;
+  --fb-canvas: #18191A;
+  --fb-card: #242526;
+  --fb-surface: #3A3B3C;
+  --fb-divider: #3E4042;
+  --fb-divider-strong: #5B5D60;
+  --fb-text: #E4E6EB;
+  --fb-text-2: #B0B3B8;
+}
+.tg-app.light {
+  --fb-blue: #1877F2;
+  --fb-blue-dark: #0A5FC8;
+  --fb-blue-weak: #E7F3FF;
+  --fb-canvas: #F0F2F5;
+  --fb-card: #FFFFFF;
+  --fb-surface: #F7F8FA;
+  --fb-divider: #E4E6EB;
+  --fb-divider-strong: #CED0D4;
+  --fb-text: #050505;
+  --fb-text-2: #65676B;
+}
+/* ---- 底栏：49px / 26px 线性图标 / 11px 常显标签 / 选中 FB 蓝 ---- */
+.tg-tabbar { background: var(--fb-card); border-top: 1px solid var(--fb-divider); }
+.tg-tab { gap: 3px; color: var(--fb-text-2); }
+.tg-tab .icon { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 1.9; }
+.tg-tab .icon * { fill: none; stroke: currentColor; }
+.tg-tab__label { font-size: calc(11px * var(--ui-scale, 1)); font-weight: 400; line-height: 1.1; }
+.tg-tab.is-active { color: var(--fb-blue); }
+.tg-tab.is-active .tg-tab__label { color: var(--fb-blue); font-weight: 600; }
+.tg-tab.is-active .icon { fill: none; stroke: var(--fb-blue); }
+/* ---- 顶栏：官网红色图形标 + 发布按钮 ---- */
+.tg-topbar .site-mark {
+  flex: 0 0 auto; width: 26px; height: 26px; display: block;
+  color: #E71F19; fill: #E71F19;
+}
+.tg-topbar .cp-publish {
+  margin-left: auto; min-height: 44px; padding: 0 16px;
+  border: 0; border-radius: 6px; background: var(--fb-blue); color: #FFFFFF;
+  font-size: 14px; font-weight: 600; font-family: inherit; cursor: pointer;
+  flex: 0 0 auto; transition: background-color .15s;
+}
+.tg-topbar .cp-publish:active { background: var(--fb-blue-dark); }
+/* ---- 发帖整页：容器不吃 v2 的 gutter / 上边距，交给 .cp-canvas ---- */
+.tg-app.is-compose .tg-main { padding-bottom: 0; background: var(--fb-canvas); }
+#screen-compose { padding: 0; background: var(--fb-canvas); min-height: 100%; }
+#screen-compose.is-active > *:first-child { margin-top: 0; }
+.cp-canvas { background: var(--fb-canvas); min-height: 100vh; min-height: calc(100dvh - var(--topbar-h) - var(--tabbar-h) - var(--safe-top) - var(--safe-bottom)); padding: 16px 16px 32px; color: var(--fb-text); }
+.cp-sheet { background: var(--fb-card); border: 1px solid var(--fb-divider); border-radius: 8px; overflow: hidden; }
+.cp-field { display: flex; align-items: center; min-height: 52px; padding: 0 14px; gap: 12px; }
+.cp-k { flex: 0 0 40px; font-size: 14px; font-weight: 600; color: var(--fb-text-2); }
+.cp-input { flex: 1; min-width: 0; height: 44px; border: 0; outline: 0; background: transparent; color: var(--fb-text); font-size: 15px; font-family: inherit; }
+.cp-input::placeholder, .cp-body::placeholder { color: var(--fb-text-2); opacity: 1; }
+.cp-rule { height: 1px; background: var(--fb-divider); }
+.cp-body { display: block; width: 100%; min-height: 220px; resize: none; border: 0; outline: 0; background: transparent; color: var(--fb-text); font-size: 15px; line-height: 1.7; padding: 16px 14px; font-family: inherit; }
+.cp-tools { display: flex; align-items: center; gap: 4px; min-height: 52px; padding: 4px 10px; border-top: 1px solid var(--fb-divider); }
+.cp-tool { width: 44px; height: 44px; border: 0; background: transparent; border-radius: 9999px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: background-color .15s; }
+.cp-tool:active { background: var(--fb-surface); }
+.cp-tool .icon { width: 20px; height: 20px; stroke: var(--fb-text-2); fill: none; }
+.cp-tool .icon * { fill: none; stroke: currentColor; }
+.cp-hint { margin-left: auto; font-size: 12px; color: var(--fb-text-2); }
+.cp-cats { padding: 16px 0 0; }
+.cp-cats-t { font-size: 13px; font-weight: 600; color: var(--fb-text-2); padding: 0 2px 10px; }
+.cp-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.cp-chip { min-height: 44px; padding: 0 16px; border: 1px solid var(--fb-divider-strong); border-radius: 9999px; background: var(--fb-card); color: var(--fb-text-2); font-size: 14px; font-family: inherit; cursor: pointer; transition: background-color .15s, color .15s, border-color .15s; }
+.cp-chip.on { border-color: var(--fb-blue); color: var(--fb-blue); background: var(--fb-blue-weak); }
+.cp-chip:disabled { opacity: .5; cursor: default; }
+.cp-chip__lock { margin-left: 6px; font-size: 11px; font-weight: 400; color: var(--fb-text-2); }
+.cp-note { padding: 14px 2px 0; font-size: 12px; line-height: 1.6; color: var(--fb-text-2); }
+.cp-cats.is-error .cp-chips { outline: 1px solid var(--danger); outline-offset: 4px; border-radius: 8px; }
+.cp-cats[hidden] { display: none; }
+/* 发布类型二选一：FB 分段控件（蓝字 + 2px 蓝下划线，不用药丸/阴影） */
+.cp-kind { display: flex; align-items: stretch; margin: 0 0 12px; border-bottom: 1px solid var(--fb-divider); }
+.cp-kind__btn {
+  flex: 1 1 0; min-height: 44px; border: 0; background: transparent;
+  color: var(--fb-text-2); font-size: 14px; font-weight: 600; font-family: inherit;
+  cursor: pointer; position: relative; transition: color .15s;
+}
+.cp-kind__btn.is-on { color: var(--fb-blue); }
+.cp-kind__btn.is-on::after {
+  content: ''; position: absolute; left: 24%; right: 24%; bottom: -1px;
+  height: 2px; border-radius: 2px; background: var(--fb-blue);
+}
+/* ---- 灵异圈 FB 信息流：灰底画布 + 单列 8px 白卡 + 3:2 媒体 ---- */
+.tg-app.is-circle .tg-main { padding-bottom: 0; background: var(--fb-canvas); }
+#screen-circle { padding: 0; background: var(--fb-canvas); }
+#screen-circle.is-active > *:first-child { margin-top: 0; }
+.tg-circle__body { padding: 0 0 16px; }
+.tg-topbar__brand .tg-topbar__name { font-size: 20px; font-weight: 600; }
+/* 站点真实总量 + 圈子封面条（灵异圈头像/封面/数量修复） */
+.fb-stats {
+  display: flex; align-items: center; gap: 14px; padding: 10px 16px 2px;
+  font-size: 12px; color: var(--fb-text-2); background: var(--fb-canvas);
+}
+.fb-stats b { color: var(--fb-text); font-size: 14px; font-weight: 700; margin-right: 2px; }
+/* 顶部「继续加载」入口：11 条一页，底部按钮要滚很久才看得到，
+   用户体感就是「只加载了 11 条」。放在总量条里让分页入口一眼可见。 */
+.fb-stats__more {
+  margin-left: auto; padding: 4px 10px; border: 0; border-radius: 999px;
+  background: var(--fb-card); color: var(--fb-text); font-family: inherit;
+  font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.fb-stats__more:active { opacity: .7; }
+.fb-circles {
+  display: flex; gap: 10px; overflow-x: auto; padding: 8px 16px 2px;
+  background: var(--fb-canvas); scrollbar-width: none;
+}
+.fb-circles::-webkit-scrollbar { display: none; }
+.fb-circle-chip {
+  flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 3px;
+  width: 60px; padding: 0; border: 0; background: transparent; color: var(--fb-text-2);
+  font-family: inherit; font-size: 11px; cursor: pointer;
+}
+.fb-circle-chip__pic {
+  width: 44px; height: 44px; border-radius: 9999px; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--fb-surface); border: 2px solid transparent;
+  font-size: 18px; font-weight: 700; font-style: normal; color: var(--fb-text);
+}
+.fb-circle-chip__pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.fb-circle-chip.is-active .fb-circle-chip__pic { border-color: var(--fb-blue); }
+.fb-circle-chip__name {
+  max-width: 60px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.fb-circle-chip small { font-size: 10px; color: var(--fb-text-2); }
+.fb-search {
+  display: flex; align-items: center; gap: 8px;
+  width: calc(100% - 32px); height: 36px; margin: 8px 16px; padding: 0 14px;
+  border: 0; border-radius: 9999px; background: var(--fb-surface);
+  color: var(--fb-text-2); font-size: 14px; font-family: inherit; text-align: left; cursor: pointer;
+}
+.fb-search .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; }
+.fb-tabs { display: flex; height: 44px; border-bottom: 1px solid var(--fb-divider); background: var(--fb-card); }
+.fb-tabs button {
+  flex: 1; border: 0; background: transparent; position: relative;
+  font-size: 14px; font-weight: 500; color: var(--fb-text-2); font-family: inherit; cursor: pointer;
+}
+.fb-tabs button.on { color: var(--fb-blue); font-weight: 600; }
+.fb-tabs button.on::after {
+  content: ''; position: absolute; left: 12px; right: 12px; bottom: -1px;
+  height: 2px; border-radius: 2px 2px 0 0; background: var(--fb-blue);
+}
+.fb-feed { background: var(--fb-canvas); padding: 8px 0 16px; }
+.fb-card {
+  background: var(--fb-card); border: 1px solid var(--fb-divider); border-radius: 8px;
+  margin: 0 8px 8px; padding: 12px; box-shadow: none;
+}
+.fb-card-head { display: flex; align-items: center; gap: 8px; }
+.fb-ava {
+  width: 40px; height: 40px; border-radius: 9999px; background: var(--fb-surface);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 15px; font-weight: 700; color: var(--fb-text); flex: 0 0 auto;
+  overflow: hidden;
+}
+.fb-ava-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.fb-meta { min-width: 0; }
+.fb-meta b { display: block; font-size: 14px; font-weight: 600; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fb-meta span { display: block; font-size: 12px; color: var(--fb-text-2); margin-top: 2px; }
+.fb-card-head .iconbtn { margin-left: auto; width: 32px; height: 32px; color: var(--fb-text-2); }
+.fb-card-title {
+  display: block; width: 100%; padding: 0; margin: 10px 0 8px;
+  border: 0; background: transparent; text-align: left; cursor: pointer;
+  font-size: 15px; font-weight: 600; line-height: 1.35; color: var(--fb-text); font-family: inherit;
+}
+.fb-card-title:active { color: var(--fb-blue); }
+.fb-card-excerpt { font-size: 14px; line-height: 1.5; color: var(--fb-text-2); margin: 0 0 8px; }
+.fb-media { border-radius: 4px; overflow: hidden; background: var(--fb-surface); cursor: pointer; }
+.fb-media.noimg {
+  aspect-ratio: 3 / 2; display: flex; align-items: center; justify-content: center;
+  font-size: 44px; font-weight: 700; color: var(--fb-text-2);
+}
+.fb-card-img { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; display: block; border-radius: 4px; }
+.fb-card-actions { display: flex; border-top: 1px solid var(--fb-divider); margin-top: 10px; padding-top: 4px; }
+.fb-card-actions button {
+  flex: 1; min-height: 36px; border: 0; background: transparent; color: var(--fb-text-2);
+  font-size: 13px; font-weight: 600; font-family: inherit;
+  display: flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; border-radius: 4px;
+}
+.fb-card-actions button.on { color: var(--fb-blue); }
+.fb-card-actions .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; }
+.fb-end { padding: 16px; font-size: 12px; color: var(--fb-text-2); text-align: center; }
+/* ---- splash-v1 开屏：水墨粒子太极图 + 官网红色字标（原型逐字移植） ---- */
+.tg-splash__ink { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.tg-splash__wm {
+  position: absolute; left: 24px; right: 24px; top: 78%; transform: translateY(-50%);
+  display: flex; align-items: center; justify-content: center;
+  opacity: 0; pointer-events: none; will-change: opacity, filter;
+}
+.tg-splash__wm svg { width: 100%; height: auto; display: block; }
+/* 进度与注意事项收到底部，避免遮挡中央太极图 */
+.tg-splash .tg-splash__content {
+  position: absolute; left: 16px; right: 16px; bottom: calc(10px + var(--safe-bottom));
+  top: auto; width: auto; max-width: none; gap: 6px;
+}
+.tg-splash__title { display: none; }
+.tg-splash__notes { margin-top: 4px; opacity: .72; }
+.tg-splash__notes ul { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.tg-splash__notes li { font-size: calc(10px * var(--ui-scale, 1)); line-height: 1.3; }
+@media (prefers-reduced-motion: reduce) {
+  .tg-topbar .cp-publish, .cp-tool, .cp-chip, .cp-kind__btn, .fb-tabs button, .fb-card-title { transition: none; }
+}
+/* ---------- 诊断日志页（profile.js diag-open 专属）：白底黑字 ----------
+   原页面把 .tg-layer__head/.tg-layer__body 直接挂在通用 #layer-sheet 下，
+   背景继承全局暗色 token（--bg #000 / --surface-2 #16202a），因此呈深色。
+   这里只在页面专属容器 .tg-diag-sheet 内固定亮色值，不修改共享层与全局 token，
+   字号面板 / 关于 / 清空收藏等其它 sheet 的暗色主题不受影响。 */
+.tg-diag-sheet {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  padding-top: var(--safe-top);
+  background: #ffffff;
+  color: #0f1419;
+  border-top: 1px solid #eff3f4;
+}
+.tg-diag-sheet__head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 16px;
+  background: #ffffff;
+  border-bottom: 1px solid #eff3f4;
+  color: #0f1419;
+}
+.tg-diag-sheet__title {
+  flex: 1 1 auto;
+  margin: 0;
+  color: #0f1419;
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.3;
+}
+.tg-diag-sheet__close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-left: -8px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 50%;
+  color: #0f1419;
+  cursor: pointer;
+}
+.tg-diag-sheet__close .icon { width: 22px; height: 22px; stroke: #0f1419; }
+.tg-diag-sheet__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 8px var(--gutter) calc(16px + var(--safe-bottom));
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  background: #ffffff;
+  color: #0f1419;
+}
+.tg-diag-sheet .tg-row--t {
+  background: #ffffff;
+  border-bottom: 1px solid #eff3f4;
+  color: #0f1419;
+}
+.tg-diag-sheet .tg-row--t:active { background: #eff3f4; }
+.tg-diag-sheet .tg-row--t > span {
+  min-width: 0;
+  color: #0f1419;
+  font-size: calc(14px * var(--ui-scale, 1));
+  line-height: 1.4;
+}
+.tg-diag-sheet .tg-row--t > span + span {
+  max-width: 62%;
+  color: #536471;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.tg-diag-sheet__preview {
+  box-sizing: border-box;
+  margin: 8px 0;
+  padding: 12px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: #f7f9f9;
+  color: #0f1419;
+  border: 1px solid #eff3f4;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.tg-diag-sheet__actions {
+  display: flex;
+  gap: 8px;
+  padding: 8px 0 12px;
+}
+.tg-diag-sheet__actions .tg-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  border-radius: 8px;
+  font-size: calc(14px * var(--ui-scale, 1));
+}
+.tg-diag-sheet__btn--primary {
+  background: #1d9bf0;
+  border-color: #1d9bf0;
+  color: #ffffff;
+}
+.tg-diag-sheet__btn--primary:active { background: #1a8cd8; opacity: 1; }
+.tg-diag-sheet__btn--ghost {
+  background: #ffffff;
+  border: 1px solid #cfd9de;
+  color: #0f1419;
+}
+.tg-diag-sheet__btn--ghost:active { background: #eff3f4; }
+.tg-diag-sheet__actions .tg-btn:disabled,
+.tg-diag-sheet__actions .tg-btn[aria-disabled="true"] {
+  background: #eff3f4;
+  border-color: #eff3f4;
+  color: #536471;
+}

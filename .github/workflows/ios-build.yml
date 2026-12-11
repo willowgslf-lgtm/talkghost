@@ -1,0 +1,93 @@
+name: Build unsigned iOS IPA
+
+# Cloud build of an UNSIGNED, installable-development IPA on a free GitHub-hosted
+# macOS runner. No local Mac/Xcode required.
+#
+# Trigger: MANUAL ONLY (workflow_dispatch). There is deliberately NO tag/push
+# trigger here, so pushing a v* tag can never fire this workflow — the Android
+# release pipeline (android-apk.yml) remains the sole owner of tag-triggered
+# builds. This keeps the Android mainline completely untouched.
+#
+# Signing: NONE. No certificate, provisioning profile, keystore or secret is
+# read or written anywhere in this workflow. The artifact is an unsigned IPA,
+# intended for personal / small-circle sideloading (e.g. via AltStore, Sideloadly,
+# or Xcode "Devices and Simulators" with a free Apple ID). To install on a real
+# device the operator re-signs locally with their own Apple ID — that step is
+# intentionally left off CI to avoid ever exposing signing material.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install npm deps
+        run: npm install
+
+      - name: Sync web layer into web/
+        run: npm run sync:web
+
+      - name: Capacitor sync iOS
+        # Re-generates ios/ from the committed native project + web assets and
+        # copies web/ into ios/App/App/public. Does NOT modify Android files.
+        run: npx cap sync ios
+
+      # Guard: fail early with a clear message if the native shell or the five
+      # in-app proxy sources are missing, instead of producing a broken IPA.
+      - name: Verify iOS sources present
+        run: |
+          set -e
+          test -f ios/App/App.xcodeproj/project.pbxproj
+          for f in MainViewController.swift SceneDelegate.swift \
+                   TalkGhostProxy/HtmlParser.swift \
+                   TalkGhostProxy/SiteProxy.swift \
+                   TalkGhostProxy/TalkGhostProxyServer.swift; do
+            test -f "ios/App/App/$f" || { echo "MISSING: ios/App/App/$f"; exit 1; }
+          done
+          grep -q "NSAllowsLocalNetworking" ios/App/App/Info.plist
+          echo "iOS sources and ATS config verified"
+
+      - name: Build unsigned IPA (xcodebuild)
+        # CODE_SIGNING_ALLOWED=NO / CODE_SIGNING_REQUIRED=NO produces an
+        # unsigned .app that we manually package as an IPA. No secrets involved.
+        run: |
+          set -e
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            SYMROOT=$PWD/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+          mkdir -p Payload
+          cp -R build/Release-iphoneos/App.app Payload/
+          zip -qry talkghost.ipa Payload/
+          ls -lh talkghost.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: talkghost-ios-unsigned
+          path: talkghost.ipa
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          echo "### iOS build complete" >> $GITHUB_STEP_SUMMARY
+          echo "- Artifact: talkghost-ios-unsigned / talkghost.ipa" >> $GITHUB_STEP_SUMMARY
+          echo "- Signing: UNSIGNED (re-sign locally with your own Apple ID to install)" >> $GITHUB_STEP_SUMMARY

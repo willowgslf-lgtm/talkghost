@@ -1,0 +1,900 @@
+/**
+ * core.js — 基础设施层。
+ *
+ * 职责（单一）：
+ *   1. 工具函数（转义 / 图标 / 时间 / 防抖节流）
+ *   2. localStorage 封装（统一 tg_ 前缀）
+ *   3. 事件总线
+ *   4. 唯一可变状态容器 TG.state（key 级订阅）
+ *   5. 环境与能力探测（在线 / 代理 / TTS）
+ *   6. Toast
+ *   7. 阅读偏好读写与应用
+ *   8. 调试注入口（?demo=mission / mission-unknown / offline）
+ *
+ * 不涉及任何 DOM 结构渲染，渲染一律在 ui/views 层。
+ */
+(function (TG) {
+  'use strict';
+
+  /* ==========================================================================
+   * 1. 工具函数
+   * ========================================================================== */
+
+  const ESC_MAP = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  };
+
+  /**
+   * HTML 转义。任何外部数据（站点标题、作者名、评论）进入 innerHTML 前必须过这里。
+   * @param {*} value
+   * @returns {string}
+   */
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
+      return ESC_MAP[ch];
+    });
+  }
+
+  /**
+   * 生成 sprite 图标引用。
+   *
+   * 兼容两种调用写法（历史上调用点混用过 'i-back' 与 'back'）：
+   * 传 'i-back' 与 'back' 都产出 `#i-back`，避免出现 `#i-i-back` 导致图标全灭。
+   * @param {string} name 图标名，可带或不带 `i-` 前缀
+   * @param {string} [extraCls]
+   * @returns {string}
+   */
+  function icon(name, extraCls) {
+    const raw = String(name == null ? '' : name).trim();
+    const key = raw.indexOf('i-') === 0 ? raw.slice(2) : raw;
+    return '<svg class="icon' + (extraCls ? ' ' + extraCls : '') + '" aria-hidden="true">' +
+      '<use href="#i-' + key + '"/></svg>';
+  }
+
+  /** 拼接非空 class 片段。 */
+  function cls() {
+    const parts = [];
+    for (let i = 0; i < arguments.length; i += 1) {
+      const v = arguments[i];
+      if (v) parts.push(v);
+    }
+    return parts.join(' ');
+  }
+
+  /**
+   * 严格数字判定：缺失 / 空串 / 非法值一律返回 null（禁止用 0 冒充未知）。
+   * @param {*} value
+   * @returns {number|null}
+   */
+  function num(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  /** 两位补零。 */
+  function pad2(n) {
+    const v = Number(n) || 0;
+    return v < 10 ? '0' + v : String(v);
+  }
+
+  /** 取首个非空白字符，用于封面/头像缺图占位。 */
+  function firstChar(text) {
+    const t = String(text == null ? '' : text).replace(/[\s\u3000]/g, '');
+    return t ? t.charAt(0) : '灵';
+  }
+
+  /**
+   * 解析站点日期串（"YYYY-MM-DD HH:mm:ss" / ISO），返回本地 Date。
+   * @param {string} str
+   * @returns {Date}
+   */
+  function parseDate(str) {
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2}))?/.exec(String(str || ''));
+    if (!m) return new Date(0);
+    return new Date(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      Number(m[4] || 0),
+      Number(m[5] || 0)
+    );
+  }
+
+  /** "2026-12-07 02:13:00" → "2026-12-07" */
+  function fmtDate(str) {
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(str || ''));
+    if (!m) return '';
+    return m[1] + '-' + pad2(m[2]) + '-' + pad2(m[3]);
+  }
+
+  /** "2026-12-07 02:13:00" → "2026 年 12 月" */
+  function fmtMonth(str) {
+    const m = /^(\d{4})-(\d{1,2})/.exec(String(str || ''));
+    if (!m) return '';
+    return m[1] + ' 年 ' + Number(m[2]) + ' 月';
+  }
+
+  /** Date | ISO 串 | 毫秒 → "21:04" */
+  function fmtHM(value) {
+    let d;
+    if (value instanceof Date) d = value;
+    else if (typeof value === 'number') d = new Date(value);
+    else d = new Date(String(value || ''));
+    if (Number.isNaN(d.getTime())) return '';
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  /** 字节数 → "12.4 MB" */
+  function fmtSize(bytes) {
+    const n = num(bytes);
+    if (n === null) return '—';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1024 / 1024).toFixed(1) + ' MB';
+  }
+
+  /** 本地今日日期 "YYYY-MM-DD"。 */
+  function today() {
+    const d = new Date();
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+
+  /** 当前 ISO 时间戳。 */
+  function nowISO() {
+    return new Date().toISOString();
+  }
+
+  function clamp(value, min, max) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return min;
+    return Math.min(max, Math.max(min, n));
+  }
+
+  /** 防抖（尾部触发）。 */
+  function debounce(fn, wait) {
+    let timer = 0;
+    return function debounced() {
+      const args = arguments;
+      const self = this;
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        fn.apply(self, args);
+      }, wait);
+    };
+  }
+
+  /** 节流（首帧触发 + 尾部补一次）。 */
+  function throttle(fn, wait) {
+    let last = 0;
+    let timer = 0;
+    return function throttled() {
+      const args = arguments;
+      const self = this;
+      const now = Date.now();
+      const rest = wait - (now - last);
+      if (rest <= 0) {
+        clearTimeout(timer);
+        timer = 0;
+        last = now;
+        fn.apply(self, args);
+        return;
+      }
+      if (!timer) {
+        timer = setTimeout(function () {
+          last = Date.now();
+          timer = 0;
+          fn.apply(self, args);
+        }, rest);
+      }
+    };
+  }
+
+  /** 下一帧执行（不可用时退化为 0 延时）。 */
+  function raf(fn) {
+    if (typeof requestAnimationFrame === 'function') return requestAnimationFrame(fn);
+    return setTimeout(fn, 16);
+  }
+
+  /** 正则元字符转义。 */
+  function escRe(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  /**
+   * 关键词高亮：先转义，再用 <mark> 包裹命中片段（搜索页专用）。
+   * @param {string} text
+   * @param {string} kw
+   * @returns {string}
+   */
+  function mark(text, kw) {
+    const safe = esc(text);
+    const key = String(kw == null ? '' : kw).trim();
+    if (!key) return safe;
+    const re = new RegExp(escRe(esc(key)), 'gi');
+    return safe.replace(re, function (hit) {
+      return '<mark>' + hit + '</mark>';
+    });
+  }
+
+  TG.util = {
+    esc: esc,
+    icon: icon,
+    cls: cls,
+    num: num,
+    pad2: pad2,
+    firstChar: firstChar,
+    parseDate: parseDate,
+    fmtDate: fmtDate,
+    fmtMonth: fmtMonth,
+    fmtHM: fmtHM,
+    fmtSize: fmtSize,
+    today: today,
+    nowISO: nowISO,
+    clamp: clamp,
+    debounce: debounce,
+    throttle: throttle,
+    raf: raf,
+    mark: mark
+  };
+
+  /* ==========================================================================
+   * 2. localStorage（统一 tg_ 前缀，键名不带前缀）
+   * ========================================================================== */
+
+  const PREFIX = 'tg_';
+
+  const store = {
+    /**
+     * @param {string} key 逻辑键（不含 tg_ 前缀）
+     * @param {*} fallback 解析失败或不存在时的返回值
+     */
+    get: function (key, fallback) {
+      try {
+        const raw = window.localStorage.getItem(PREFIX + key);
+        return raw === null ? fallback : JSON.parse(raw);
+      } catch (err) {
+        return fallback;
+      }
+    },
+    /**
+     * 写入本地存储。
+     * @returns {boolean} 成功 true；隐私模式 / 配额超限失败时返回 false（调用方可据此提示用户）。
+     *   现有不检查返回值的调用方行为不变，保持向后兼容。
+     */
+    set: function (key, value) {
+      try {
+        window.localStorage.setItem(PREFIX + key, JSON.stringify(value));
+        return true;
+      } catch (err) {
+        /* 隐私模式 / 配额超限：降级为内存态，返回 false 让调用方给出可见提示 */
+        return false;
+      }
+    },
+    del: function (key) {
+      try {
+        window.localStorage.removeItem(PREFIX + key);
+      } catch (err) {
+        /* ignore */
+      }
+    },
+    /** 统计 tg_ 键占用字节数（我的页「离线缓存」用）。 */
+    bytes: function () {
+      let total = 0;
+      try {
+        for (let i = 0; i < window.localStorage.length; i += 1) {
+          const key = window.localStorage.key(i);
+          if (key && key.indexOf(PREFIX) === 0) {
+            total += String(window.localStorage.getItem(key) || '').length * 2;
+          }
+        }
+      } catch (err) {
+        return null;
+      }
+      return total;
+    }
+  };
+
+  TG.store = store;
+
+  /* ==========================================================================
+   * 2b. 媒体大对象（IndexedDB 主存 / localStorage 兜底）
+   *
+   * 阅读背景照片是 1–2MB 的 dataURL：localStorage 每字符按 2 字节计，
+   * 900K 字符的 dataURL 就要吃掉约 1.8MB 配额，且 store.set 失败是静默的
+   * （只返回 false），线上表现就是「点了没反应 / 选了照片不生效」。
+   * 因此照片改走 IndexedDB（配额按磁盘空间给，无 5MB 限制），
+   * 隐私模式或老 WebView 无 IDB 时自动降级回 localStorage。
+   * ========================================================================== */
+
+  const MEDIA_DB = 'tg_media';
+  const MEDIA_DB_VERSION = 1;
+  const MEDIA_STORE = 'kv';
+  const PHOTO_KEY = 'bg_photo';
+
+  /** 连接 Promise 缓存（同一页只开一次库）。 */
+  let mediaDbPromise = null;
+
+  /**
+   * 打开媒体库；失败（隐私模式 / 无 IDB / 被阻塞）时 reject，调用方自行降级。
+   * @returns {Promise<IDBDatabase>}
+   */
+  function mediaOpen() {
+    if (mediaDbPromise) return mediaDbPromise;
+    const opening = new Promise(function (resolve, reject) {
+      let req = null;
+      try {
+        if (!window.indexedDB) throw new Error('no-idb');
+        req = window.indexedDB.open(MEDIA_DB, MEDIA_DB_VERSION);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      req.onupgradeneeded = function () {
+        // 建库/升级：只建一次 kv（keyPath = 'k'）
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(MEDIA_STORE)) {
+            db.createObjectStore(MEDIA_STORE, { keyPath: 'k' });
+          }
+        } catch (err) {
+          /* 建表失败交给 onerror */
+        }
+      };
+      req.onerror = function () { reject(req.error || new Error('idb-open')); };
+      req.onblocked = function () { reject(new Error('idb-blocked')); };
+      req.onsuccess = function () {
+        const db = req.result;
+        // 版本变更（另一个标签页升级）后连接会被关闭：清缓存，下次重开
+        db.onversionchange = function () {
+          try { db.close(); } catch (err) { /* ignore */ }
+          mediaDbPromise = null;
+        };
+        resolve(db);
+      };
+    }).catch(function (err) {
+      // 打开失败不缓存失败态，允许下次重试
+      mediaDbPromise = null;
+      throw err;
+    });
+    mediaDbPromise = opening;
+    return opening;
+  }
+
+  /**
+   * 在媒体库里跑一次事务。
+   * @param {string} mode readonly | readwrite
+   * @param {(os:IDBObjectStore)=>IDBRequest} work 返回请求对象（结果在 oncomplete 时给出）
+   * @returns {Promise<*>} 事务完成时 resolve 该请求的 result
+   */
+  function mediaTx(mode, work) {
+    return mediaOpen().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        let tx = null;
+        try {
+          tx = db.transaction(MEDIA_STORE, mode);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        let result;
+        tx.oncomplete = function () { resolve(result); };
+        tx.onerror = function () { reject(tx.error || new Error('idb-tx')); };
+        tx.onabort = function () { reject(tx.error || new Error('idb-abort')); };
+        try {
+          const req = work(tx.objectStore(MEDIA_STORE));
+          if (req) req.onsuccess = function () { result = req.result; };
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+  }
+
+  const media = {
+    /**
+     * 写入阅读背景照片。先 IndexedDB，失败再退 localStorage。
+     * @param {string} dataUrl
+     * @returns {Promise<boolean>} 两条路都失败时 resolve(false)，绝不 reject
+     */
+    setPhoto: function (dataUrl) {
+      const value = String(dataUrl || '');
+      if (!value) return Promise.resolve(false);
+      return mediaTx('readwrite', function (os) {
+        return os.put({ k: PHOTO_KEY, v: value });
+      }).then(function () {
+        // IDB 已写入：清掉老版本留在 localStorage 里的同一张照片，把配额还给离线缓存
+        store.del(PHOTO_KEY);
+        return true;
+      }).catch(function () {
+        return store.set(PHOTO_KEY, value);
+      });
+    },
+    /**
+     * 读阅读背景照片（IDB 优先，兼容老版本存在 localStorage 里的照片）。
+     * @returns {Promise<string>} 没有时 resolve('')
+     */
+    getPhoto: function () {
+      return mediaTx('readonly', function (os) {
+        return os.get(PHOTO_KEY);
+      }).then(function (row) {
+        if (row && typeof row.v === 'string' && row.v) return row.v;
+        const legacy = store.get(PHOTO_KEY, '');
+        return typeof legacy === 'string' ? legacy : '';
+      }).catch(function () {
+        const legacy = store.get(PHOTO_KEY, '');
+        return typeof legacy === 'string' ? legacy : '';
+      });
+    },
+    /**
+     * 删除阅读背景照片（两边都删，幂等）。
+     * @returns {Promise<void>}
+     */
+    delPhoto: function () {
+      const dropLocal = function () { store.del(PHOTO_KEY); };
+      return mediaTx('readwrite', function (os) {
+        return os.delete(PHOTO_KEY);
+      }).then(dropLocal, dropLocal);
+    }
+  };
+
+  TG.media = media;
+
+  /* ==========================================================================
+   * 3. 事件总线
+   * ========================================================================== */
+
+  const listeners = new Map();
+
+  const bus = {
+    on: function (event, fn) {
+      const list = listeners.get(event) || [];
+      list.push(fn);
+      listeners.set(event, list);
+      return function off() {
+        bus.off(event, fn);
+      };
+    },
+    off: function (event, fn) {
+      const list = listeners.get(event);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    emit: function (event, payload) {
+      const list = listeners.get(event);
+      if (!list) return;
+      list.slice().forEach(function (fn) {
+        try {
+          fn(payload);
+        } catch (err) {
+          console.error('[TG.bus] ' + event, err);
+        }
+      });
+    }
+  };
+
+  TG.bus = bus;
+
+  /* ==========================================================================
+   * 4. 唯一可变状态
+   * ========================================================================== */
+
+  const DATA = {
+    boot: { type: 'skeleton', proxyOk: false, ttsOk: false, reason: '' },
+    tab: 'discover',
+    list: { filter: 'all', cat: null, sort: 'date', rendered: 0, feed: 'rec' },
+    session: { ok: false, user: null },
+    prefs: { fontScale: 1, theme: 'dark', bg: 'default', voice: 'zh-CN-XiaoxiaoNeural', rate: 1 },
+    overlay: [],
+    reader: { id: null, paraIdx: -1, scrollTop: 0 },
+    mission: null,
+    network: { online: true, proxy: true },
+    demo: null
+  };
+
+  const watchers = new Map();
+
+  const state = {
+    /**
+     * 支持点路径读取：TG.state.get('prefs.theme')
+     * @param {string} path
+     */
+    get: function (path) {
+      const parts = String(path == null ? '' : path).split('.');
+      let cur = DATA;
+      for (let i = 0; i < parts.length; i += 1) {
+        if (cur === null || cur === undefined) return undefined;
+        cur = cur[parts[i]];
+      }
+      return cur;
+    },
+    /**
+     * 顶层 key 级浅合并写入，返回实际变化的 key 列表。
+     * @param {Object} patch
+     * @returns {string[]}
+     */
+    set: function (patch) {
+      const changed = [];
+      Object.keys(patch || {}).forEach(function (key) {
+        const prev = DATA[key];
+        const next = patch[key];
+        const mergeable = next && typeof next === 'object' && !Array.isArray(next) &&
+          prev && typeof prev === 'object' && !Array.isArray(prev);
+        DATA[key] = mergeable ? Object.assign({}, prev, next) : next;
+        changed.push(key);
+      });
+      changed.forEach(function (key) {
+        const list = watchers.get(key);
+        if (!list) return;
+        list.slice().forEach(function (fn) {
+          try {
+            fn(DATA[key], key);
+          } catch (err) {
+            console.error('[TG.state] ' + key, err);
+          }
+        });
+      });
+      if (changed.length) bus.emit('tg:state', changed);
+      return changed;
+    },
+    /**
+     * 订阅顶层 key 变化，返回取消函数。
+     * @param {string} key
+     * @param {Function} fn
+     */
+    sub: function (key, fn) {
+      const list = watchers.get(key) || [];
+      list.push(fn);
+      watchers.set(key, list);
+      return function unsubscribe() {
+        const cur = watchers.get(key);
+        if (!cur) return;
+        const idx = cur.indexOf(fn);
+        if (idx >= 0) cur.splice(idx, 1);
+      };
+    },
+    /** 只读引用（禁止直接改，仅供读取嵌套对象）。 */
+    raw: function () {
+      return DATA;
+    }
+  };
+
+  TG.state = state;
+
+  /* ==========================================================================
+   * 5. Toast
+   * ========================================================================== */
+
+  let toastTimer = 0;
+
+  /**
+   * 轻提示。全站唯一出口，避免多处弹层。
+   * @param {string} msg 中文文案
+   * @param {string} [kind] 'warn' | 'ok' | ''
+   */
+  function toast(msg, kind) {
+    const el = document.getElementById('toast');
+    const text = String(msg == null ? '' : msg);
+    bus.emit('tg:toast', { msg: text, kind: kind || '' });
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'tg-toast is-open' + (kind ? ' tg-toast--' + kind : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      el.className = 'tg-toast';
+    }, 2400);
+  }
+
+  TG.toast = toast;
+
+  /* ==========================================================================
+   * 6. 环境与能力
+   * ========================================================================== */
+
+  const env = {
+    proxyOk: false,
+    ttsOk: false,
+    /** @type {{engine:'edge'|'system', voices:Array, maxChars:number, reason?:string}|null} */
+    ttsCaps: null,
+    /** 调试强制项：'' | 'offline' */
+    force: '',
+    online: function () {
+      return env.force !== 'offline' && window.navigator.onLine !== false;
+    },
+    /** 写操作前置闸门：在线 + 代理可用 + 已登录。 */
+    canWrite: function () {
+      return env.online() && env.proxyOk && !!state.get('session').ok;
+    },
+    /**
+     * 启动时一次性探测：代理存活 + 登录态 + TTS 能力。
+     * 拿不到就降级，绝不阻塞首屏。
+     */
+    probe: function () {
+      const jobs = [TG.api.status(), TG.api.ttsStatus()];
+      const task = Promise.all(jobs).then(function (res) {
+        const st = res[0] || { ok: false, status: 0, data: null, message: '本地服务不可用' };
+        const tts = res[1] || { ok: false, status: 0, data: null, message: '' };
+        const proxyOk = st.status !== 0;
+        const loggedIn = !!(st.ok && st.data && st.data.ok);
+        const user = (st.data && st.data.user) || null;
+        const expiresAt = (st.data && st.data.expiresAt) || '';
+        const body = tts.data || {};
+        const edgeOk = !!(tts.ok && body.ok);
+        // player.js 用 engine:'edge' 表示「走本地 TTS 代理」，而原生 /api/tts/status
+        // 的 engine 字段表示当前真正合成者（local / cloud / none）。两者必须分开保存，
+        // 否则音色面板会把本地单一音色的白名单误当成 12 个可用音色。
+        const cloudConfig = body.ttsCloud || {};
+        const statusFields = {
+          engine: String(body.engine || (edgeOk ? 'edge' : 'none')),
+          cloudAvailable: body.cloudAvailable === true,
+          cloudConfigured: body.cloudConfigured === true || cloudConfig.configured === true,
+          localAvailable: body.localAvailable === true
+        };
+
+        env.proxyOk = proxyOk;
+        env.ttsOk = edgeOk;
+        env.ttsCaps = edgeOk
+          ? {
+            engine: 'edge',
+            ttsEngine: statusFields.engine,
+            cloudAvailable: statusFields.cloudAvailable,
+            cloudConfigured: statusFields.cloudConfigured,
+            localAvailable: statusFields.localAvailable,
+            statusFields: statusFields,
+            voices: body.voices || [],
+            maxChars: num(body.maxChars) || 600
+          }
+          : {
+            engine: 'system',
+            ttsEngine: statusFields.engine,
+            cloudAvailable: statusFields.cloudAvailable,
+            cloudConfigured: statusFields.cloudConfigured,
+            localAvailable: statusFields.localAvailable,
+            statusFields: statusFields,
+            voices: [],
+            maxChars: 0,
+            reason: tts.status === 404 ? 'unsupported' : (body.reason || 'engine')
+          };
+
+        const patch = {
+          boot: {
+            type: proxyOk ? 'ready' : 'offline',
+            proxyOk: proxyOk,
+            ttsOk: edgeOk,
+            reason: proxyOk ? '' : st.message
+          },
+          network: { online: env.online(), proxy: proxyOk }
+        };
+        if (!state.get('demo')) {
+          patch.session = loggedIn
+            ? { ok: true, user: user, expiresAt: expiresAt }
+            : { ok: false, user: null, expiresAt: '' };
+        }
+        state.set(patch);
+        bus.emit('tg:session', state.get('session'));
+        bus.emit('tg:env', env.ttsCaps);
+        return { proxyOk: proxyOk, ttsCaps: env.ttsCaps };
+      });
+      // 供「探测未完成就点播放」的模块等待（播放器据此决定 edge / system）
+      env.probePromise = task;
+      return task;
+    }
+  };
+
+  TG.env = env;
+
+  /* ==========================================================================
+   * 7. 阅读偏好
+   * ========================================================================== */
+
+  const prefs = {
+    /** 从 tg_ 键装载偏好（兼容 v1 的 85–130 整数字号）。 */
+    load: function () {
+      const rawFont = store.get('font', 100);
+      const fontN = num(rawFont);
+      const scale = fontN === null ? 1 : (fontN >= 10 ? fontN / 100 : fontN);
+      const player = store.get('player', {}) || {};
+      const loaded = {
+        fontScale: clamp(Number(scale.toFixed(2)), 0.85, 1.3),
+        theme: store.get('theme', 'dark') === 'light' ? 'light' : 'dark',
+        bg: store.get('bg_mode', 'default') || 'default',
+        voice: player.voice || 'zh-CN-XiaoxiaoNeural',
+        rate: num(player.rate) || 1
+      };
+      state.set({ prefs: loaded });
+      return loaded;
+    },
+    /** 把偏好落到 DOM（主题类 + 正文字号变量）。 */
+    apply: function () {
+      const p = state.get('prefs');
+      const app = document.getElementById('app');
+      if (app) {
+        app.classList.toggle('light', p.theme === 'light');
+        app.classList.toggle('dark', p.theme !== 'light');
+      }
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute('content', p.theme === 'light' ? '#F4F1EC' : '#0C0D0F');
+      document.documentElement.style.setProperty('--reader-scale', String(p.fontScale));
+    },
+    /** 写回存储并应用。 */
+    save: function (patch) {
+      const next = Object.assign({}, state.get('prefs'), patch || {});
+      state.set({ prefs: next });
+      store.set('theme', next.theme);
+      store.set('font', Math.round(next.fontScale * 100));
+      store.set('bg_mode', next.bg);
+      prefs.apply();
+      bus.emit('tg:prefs', next);
+      return next;
+    }
+  };
+
+  TG.prefs = prefs;
+
+  /**
+   * 清掉本地登录态残留（cookie 是 HttpOnly，删不到；这里只清我们自己的痕迹）。
+   * 会话过期时由 app.js 调用。
+   */
+  TG.session = {
+    forget: function () {
+      store.del('mission');
+      store.del('votes');
+      store.del('site_saved');
+      state.set({ session: { ok: false, user: null, expiresAt: '' }, mission: null, missionAt: 0 });
+      bus.emit('tg:session', state.get('session'));
+    }
+  };
+
+  /* ==========================================================================
+   * 8. 调试注入（真实 PWA 也需要的深链入口，仅影响本地状态）
+   * ========================================================================== */
+
+  const DEMO = {
+    /** 完整可用的签到数据（signed:true 分支）。 */
+    mission: function () {
+      return {
+        signed: true,
+        days: 3,
+        credit: 1280,
+        money: 12,
+        taskPct: 50,
+        known: { credit: true, days: true, money: true, task: true },
+        sources: { credit: 'my_credit', days: 'tk.days' },
+        fetchedAt: nowISO(),
+        stale: false,
+        expired: false,
+        date: today()
+      };
+    },
+    /** 诚实降级分支：站点未提供任何数字（全部显示 —，不画 7 日格）。 */
+    'mission-unknown': function () {
+      return {
+        signed: null,
+        days: null,
+        credit: null,
+        money: null,
+        taskPct: null,
+        known: { credit: false, days: false, money: false, task: false },
+        sources: {},
+        fetchedAt: nowISO(),
+        stale: false,
+        expired: false,
+        date: today()
+      };
+    },
+    /** 已登录 + 30 天有效期（登录记忆文案走查用）。 */
+    session: function () {
+      const until = new Date(Date.now() + 30 * 86400 * 1000);
+      const pad = function (n) {
+        return n < 10 ? '0' + n : String(n);
+      };
+      return {
+        ok: true,
+        user: demoUser,
+        expiresAt: until.getFullYear() + '-' + pad(until.getMonth() + 1) + '-' + pad(until.getDate()) +
+          'T' + pad(until.getHours()) + ':' + pad(until.getMinutes()) + ':00'
+      };
+    },
+    /** 离线缓存分支：保留旧值 + stale。 */
+    offline: function () {
+      const vm = DEMO.mission();
+      vm.fetchedAt = new Date(Date.now() - 42 * 60 * 1000).toISOString();
+      vm.stale = true;
+      vm.signed = null;
+      return vm;
+    }
+  };
+
+  const demoUser = { id: 'demo', name: '夜行客', email: '', avatar: '' };
+
+  const demo = {
+    /** 支持的注入名。 */
+    names: ['mission', 'mission-unknown', 'offline', 'session'],
+    /**
+     * 把某形态的假数据注入 state（仅供截图/自测）。
+     * @param {string} name
+     * @returns {boolean} 是否命中
+     */
+    apply: function (name) {
+      const key = String(name || '');
+      if (demo.names.indexOf(key) < 0) return false;
+      if (key === 'session') {
+        state.set({ demo: key, session: DEMO.session() });
+        return true;
+      }
+      const vm = DEMO[key]();
+      state.set({
+        demo: key,
+        session: { ok: true, user: demoUser },
+        mission: vm
+      });
+      if (key === 'offline') {
+        env.force = 'offline';
+        state.set({ network: { online: false, proxy: env.proxyOk } });
+      }
+      store.set('mission', vm);
+      return true;
+    }
+  };
+
+  TG.demo = demo;
+
+  /* ==========================================================================
+   * 9. 启动完整性校验
+   * ========================================================================== */
+
+  TG.boot = {
+    /** 必须存在的模块（脚本顺序错会在这里暴露，而不是白屏）。 */
+    required: ['api', 'data', 'ui', 'views', 'profile', 'overlays', 'reader', 'player', 'social', 'circle', 'splash'],
+    /**
+     * @returns {string[]} 缺失模块名
+     */
+    missing: function () {
+      return TG.boot.required.filter(function (name) {
+        return !TG[name];
+      });
+    }
+  };
+
+  /* ==========================================================================
+   * 10. 原生返回键 / 全面屏手势入口（bug8 修复）
+   *
+   * MainActivity 的 OnBackPressedCallback 通过 evaluateJavascript 调用本函数，
+   * 按返回的【字符串】决定本次返回是否已被前端消费：
+   *   'true'  —— 已关闭一层覆盖层（阅读页 / 评论 / 面板 / 搜索 / 发帖等），原生不退出；
+   *   'false' —— 已到根（overlay 栈为空），交由原生执行「两次短间隔返回才退出」。
+   *
+   * 覆盖层判定统一以 TG.state.overlay 为准：全站所有页面层（含动态全屏的 post
+   * 编辑器）都经 TG.ui.stack.push 入栈；post 层的 DOM 由 post.js 监听 tg:layer
+   * 事件自行拆除。tab 切换（发现 / 书库 / 我的）不是「层」，不纳入回退。
+   *
+   * 注意：core.js 先于 ui.js 加载，故此处只定义函数、延迟到调用时再访问 TG.ui，
+   * 不在定义阶段引用 TG.ui.stack。
+   * ========================================================================== */
+  TG.onBackRequest = function () {
+    try {
+      var overlays = TG.state.get('overlay');
+      if (overlays && overlays.length > 0 && TG.ui && TG.ui.stack) {
+        TG.ui.stack.pop();
+        return 'true';
+      }
+    } catch (err) {
+      /* 前端异常时交回原生走退出逻辑，避免返回键彻底失效 */
+    }
+    // v4.2：compose 是屏幕不是层，返回键先退回进入前的 Tab，绝不直接退出 App
+    try {
+      if (TG.state.get('tab') === 'compose' && TG.app && typeof TG.app.go === 'function') {
+        TG.app.go(TG.state.get('composeReturn') || 'circle');
+        return 'true';
+      }
+    } catch (err) {
+      /* 同上：异常时交回原生 */
+    }
+    return 'false';
+  };
+})(window.TG = window.TG || {});
