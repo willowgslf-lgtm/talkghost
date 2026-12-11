@@ -1,21 +1,20 @@
 /**
- * splash.js — 启动开屏：纯黑底 + 站名 + 进度条 + 网站信息自动同步 + 使用注意事项。
+ * splash.js — 启动开屏：水墨粒子动画 + 站名字标 + 后台网站信息自动同步。
  *
  * 对外：
- *   TG.splash.show([done])   显示开屏；进度条进行中自动同步网站里的信息，完成后回调
- *   TG.splash.progress()     当前进度 0–100
+ *   TG.splash.show([done])   显示开屏；后台自动同步网站信息，完成后回调
+ *   TG.splash.progress()     当前内部进度 0–100（仅状态，不再渲染进度条）
  *   TG.splash.isDone()       是否已结束
  *
  * 组成：
- *   - 开屏：纯黑底 + 站名 + 一行同步状态文案 + 2px 进度条（无樱花 / 月亮 / 光晕等装饰）
- *   - 进度条：与同步任务进度绑定（探测 / 文章 / 灵异圈 / 资料 / 签到，逐项推进）
+ *   - 开屏：水墨粒子太极图 + 官网红色字标；不展示进度条、进度文案与使用注意事项
+ *   - 同步：探测 / 文章 / 灵异圈 / 资料 / 签到逐项推进，进度只记入内部状态
  *   - 同步进行中：串行执行同步任务，单项失败降级跳过，绝不阻塞进入主界面
- *   - 进度条下方：网站使用注意事项（常驻展示）
  *
  * 实现要点：
  *   - 开屏层为纯展示层，不进覆盖层栈，不参与物理返回键与 history
  *   - 同步任务只调真实接口（/api/call 透传站点），App 不本地伪造数据
- *   - 12 秒兜底强制收尾：任何情况下 App 都能进入主界面
+ *   - 同步完成后粒子进入消散段，动画交棒给主界面；12 秒兜底强制收尾
  */
 (function (TG) {
   'use strict';
@@ -23,37 +22,13 @@
   const U = TG.util;
 
   /* ==========================================================================
-   * 开屏 HTML（日漫风格场景 + 进度条 + 注意事项）
+   * 开屏 HTML（水墨粒子动画 + 站名字标；无进度条、注意事项与状态文案）
    * ========================================================================== */
-
-  const NOTES = [
-    '本站内容均为虚构创作，仅供娱乐，请勿当真。',
-    '涉及惊悚题材，未成年人请在监护人陪同下阅读。',
-    '请遵守社区规范，理性讨论，文明发言。',
-    '长时间阅读请注意休息，保护视力。'
-  ];
 
   function html() {
     return [
       '<canvas class="tg-splash__ink" id="splashInk" aria-label="水墨粒子开屏动画"></canvas>',
-      '<div class="tg-splash__wm" id="splashWm" aria-hidden="true"></div>',
-      '<div class="tg-splash__content">',
-        '<div class="tg-splash__title">中国灵异网<em>· 夜读</em></div>',
-        '<div class="tg-splash__progress">',
-          '<div class="tg-splash__progress-row">',
-            '<span class="tg-splash__progress-label">同步进度</span>',
-            '<span class="tg-splash__pct" data-ref="splashPct">0%</span>',
-          '</div>',
-          '<div class="tg-splash__bar"><i class="tg-splash__barfill" data-ref="splashFill"></i></div>',
-        '</div>',
-        '<div class="tg-splash__status" data-ref="splashStatus">正在启动…</div>',
-        '<div class="tg-splash__notes">',
-          '<div class="tg-splash__notes-title">使用注意事项</div>',
-          '<ul>' + NOTES.map(function (line) {
-            return '<li>' + U.esc(line) + '</li>';
-          }).join('') + '</ul>',
-        '</div>',
-      '</div>'
+      '<div class="tg-splash__wm" id="splashWm" aria-hidden="true"></div>'
     ].join('');
   }
 
@@ -90,23 +65,20 @@
     }
   }
 
-  /** 刷新进度条与百分比数字。 */
+  /**
+   * 推进内部进度状态：TG.splash.progress() 仍返回 0–100。
+   * v3.1.1 起开屏不再渲染进度条 DOM，这里只保留状态机。
+   */
   function bump(n) {
     pct = Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
-    const el = root();
-    if (!el) return;
-    const fill = el.querySelector('[data-ref="splashFill"]');
-    if (fill) fill.style.width = pct + '%';
-    const num = el.querySelector('[data-ref="splashPct"]');
-    if (num) num.textContent = pct + '%';
   }
 
-  /** 更新同步状态文案（同步进行中，逐项推进）。 */
+  /**
+   * 同步状态钩子：状态机照常逐步调用，开屏不展示状态文案。
+   * @param {string} text 当前同步步骤描述（保留供调试/后续扩展）
+   */
   function status(text) {
-    const el = root();
-    if (!el) return;
-    const node = el.querySelector('[data-ref="splashStatus"]');
-    if (node) node.textContent = text;
+    void text;
   }
 
   /* ==========================================================================
@@ -152,7 +124,7 @@
   }
 
   /* ==========================================================================
-   * 同步任务（进度条进行中自动同步网站里的信息）
+   * 同步任务（开屏动画进行中在后台自动同步网站里的信息）
    * ========================================================================== */
 
   /** 包装任务执行：返回值统一成 Promise，同步方法异常不抛出。 */
@@ -269,7 +241,7 @@
    * ========================================================================== */
 
   /**
-   * 显示开屏：动画 + 进度条 + 自动同步网站信息 + 注意事项。
+   * 显示开屏：水墨动画 + 站名字标 + 后台自动同步网站信息（不展示进度与注意事项）。
    * 同一次会话只播放一次（splash-active 期间重复调用直接返回）。
    * @param {Function} [done] 收尾回调
    */
