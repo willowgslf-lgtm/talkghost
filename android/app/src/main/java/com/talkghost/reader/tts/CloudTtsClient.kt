@@ -1,6 +1,7 @@
 package com.talkghost.reader.tts
 
 import android.content.Context
+import android.util.Base64
 import android.util.Log
 import com.talkghost.reader.proxy.TtsFailKind
 import com.talkghost.reader.proxy.TtsOutcome
@@ -20,37 +21,45 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 云端 TTS 客户端（三层保障的第二层）。
+ * 云端 TTS 客户端（三层保障的第二层），支持两种 provider：
  *
- * App 只发文本 + 音色 + 语速，合成在海外 edge-tts 网关完成；本类只读有界音频字节，
- * 不加载任何 63MB 模型，LOW 档设备上也可安全使用。
+ * - [PROVIDER_EDGE]（默认）：走海外 edge-tts 网关，需部署；
+ * - [PROVIDER_MIMO]：**App 本地 Kotlin 代理直连小米 MiMo**，国内可直连，
+ *   无需部署任何网关。目标文本放 role=assistant 的 message，响应
+ *   choices[0].message.audio.data 是 base64 MP3，解码后交回现有 /api/tts 通道。
  *
- * 合成契约（无需随网关音色数量变化）：
- * - GET  /health -> 200 且 ready/model_loaded=true
- * - POST /tts    <- {"text","voice","rate","format":"mp3"} -> MP3 字节流
- *
- * 多音色扩展（3.1.4）：GET /voices -> {"voices":[{"id","name","gender","tags"}]}，
- * 结果缓存 5 分钟，失败只沿用缓存、绝不影响合成链路；由 Router 的
- * /api/tts/status 透传给前端音色面板。
+ * 两种 provider 共用同一套状态机（熔断 / 健康缓存 / 音色缓存），
+ * CompositeTtsEngine 与 Router 的调用契约完全不变。
  *
  * 配置来源：assets/tts-cloud.json（随包默认），SharedPreferences `tg_tts_cloud`
- * 可运行时覆盖，便于云端域名变更后无需重编包（也可走 /api/tts/cloud/config）。
+ * 可运行时覆盖（也可走 POST /api/tts/cloud/config 下发 provider/mimoApiKey）。
+ * apiKey / mimoApiKey 绝不出现在日志与 snapshot 中。
  */
 class CloudTtsClient(private val context: Context) {
 
     companion object {
         private const val TAG = "TalkGhostCloudTts"
 
+        const val PROVIDER_EDGE = "edge"
+        const val PROVIDER_MIMO = "mimo"
+
+        /** 小米 MiMo 国内直连端点；目标模型与网关 cloudrun-tts/server.py 保持一致。 */
+        private const val MIMO_ENDPOINT_DEFAULT = "https://api.xiaomimimo.com/v1/chat/completions"
+        private const val MIMO_MODEL_DEFAULT = "mimo-v2.5-tts"
+
         /** 单段音频有界读取上限，防止云端异常响应撑爆主进程堆。 */
         private const val MAX_AUDIO_BYTES = 8 * 1024 * 1024
+        /** base64 文本比原始 MP3 约大 1/3，响应体上限单独设。 */
+        private const val MIMO_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
         private const val CONNECT_TIMEOUT_MS = 5_000
         /**
          * 读超时压到 10s：正常中文短句云端合成应在 3s 内返回，
-         * 10s 还没回应基本可判定云端不可用，让用户尽快落到系统语音，
-         * 而不是干等 45s（3.0.5 云端实测 504/502 时的真实教训）。
+         * 10s 还没回应基本可判定云端不可用，让用户尽快落到系统语音。
          */
         private const val READ_TIMEOUT_MS = 10_000
+        /** 小米官方建议 8s；低于 Android 侧 10s 读超时，失败时先由自己记账再降级。 */
+        private const val MIMO_READ_TIMEOUT_MS = 8_000
         private const val WARMUP_TIMEOUT_MS = 3_000
         /** /voices 是能力展示，超时更短；失败绝不拖慢 /api/tts/status。 */
         private const val VOICES_TIMEOUT_MS = 3_000
@@ -58,13 +67,13 @@ class CloudTtsClient(private val context: Context) {
         private const val MAX_VOICES = 64
         /**
          * 不在客户端重试：段落级重试已由 player.js 的 FAIL_LIMIT 负责，
-         * 两层重试叠加会让「云端挂了」的等待时间翻倍（10s → 20s）。
+         * 两层重试叠加会让「云端挂了」的等待时间翻倍。
          */
         private const val MAX_RETRIES = 0
         private const val MAX_TEXT_CHARS = 300
         private const val WAV_MIN_BYTES = 64
 
-        /** 连续网络/服务端失败达到阈值后熔断，避免反复等待 CloudRun 超时。 */
+        /** 连续网络/服务端失败达到阈值后熔断，避免反复等待上游超时。 */
         private const val FAIL_THRESHOLD = 3
         private const val DEGRADE_WINDOW_MS = 5 * 60_000
 
@@ -72,14 +81,38 @@ class CloudTtsClient(private val context: Context) {
         private const val KEY_URL = "url"
         private const val KEY_API_KEY = "apiKey"
         private const val KEY_ENABLED = "enabled"
+        private const val KEY_PROVIDER = "provider"
+        private const val KEY_MIMO_API_KEY = "mimoApiKey"
+
+        /**
+         * 小米 MiMo 9 个音色，id 与网关 MIMO_VOICES 一致（mimo: 前缀用于路由分流）。
+         * 硬编码下发，避免为了列目录再打一次外网；tags 含「小米/MiMo」供 player.js 分组。
+         */
+        private val MIMO_VOICES: List<TtsVoice> = listOf(
+            TtsVoice("mimo:mimo_default", "MiMo · 默认", "女", listOf("小米", "MiMo", "女声", "普通话")),
+            TtsVoice("mimo:冰糖", "小米 · 冰糖", "女", listOf("小米", "MiMo", "女声", "普通话")),
+            TtsVoice("mimo:茉莉", "小米 · 茉莉", "女", listOf("小米", "MiMo", "女声", "普通话")),
+            TtsVoice("mimo:苏打", "小米 · 苏打", "男", listOf("小米", "MiMo", "男声", "普通话")),
+            TtsVoice("mimo:白桦", "小米 · 白桦", "男", listOf("小米", "MiMo", "男声", "普通话")),
+            TtsVoice("mimo:Mia", "MiMo · Mia", "女", listOf("小米", "MiMo", "女声", "英文")),
+            TtsVoice("mimo:Chloe", "MiMo · Chloe", "女", listOf("小米", "MiMo", "女声", "英文")),
+            TtsVoice("mimo:Milo", "MiMo · Milo", "男", listOf("小米", "MiMo", "男声", "英文")),
+            TtsVoice("mimo:Dean", "MiMo · Dean", "男", listOf("小米", "MiMo", "男声", "英文")),
+        )
     }
 
-    /** 云端配置快照。url 为空或 disabled 时 isConfigured()=false。 */
+    /** 云端配置快照。mimo 模式下 url/apiKey 可为空，mimoApiKey 必须非空。 */
     data class Config(
         val enabled: Boolean = false,
         val url: String = "",
         val apiKey: String = "",
-    )
+        val provider: String = PROVIDER_EDGE,
+        val mimoApiKey: String = "",
+        val mimoEndpoint: String = MIMO_ENDPOINT_DEFAULT,
+        val mimoModel: String = MIMO_MODEL_DEFAULT,
+    ) {
+        fun isMimo(): Boolean = provider.equals(PROVIDER_MIMO, ignoreCase = true)
+    }
 
     @Volatile
     private var config: Config = loadConfig(context)
@@ -101,7 +134,7 @@ class CloudTtsClient(private val context: Context) {
     @Volatile
     private var healthOk: Boolean = false
 
-    /** 网关动态音色缓存（3.1.4）；只作为展示数据，与合成熔断完全解耦。 */
+    /** 网关动态音色缓存；只作为展示数据，与合成熔断完全解耦。 */
     @Volatile
     private var voicesCache: List<TtsVoice> = emptyList()
 
@@ -113,7 +146,12 @@ class CloudTtsClient(private val context: Context) {
     /** 配置是否可用（纯内存判断，绝不在此做网络请求）。 */
     fun isConfigured(): Boolean {
         val c = config
-        return c.enabled && (c.url.startsWith("https://") || c.url.startsWith("http://"))
+        if (!c.enabled) return false
+        return if (c.isMimo()) {
+            c.mimoApiKey.isNotBlank()
+        } else {
+            c.url.startsWith("https://") || c.url.startsWith("http://")
+        }
     }
 
     /** 云端当前可尝试合成：已配置且不在熔断窗口内。 */
@@ -128,27 +166,47 @@ class CloudTtsClient(private val context: Context) {
         return if (at <= 0L) Long.MAX_VALUE else (System.currentTimeMillis() - at).coerceAtLeast(0L)
     }
 
-    /** 严格就绪判定：配置完成、未熔断，且 /health 明确报告 ready/model_loaded。 */
-    fun isReadyForUse(): Boolean = isConfigured() && !isDegraded() && healthOk
+    /**
+     * 严格就绪判定：edge 模式必须 /health 明确报告 ready；
+     * mimo 模式没有 /health 端点，配置有效即视为就绪（可用性由 synthesize 熔断兜底），
+     * 这样装包后首次点朗读无需等待探测即可用云端音色。
+     */
+    fun isReadyForUse(): Boolean {
+        if (config.isMimo()) return isConfigured() && !isDegraded()
+        return isConfigured() && !isDegraded() && healthOk
+    }
 
-    /** 供 /api/status 与 /api/tts/status 回报，不暴露 apiKey。 */
+    /** 供 /api/status 与 /api/tts/status 回报，不暴露任何 key。 */
     fun snapshot(): Map<String, Any> = mapOf(
         "enabled" to config.enabled,
         "configured" to isConfigured(),
+        "provider" to config.provider,
         "url" to config.url,
         "degraded" to isDegraded(),
-        "voices" to voicesCache.size,
+        "voices" to (if (config.isMimo()) MIMO_VOICES.size else voicesCache.size),
     )
 
-    /** 运行时覆盖云端配置（写入 SharedPreferences，重启后仍生效）。 */
-    fun configure(url: String, apiKey: String, enabled: Boolean) {
+    /**
+     * 运行时覆盖云端配置（写入 SharedPreferences，重启后仍生效）。
+     * provider 省略时保持 edge，兼容旧调用方。
+     */
+    fun configure(
+        url: String,
+        apiKey: String,
+        enabled: Boolean,
+        provider: String = PROVIDER_EDGE,
+        mimoApiKey: String = "",
+    ) {
         val normalized = url.trim().trimEnd('/')
+        val mode = if (provider.equals(PROVIDER_MIMO, ignoreCase = true)) PROVIDER_MIMO else PROVIDER_EDGE
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_URL, normalized)
             .putString(KEY_API_KEY, apiKey.trim())
             .putBoolean(KEY_ENABLED, enabled)
+            .putString(KEY_PROVIDER, mode)
+            .putString(KEY_MIMO_API_KEY, mimoApiKey.trim())
             .apply()
-        config = Config(enabled, normalized, apiKey.trim())
+        config = Config(enabled, normalized, apiKey.trim(), mode, mimoApiKey.trim())
         resetFailures()
         healthAt = 0L
         healthOk = false
@@ -157,19 +215,21 @@ class CloudTtsClient(private val context: Context) {
             voicesFetchedAt = 0L
         }
         warmupStarted.set(false)
-        Log.i(TAG, "云端 TTS 配置已更新: enabled=$enabled, url=$normalized")
+        Log.i(TAG, "云端 TTS 配置已更新: provider=$mode, enabled=$enabled, url=$normalized")
         fetchVoicesAsync(force = true)
     }
 
     /**
      * GET /health：3 秒轻量探测。只有 200 且响应体明确给出 ready/model_loaded=true
-     * 才判可用；裸 {"ok":true} 不算就绪。探测结果不计入熔断，绝不抛到调用方。
+     * 才判可用；裸 {"ok":true} 不算就绪。mimo 模式无此端点，配置有效即健康。
      */
     fun health(): Boolean {
         var conn: HttpURLConnection? = null
         var ok = false
         try {
-            if (isConfigured()) {
+            if (isConfigured() && config.isMimo()) {
+                ok = true
+            } else if (isConfigured()) {
                 conn = URL(config.url.trimEnd('/') + "/health").openConnection() as HttpURLConnection
                 conn.requestMethod = "GET"
                 conn.connectTimeout = WARMUP_TIMEOUT_MS
@@ -189,28 +249,25 @@ class CloudTtsClient(private val context: Context) {
             healthOk = ok
             try { conn?.disconnect() } catch (_: Throwable) { }
         }
-        // 云端已就绪时顺带刷新音色目录（异步、有界，失败不影响健康结论）。
         if (ok) fetchVoicesAsync()
         return ok
     }
 
-    /** 后台预热（fire-and-forget）：只发轻量 GET，目标是把 CloudRun 实例唤醒。 */
+    /** 后台预热（fire-and-forget）：edge 模式唤醒 CloudRun；mimo 模式仅刷新就绪标记。 */
     fun warmUpAsync() {
         if (!isConfigured() || !warmupStarted.compareAndSet(false, true)) return
         Thread({
-            if (health()) Log.i(TAG, "云端 TTS 预热完成")
+            if (health()) Log.i(TAG, "云端 TTS 预热完成: provider=${config.provider}")
         }, "tg-tts-cloud-warmup").apply { isDaemon = true }.start()
     }
 
     // ---------------------------------------------------------------------- //
-    // 多音色：网关 /voices 探测与缓存
+    // 多音色：edge 模式网关 /voices 探测；mimo 模式本地常量目录
     // ---------------------------------------------------------------------- //
 
-    /**
-     * 当前已知音色（非阻塞）。缓存过期时在后台刷新，本调用立即返回旧值。
-     * 空列表表示尚未拉到，Router 会回退到内置 12 音色表。
-     */
+    /** 当前已知音色（非阻塞）。mimo 模式直接返回 9 个内置音色。 */
     fun voices(): List<TtsVoice> {
+        if (config.isMimo()) return MIMO_VOICES
         val cached = voicesCache
         if (cached.isNotEmpty() && System.currentTimeMillis() - voicesFetchedAt < VOICES_TTL_MS) {
             return cached
@@ -219,19 +276,17 @@ class CloudTtsClient(private val context: Context) {
         return cached
     }
 
-    /** 后台刷新音色目录；重复调用自动合并。 */
+    /** 后台刷新音色目录；重复调用自动合并。mimo 模式常量目录无需刷新。 */
     fun fetchVoicesAsync(force: Boolean = false) {
-        if (!isConfigured()) return
+        if (!isConfigured() || config.isMimo()) return
         val stale = System.currentTimeMillis() - voicesFetchedAt >= VOICES_TTL_MS
         if (!force && voicesCache.isNotEmpty() && !stale) return
         Thread({ fetchVoices(force = force) }, "tg-tts-voices").apply { isDaemon = true }.start()
     }
 
-    /**
-     * 同步拉取 GET /voices（有界超时）。成功则整体替换缓存；失败只保留旧缓存，
-     * 且不计入合成熔断——音色列表拉不到不影响继续朗读。
-     */
+    /** 同步拉取 GET /voices（有界超时）。mimo 模式直接返回常量目录。 */
     fun fetchVoices(force: Boolean = true): List<TtsVoice> {
+        if (config.isMimo()) return MIMO_VOICES
         if (!isConfigured()) return voicesCache
         if (!force && voicesCache.isNotEmpty() &&
             System.currentTimeMillis() - voicesFetchedAt < VOICES_TTL_MS
@@ -289,7 +344,7 @@ class CloudTtsClient(private val context: Context) {
 
     /**
      * 合成一段语音。网络异常 / 非 2xx / 空音频都转成 Failure，
-     * 由 CompositeTtsEngine 决定下一步（系统语音兜底），绝不抛到代理线程。
+     * 由 CompositeTtsEngine 决定下一步（本地晓文 → 系统语音），绝不抛到代理线程。
      */
     fun synthesize(text: String, voice: String, rate: Float): TtsOutcome {
         if (!isUsable()) return TtsOutcome.Failure(TtsFailKind.ENGINE)
@@ -298,6 +353,7 @@ class CloudTtsClient(private val context: Context) {
         if (text.isBlank() || text.length > MAX_TEXT_CHARS) {
             return TtsOutcome.Failure(TtsFailKind.ENGINE)
         }
+        if (config.isMimo()) return synthesizeMimo(text, voice)
 
         var lastFailure: TtsFailKind = TtsFailKind.ENGINE
         var networkFailed = false
@@ -330,9 +386,6 @@ class CloudTtsClient(private val context: Context) {
                     networkFailed = true
                     lastFailure = TtsFailKind.ENGINE
                     // 503 且报 model_loading / model_failed：云端自己在说「模型还没好」。
-                    // 这不是偶发网络抖动，重试没有意义；把健康缓存置为不可用，
-                    // 让 CompositeTtsEngine 立刻判 cloudUsable=false → Router 回
-                    // tts_all_engines_failed → 前端立即切系统语音，而不是重试两次再报错。
                     if (code == 503 || code == 500) {
                         val detail = try {
                             conn.errorStream?.let { es ->
@@ -344,7 +397,7 @@ class CloudTtsClient(private val context: Context) {
                         if (detail.contains("model_loading") || detail.contains("model_failed")) {
                             healthOk = false
                             healthAt = System.currentTimeMillis()
-                            Log.w(TAG, "云端模型未就绪（HTTP $code），标记为不可用，转系统语音")
+                            Log.w(TAG, "云端模型未就绪（HTTP $code），标记为不可用")
                         }
                     }
                     Log.w(TAG, "云端 TTS 返回 HTTP $code（第 ${attempt + 1} 次）")
@@ -370,6 +423,97 @@ class CloudTtsClient(private val context: Context) {
         }
         if (networkFailed) noteNetworkFailure()
         return TtsOutcome.Failure(lastFailure)
+    }
+
+    /**
+     * 小米 MiMo 直连合成（provider=mimo）。
+     *
+     * 与网关 _mimo_synthesize 同构：目标文本放 role=assistant 的 message（官方要求），
+     * user message 留空承载风格指令；文本里的 [laugh] 等情绪标签原样透传由小米解析。
+     * 响应 choices[0].message.audio.data 为 base64 MP3，解码后返回给现有 /api/tts 通道。
+     * 小米接口不支持 rate 调速，该参数在此忽略（音色自带天然语速）。
+     */
+    private fun synthesizeMimo(text: String, voice: String): TtsOutcome {
+        // 前端音色尚未切换完成时可能带来 edge 音色 id，回落到小米默认音色，保证「装包即用」。
+        val requested = voice.removePrefix("mimo:")
+        val voiceName = if (MIMO_VOICES.any { it.id == "mimo:$requested" }) requested else "mimo_default"
+        var conn: HttpURLConnection? = null
+        try {
+            val body = JSONObject()
+                .put("model", config.mimoModel)
+                .put("messages", JSONArray()
+                    .put(JSONObject().put("role", "user").put("content", ""))
+                    .put(JSONObject().put("role", "assistant").put("content", text)))
+                .put("audio", JSONObject().put("format", "mp3").put("voice", voiceName))
+                .put("stream", false)
+                .toString()
+            conn = URL(config.mimoEndpoint).openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
+            conn.readTimeout = MIMO_READ_TIMEOUT_MS
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.setRequestProperty("Accept", "application/json")
+            // 小米鉴权头就叫 api-key（不是 Authorization / X-API-Key）。
+            conn.setRequestProperty("api-key", config.mimoApiKey)
+            BufferedOutputStream(conn.outputStream).use { out ->
+                out.write(body.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+            }
+
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                // 只记状态码，绝不打印错误体或 api-key。
+                Log.w(TAG, "小米 MiMo 返回 HTTP $code")
+                noteNetworkFailure()
+                return TtsOutcome.Failure(TtsFailKind.ENGINE)
+            }
+            val raw = readCappedBytes(conn.inputStream, MIMO_MAX_RESPONSE_BYTES)
+                ?: run {
+                    Log.w(TAG, "小米 MiMo 响应体读取失败或超限")
+                    noteNetworkFailure()
+                    return TtsOutcome.Failure(TtsFailKind.ENGINE)
+                }
+            val root = JSONObject(String(raw, Charsets.UTF_8))
+            val choices = root.optJSONArray("choices")
+            if (choices == null || choices.length() == 0) {
+                Log.w(TAG, "小米 MiMo 响应无 choices")
+                noteNetworkFailure()
+                return TtsOutcome.Failure(TtsFailKind.ENGINE)
+            }
+            val audio = choices.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?.optJSONObject("audio")
+            val data = audio?.optString("data", "").orEmpty()
+            if (data.isEmpty()) {
+                Log.w(TAG, "小米 MiMo 响应无 audio.data")
+                noteNetworkFailure()
+                return TtsOutcome.Failure(TtsFailKind.ENGINE)
+            }
+            val mp3 = try {
+                Base64.decode(data, Base64.DEFAULT)
+            } catch (t: Throwable) {
+                Log.w(TAG, "小米 MiMo base64 解码失败: ${t.javaClass.simpleName}")
+                noteNetworkFailure()
+                return TtsOutcome.Failure(TtsFailKind.ENGINE)
+            }
+            if (mp3.size <= WAV_MIN_BYTES) {
+                Log.w(TAG, "小米 MiMo 返回音频过小: ${mp3.size}B")
+                noteNetworkFailure()
+                return TtsOutcome.Failure(TtsFailKind.ENGINE)
+            }
+            Log.i(TAG, "小米 MiMo 合成成功: ${mp3.size}B, voice=$voiceName")
+            resetFailures()
+            return TtsOutcome.Success(mp3)
+        } catch (t: Throwable) {
+            Log.w(TAG, "小米 MiMo 合成失败: ${t.javaClass.simpleName}")
+            noteNetworkFailure()
+            return TtsOutcome.Failure(
+                if (t is SocketTimeoutException) TtsFailKind.TIMEOUT else TtsFailKind.ENGINE
+            )
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) { }
+        }
     }
 
     /** 有界读取：超过 [maxBytes] 或发生 IO 异常时返回 null，绝不无上限读。 */
@@ -416,18 +560,41 @@ class CloudTtsClient(private val context: Context) {
         var enabled = false
         var url = ""
         var apiKey = ""
+        var provider = PROVIDER_EDGE
+        var mimoApiKey = ""
+        var mimoEndpoint = MIMO_ENDPOINT_DEFAULT
+        var mimoModel = MIMO_MODEL_DEFAULT
         try {
             val json = JSONObject(context.assets.open("tts-cloud.json").bufferedReader(Charsets.UTF_8).readText())
             enabled = json.optBoolean("enabled", false)
             url = json.optString("url", "")
             apiKey = json.optString("apiKey", "")
+            provider = json.optString("provider", PROVIDER_EDGE).ifEmpty { PROVIDER_EDGE }
+            mimoApiKey = json.optString("mimoApiKey", "")
+            mimoEndpoint = json.optString("mimoEndpoint", MIMO_ENDPOINT_DEFAULT).ifEmpty { MIMO_ENDPOINT_DEFAULT }
+            mimoModel = json.optString("mimoModel", MIMO_MODEL_DEFAULT).ifEmpty { MIMO_MODEL_DEFAULT }
         } catch (_: Throwable) {
             // 配置文件缺失：云端通道默认关闭，安全降级
         }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.contains(KEY_URL)) url = prefs.getString(KEY_URL, "") ?: ""
-        if (prefs.contains(KEY_API_KEY)) apiKey = prefs.getString(KEY_API_KEY, "") ?: ""
-        if (prefs.contains(KEY_ENABLED)) enabled = prefs.getBoolean(KEY_ENABLED, enabled)
-        return Config(enabled, url.trim().trimEnd('/'), apiKey.trim())
+        // 只有「新版配置」（含 provider 字段）才能覆盖 assets；否则忽略旧版 edge 残留配置，
+        // 确保用户装上新包后 assets 里的 mimo 直连配置一定生效（旧的 enabled=false 不能再压住它）。
+        if (prefs.contains(KEY_PROVIDER)) {
+            if (prefs.contains(KEY_URL)) url = prefs.getString(KEY_URL, "") ?: ""
+            if (prefs.contains(KEY_API_KEY)) apiKey = prefs.getString(KEY_API_KEY, "") ?: ""
+            if (prefs.contains(KEY_ENABLED)) enabled = prefs.getBoolean(KEY_ENABLED, enabled)
+            provider = prefs.getString(KEY_PROVIDER, provider) ?: provider
+            if (prefs.contains(KEY_MIMO_API_KEY)) mimoApiKey = prefs.getString(KEY_MIMO_API_KEY, "") ?: ""
+        }
+        val mode = if (provider.equals(PROVIDER_MIMO, ignoreCase = true)) PROVIDER_MIMO else PROVIDER_EDGE
+        return Config(
+            enabled,
+            url.trim().trimEnd('/'),
+            apiKey.trim(),
+            mode,
+            mimoApiKey.trim(),
+            mimoEndpoint,
+            mimoModel,
+        )
     }
 }

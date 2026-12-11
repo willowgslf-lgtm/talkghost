@@ -195,9 +195,15 @@ class CompositeTtsEngine(context: Context) : TtsEngine {
     fun cloudSynthesize(text: String, voice: String, rate: Float): TtsOutcome =
         cloud.synthesize(text, voice, rate)
 
-    /** POST /api/tts/cloud/config：运行时配置云端域名 / key。 */
-    fun configureCloud(url: String, apiKey: String, enabled: Boolean) {
-        cloud.configure(url, apiKey, enabled)
+    /** POST /api/tts/cloud/config：运行时配置云端域名 / key / provider（mimo 直连可留空 url）。 */
+    fun configureCloud(
+        url: String,
+        apiKey: String,
+        enabled: Boolean,
+        provider: String = CloudTtsClient.PROVIDER_EDGE,
+        mimoApiKey: String = "",
+    ) {
+        cloud.configure(url, apiKey, enabled, provider, mimoApiKey)
     }
 
     /** 供 /api/tts/status 回报能力详情（不暴露 apiKey）。 */

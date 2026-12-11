@@ -9,7 +9,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
 
 const FILES = ['index.html', 'app.js', 'styles.css', 'sw.js', 'manifest.webmanifest'];
-const DIRS = ['js', 'data', 'icons'];
+// assets/ 放无封面文章的本地 CC0 兜底底图，必须随 webDir 一起进包。
+const DIRS = ['js', 'data', 'icons', 'assets'];
 
 rmSync(WEB, { recursive: true, force: true });
 mkdirSync(WEB, { recursive: true });

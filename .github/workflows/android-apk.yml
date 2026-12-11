@@ -133,6 +133,30 @@ jobs:
           }
           target.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
           print("Diag upload config injected (not printed)")
+
+      # CloudTtsClient reads assets/tts-cloud.json at runtime. Keep the key out of git.
+      # If MIMO_API_KEY is unset, the in-app key input remains available to the user.
+      - name: Inject MiMo API key
+        env:
+          MIMO_API_KEY: ${{ secrets.MIMO_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          key = os.environ.get("MIMO_API_KEY", "").strip()
+          target = pathlib.Path("android/app/src/main/assets/tts-cloud.json")
+          if not key:
+              print("MiMo key not injected: MIMO_API_KEY unset; in-app input remains available")
+              raise SystemExit(0)
+          data = json.loads(target.read_text(encoding="utf-8"))
+          data["enabled"] = True
+          data["provider"] = "mimo"
+          data["mimoApiKey"] = key
+          target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print("MiMo key injected (not printed)")
+          PY
           PY
 
       - name: Inject version into build.gradle

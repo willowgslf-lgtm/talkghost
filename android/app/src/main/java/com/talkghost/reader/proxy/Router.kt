@@ -1335,7 +1335,7 @@ class Router(
         if (CTRL_RE.containsMatchIn(text)) return TtsParams(reason = "text_control", message = "文本包含不可见控制字符")
         if (voice.isEmpty()) return TtsParams(reason = "voice_missing", message = "缺少 voice 参数")
         if (voice !in TTS_VOICE_IDS) {
-            return TtsParams(reason = "voice_invalid", message = "voice 不在白名单（共 ${TTS_VOICES.size} 个）")
+            return TtsParams(reason = "voice_invalid", message = "voice 不在白名单（共 ${TTS_VOICE_IDS.size} 个）")
         }
         val rate = try {
             rawRate?.toString()?.toFloatOrNull()
@@ -1511,7 +1511,7 @@ class Router(
         }
     }
 
-    /** POST /api/tts/cloud/config：运行时配置云端域名 / apiKey（仅本机代理可达）。 */
+    /** POST /api/tts/cloud/config：运行时配置云端域名 / apiKey / provider（仅本机代理可达）。 */
     private fun handleTtsCloudConfig(req: Request): Response {
         val engine = ttsEngine
         if (engine !is CompositeTtsEngine) {
@@ -1519,10 +1519,23 @@ class Router(
         }
         val body = parseBody(req)
         val url = body.optString("url").trim()
-        if (!url.startsWith("https://") && !url.startsWith("http://")) {
-            return ttsError(400, "url_invalid", "url 必须是 http(s) 地址")
+        val provider = body.optString("provider", "edge").trim().ifEmpty { "edge" }
+        val mimoMode = provider.equals("mimo", ignoreCase = true)
+        // mimo 走 App 本地直连小米，不需要网关 url；edge 模式仍强制 http(s)。
+        if (!mimoMode && !url.startsWith("https://") && !url.startsWith("http://")) {
+            return ttsError(400, "url_invalid", "url 必须是 http(s) 地址（provider=mimo 时可留空）")
         }
-        engine.configureCloud(url, body.optString("apiKey"), body.optBoolean("enabled", true))
+        val mimoApiKey = body.optString("mimoApiKey")
+        if (mimoMode && mimoApiKey.isBlank()) {
+            return ttsError(400, "api_key_missing", "provider=mimo 时必须提供 mimoApiKey")
+        }
+        engine.configureCloud(
+            url,
+            body.optString("apiKey"),
+            body.optBoolean("enabled", true),
+            provider,
+            mimoApiKey,
+        )
         return Response.json(obj {
             put("ok", true)
             put("ttsCloud", JSONObject(engine.cloudSnapshot()))
@@ -1575,7 +1588,7 @@ class Router(
             }
             val voices = JSONArray()
             // 云端已就绪才回退到内置音色表；纯离线模式只展示真实的本地音色。
-            val list = engine.voices().ifEmpty { if (cloudAvailable) TTS_VOICES else emptyList() }
+            val list = engine.voices().ifEmpty { if (cloudAvailable) TTS_VOICES + MIMO_TTS_VOICES else emptyList() }
             for (v in list) {
                 voices.put(obj {
                     put("id", v.id)
@@ -1986,7 +1999,19 @@ class Router(
             TtsVoice("zh-TW-HsiaoChenNeural", "晓臻", "女", listOf("女声", "台湾")),
             TtsVoice("zh-TW-YunJheNeural", "云哲", "男", listOf("男声", "台湾")),
         )
-        private val TTS_VOICE_IDS = TTS_VOICES.map { it.id }.toSet()
+        /** 小米 MiMo 9 音色（App 本地直连，id 与 CloudTtsClient.MIMO_VOICES 一致）。 */
+        private val MIMO_TTS_VOICES: List<TtsVoice> = listOf(
+            TtsVoice("mimo:mimo_default", "MiMo · 默认", "女", listOf("小米", "MiMo", "女声", "普通话")),
+            TtsVoice("mimo:冰糖", "小米 · 冰糖", "女", listOf("小米", "MiMo", "女声", "普通话")),
+            TtsVoice("mimo:茉莉", "小米 · 茉莉", "女", listOf("小米", "MiMo", "女声", "普通话")),
+            TtsVoice("mimo:苏打", "小米 · 苏打", "男", listOf("小米", "MiMo", "男声", "普通话")),
+            TtsVoice("mimo:白桦", "小米 · 白桦", "男", listOf("小米", "MiMo", "男声", "普通话")),
+            TtsVoice("mimo:Mia", "MiMo · Mia", "女", listOf("小米", "MiMo", "女声", "英文")),
+            TtsVoice("mimo:Chloe", "MiMo · Chloe", "女", listOf("小米", "MiMo", "女声", "英文")),
+            TtsVoice("mimo:Milo", "MiMo · Milo", "男", listOf("小米", "MiMo", "男声", "英文")),
+            TtsVoice("mimo:Dean", "MiMo · Dean", "男", listOf("小米", "MiMo", "男声", "英文")),
+        )
+        private val TTS_VOICE_IDS = (TTS_VOICES + MIMO_TTS_VOICES).map { it.id }.toSet()
 
         /**
          * 登录资料字段候选键（对齐 server.py _PROFILE_FIELD_CANDIDATES）。

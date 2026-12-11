@@ -92,6 +92,10 @@
       TG.bus.emit('tg:tab', el.getAttribute('data-tab'));
     });
     TG.ui.on('open-reader', function (el) {
+      // 搜索层 z-index(60) 高于阅读层(20)：从搜索结果打开文章时若不清掉搜索层，
+      // 阅读页虽然 push 成功却被搜索层完全盖住，用户体感就是「搜到了点不开」。
+      const top = TG.ui.stack.top();
+      if (top && top.name === 'search') TG.ui.stack.pop();
       TG.reader.open(el.getAttribute('data-id'));
     });
     TG.ui.on('close', function (el) {

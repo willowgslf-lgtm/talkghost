@@ -21,7 +21,7 @@
    * ========================================================================== */
 
   /**
-   * img 加载失败 / 空 src → 回落到「首字 + --surface-3」占位。
+   * img 加载失败 / 空 src → 封面回落到「分类图案封面」，头像回落到首字占位。
    * error 事件不冒泡，但捕获阶段可在 document 上拦到。
    * @param {Event} ev
    */
@@ -61,9 +61,19 @@
       }
     }
     const span = document.createElement('span');
-    span.className = host.classList.contains('tg-avatar') ? 'tg-avatar__ph' : 'tg-cover__ph';
-    span.textContent = ph;
-    if (host.classList.contains('tg-cover')) host.classList.add('is-fallback');
+    if (host.classList.contains('tg-cover')) {
+      // 真图三次重试 + 代理回源均失败：也降级成「图案封面」，不再留干巴巴的首字框。
+      const cat = target.getAttribute('data-cover-cat') || '灵异';
+      host.classList.add('is-art');
+      span.className = 'tg-cover__art tg-cover__art--art';
+      span.setAttribute('role', 'img');
+      span.setAttribute('aria-label', cat + '封面');
+      span.innerHTML = '<span class="tg-cover__art-glyph">' + icon('i-moon') + '</span>' +
+        '<span class="tg-cover__art-cat">' + esc(cat.slice(0, 2)) + '</span>';
+    } else {
+      span.className = 'tg-avatar__ph';
+      span.textContent = ph;
+    }
     target.remove();
     host.appendChild(span);
   }
@@ -72,9 +82,62 @@
    * 2. 封面 / 头像 / 高亮
    * ========================================================================== */
 
+  /* --------------------------------------------------------------------------
+   * 封面源修复：基线 articles.js 是真源、不改；站点自身把视频写进 og:image 的
+   * 文章在渲染层按 id 映射到该文章正文里的真实静态图。
+   *
+   * 取证（2026-12-11，curl 实测）：
+   *   - https://www.talkghost.com/130709.html 的 og:image / featured image 均为
+   *     https://cdn.talkghost.com/uploads/2026/11/2026111800580147.mp4（视频，非图片）
+   *   - 同名 .jpg/.png/.webp/-poster.jpg 全部 CDN 404，站点没有静态 poster
+   *   - 正文第一张静态图为 2026111800590436.webp（764×1200，HTTP 200 image/webp），
+   *     这是该文章自己的真实图片，用它做封面既真实又与内容相关。
+   * ------------------------------------------------------------------------ */
+  const SITE_COVER_FIX = {
+    '130709': 'https://cdn.talkghost.com/uploads/2026/11/2026111800590436.webp'
+  };
+  const COVER_VIDEO_RE = /\.(?:mp4|webm|mov|m4v|avi|m3u8)(?:\?|#|$)/i;
+  const COVER_PLACEHOLDER_RE = /default-img\.jpe?g(?:[?#]|$)/i;
+
+  /**
+   * 取可用的封面真实 URL；视频 / 空值 / 站点默认灰图一律视为「无封面」。
+   * @param {Object} article 文章对象
+   * @returns {string} 可用 URL，或空字符串
+   */
+  function coverSrc(article) {
+    const id = article && article.id != null ? String(article.id) : '';
+    const raw = article && article.image ? String(article.image).trim() : '';
+    const usable = raw &&
+      !COVER_VIDEO_RE.test(raw) &&
+      !COVER_PLACEHOLDER_RE.test(raw) &&
+      /^https?:\/\//i.test(raw);
+    if (usable) return raw;
+    // 只对数据层确实无效的文章应用站点取证修复，不覆盖本来正常的真实 URL。
+    return (id && SITE_COVER_FIX[id]) || '';
+  }
+
+  /**
+   * 生成「像封面」的降级封面：分类配色 + 月色光晕 + 图案 + 图标 + 分类字样。
+   * 取代过去干巴巴的首字占位；无图文章看起来仍是一张完整封面。
+   * @param {Object} article 文章对象
+   * @returns {string} HTML 片段
+   */
+  function coverArt(article) {
+    const cat = catName(article) || '灵异';
+    let hash = 0;
+    for (let i = 0; i < cat.length; i += 1) hash = (hash * 31 + cat.charCodeAt(i)) % 997;
+    const tone = hash % 5;
+    const label = cat.slice(0, 2);
+    return '<span class="tg-cover__art tg-cover__art--' + tone + '" role="img"' +
+      ' aria-label="' + esc(cat) + '封面">' +
+      '<span class="tg-cover__art-glyph">' + icon('i-moon') + '</span>' +
+      '<span class="tg-cover__art-cat">' + esc(label) + '</span>' +
+      '</span>';
+  }
+
   /**
    * 封面（严格 3:4，尺寸由 sizeCls 决定）。
-   * 缺图时不渲染 img，直接给「首字」占位，绝不出现破图图标或渐变。
+   * 缺图 / 视频源不再渲染首字，而是给一张分类配色的图案封面（coverArt）。
    *
    * 真机 WebView 适配（3.1.3 之后仍报「封面框里没图」的真因对策）：
    *   1. 所有列表封面统一 loading="eager" —— 书库整屏在 display:none 时插入，
@@ -89,16 +152,15 @@
    */
   function cover(item, sizeCls, opts) {
     const article = item || {};
-    const raw = article.image ? String(article.image) : '';
-    // 基线数据里有 1 条把 mp4 写进了 image 字段（id 130709），它不是图片；
-    // 直接走首字占位，避免为它重试 3 次再从代理回源一次视频。
-    const src = /\.(?:mp4|webm|mov|m4v|avi)(?:\?|#|$)/i.test(raw) ? '' : raw;
+    const src = coverSrc(article);
     const ch = U.firstChar(article.title);
+    const cat = catName(article) || '灵异';
     const inner = src
       ? '<img class="tg-cover__img" src="' + esc(src) + '" alt="" loading="eager" decoding="async"' +
-        ' referrerpolicy="no-referrer" data-ph="' + esc(ch) + '" data-cover-src="' + esc(src) + '" data-tg-retry="0">'
-      : '<span class="tg-cover__ph">' + esc(ch) + '</span>';
-    return '<span class="tg-cover ' + (sizeCls || '') + '">' + inner + '</span>';
+        ' referrerpolicy="no-referrer" data-ph="' + esc(ch) + '" data-cover-cat="' + esc(cat) + '"' +
+        ' data-cover-src="' + esc(src) + '" data-tg-retry="0">'
+      : coverArt(article);
+    return '<span class="tg-cover ' + (sizeCls || '') + (src ? '' : ' is-art') + '">' + inner + '</span>';
   }
 
   /**

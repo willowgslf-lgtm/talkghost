@@ -91,12 +91,12 @@
   const LOCAL_VOICE_ID = 'xiaowen_offline';
 
   const CLOUD_UNCONFIGURED_HINT =
-    '云端音色未启用。需在 android/app/src/main/assets/tts-cloud.json 填入可用的云端 TTS 服务地址（必要时含 apiKey）后重新打包；' +
-    '开发者也可通过本地代理 POST /api/tts/cloud/config 配置。配置到位前没有可朗读的云端音色。';
+    '云端音色未启用。小米 MiMo 可免部署直连：在下方粘贴 API Key 保存即可启用 9 个云端音色；' +
+    'Key 只保存在本机，不随安装包发布。';
 
   /** 3.0.9：面向用户的朗读提示，只在主动点朗读/播放时出现，不假装系统语音可用。 */
   const CLOUD_READ_HINT =
-    '朗读需要云端语音服务，当前尚未配置。请联系管理员开通云端语音；配置完成后在播放器「音色」里点「重新探测音色」即可重试。';
+    '朗读需要云端语音服务。请在播放器「音色」面板粘贴小米 MiMo API Key 保存即可启用；也可等离线语音包下载完成后离线朗读。';
 
   /* ==========================================================================
    * 1. 状态
@@ -1425,6 +1425,24 @@
       '</div>';
   }
 
+  /**
+   * 小米 MiMo Key 的运行期配置区。Key 只 POST 给本地 Kotlin 代理（存 SharedPreferences），
+   * 不进随包资产、不写 localStorage；保存后立即清空输入框，避免留在 DOM 里。
+   */
+  function mimoSetupHTML(caps) {
+    const configured = isCloudConfigured(caps);
+    return '<div class="tg-vsheet__mimo">' +
+      '<div class="tg-vsheet__hint">' + (configured
+        ? '小米 MiMo 已启用。Key 撤销或重建后，可在下方粘贴新 Key 覆盖。'
+        : '小米 MiMo 免部署直连：粘贴 API Key 后即可使用 9 个云端音色（Key 只存本机，不随包发布）。') + '</div>' +
+      '<input id="tg-mimo-key" type="password" placeholder="粘贴 sk- 开头的小米 MiMo Key" autocomplete="off" ' +
+      'style="width:100%;box-sizing:border-box;margin:8px 0;padding:10px 12px;border:1px solid rgba(128,128,128,.35);' +
+      'border-radius:10px;background:rgba(127,127,127,.08);color:inherit;font-size:14px;" />' +
+      '<button class="tg-btn tg-btn--ghost tg-btn--block" type="button" data-action="player-save-mimo-key">' +
+      (configured ? '更新小米 Key' : '保存并启用小米音色') + '</button>' +
+      '</div>';
+  }
+
   function voiceSheetHTML() {
     const caps = TG.env.ttsCaps || {};
     const realVoices = voicesOf();
@@ -1438,6 +1456,7 @@
           ? CLOUD_UNCONFIGURED_HINT
           : '云端语音服务暂不可用（' + (reason || '未就绪') + '）。请检查网络与 tts-cloud.json 配置后重试。');
       return '<div class="tg-vsheet__system">' + esc(hint) + '</div>' +
+        mimoSetupHTML(caps) +
         '<div class="tg-vsheet__hint">离线语音包会在联网后自动下载，下载完成即可离线朗读。</div>' + reprobeBtn;
     }
     const list = realVoices.length
@@ -1457,6 +1476,7 @@
         }).join('')
       : '<div class="tg-vsheet__empty">云端已就绪但尚未读到音色列表，点下方「重新探测」。</div>';
     return list +
+      mimoSetupHTML(caps) +
       '<button class="tg-btn tg-btn--ghost tg-btn--block tg-vsheet__preview" type="button" data-action="player-preview">试听 3 秒</button>' +
       (realVoices.length ? '' : reprobeBtn);
   }
@@ -1770,8 +1790,40 @@
       if (isCloudVoiceCaps(caps) || isLocalVoiceCaps(caps)) {
         TG.toast(n ? '已读到 ' + n + ' 个可用音色' : '语音服务已就绪，但未读到音色列表', n ? '' : 'warn');
       } else {
-        TG.toast('音色不可用：请配置云端 TTS 地址，或联网下载离线语音包', 'warn');
+        TG.toast('音色不可用：请在音色面板粘贴小米 MiMo Key，或等离线语音包下载完成', 'warn');
       }
+    });
+  });
+
+  /* 运行期配置小米 MiMo Key：只 POST 给本地 Kotlin 代理存 SharedPreferences，
+   * 不进随包资产、不写 localStorage；保存成功即清空输入框，Key 绝不留在 DOM。 */
+  ui.on('player-save-mimo-key', function () {
+    const input = document.getElementById('tg-mimo-key');
+    const key = input ? String(input.value || '').trim() : '';
+    if (!key) { TG.toast('请先粘贴小米 MiMo API Key', 'warn'); return; }
+    if (key.indexOf('sk-') !== 0) { TG.toast('Key 格式不正确，应以 sk- 开头', 'warn'); return; }
+    TG.toast('正在保存并探测音色…');
+    fetch('/api/tts/cloud/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'mimo', enabled: true, mimoApiKey: key, url: '', apiKey: '' })
+    }).then(function (res) {
+      if (!res.ok) throw new Error('config_failed');
+      return res.json();
+    }).then(function (body) {
+      if (!body || body.ok !== true) throw new Error('config_failed');
+      if (input) input.value = '';
+      P.engineUnavailable = false;
+      P.fail = {};
+      const task = (TG.env.probe && TG.env.probe()) || Promise.resolve(null);
+      return Promise.resolve(task);
+    }).then(function () {
+      applyCaps();
+      openSheet('voice');
+      const n = voicesOf().length;
+      TG.toast(n ? '小米音色已启用（' + n + ' 个），可直接朗读' : 'Key 已保存，请点「重新探测音色」', n ? '' : 'warn');
+    }).catch(function () {
+      TG.toast('保存失败：请确认在 App 内打开后重试', 'warn');
     });
   });
 

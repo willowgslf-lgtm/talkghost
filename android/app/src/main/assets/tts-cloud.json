@@ -1,5 +1,9 @@
 {
   "enabled": false,
+  "provider": "mimo",
   "url": "",
-  "apiKey": ""
+  "apiKey": "",
+  "mimoApiKey": "",
+  "mimoEndpoint": "https://api.xiaomimimo.com/v1/chat/completions",
+  "mimoModel": "mimo-v2.5-tts"
 }

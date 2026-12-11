@@ -290,6 +290,80 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   border-radius: var(--r-2);
 }
 .tg-cover__img { display: block; width: 100%; height: 100%; object-fit: cover; }
+/* 无封面文章的封面：本地内置 CC0 雾林氛围图 + 暗色蒙层 + 分类色光晕 + 图标 + 分类字样。
+ * 底图随包分发（assets/cover-fallback.webp），不外链图库，国内离线也稳定可用。 */
+.tg-cover.is-art { background: transparent; }
+.tg-cover__art {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background-color: var(--tg-art-a, #2b1b3d);
+  background-image: linear-gradient(180deg, rgba(6, 8, 16, .32) 0%, rgba(6, 8, 16, .78) 100%),
+    url('assets/cover-fallback.webp');
+  background-repeat: no-repeat;
+  background-position: center, center;
+  background-size: cover, cover;
+  isolation: isolate;
+}
+.tg-cover__art::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: auto -35% -42% -35%;
+  height: 82%;
+  border-radius: 50% 50% 0 0;
+  background: var(--tg-art-glow, rgba(255, 208, 138, .38));
+  filter: blur(2px);
+}
+.tg-cover__art::after {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  top: 12%;
+  left: 50%;
+  width: 62%;
+  aspect-ratio: 1;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, .22);
+  box-shadow: 0 0 0 7px rgba(255, 255, 255, .05), 0 0 22px var(--tg-art-glow, rgba(255, 208, 138, .38));
+}
+.tg-cover__art-glyph {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  width: 42%;
+  height: 42%;
+  max-width: 46px;
+  max-height: 46px;
+  color: rgba(255, 255, 255, .92);
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, .35));
+}
+.tg-cover__art-glyph .icon { width: 100%; height: 100%; }
+.tg-cover__art-cat {
+  position: absolute;
+  bottom: 5%;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-family: var(--sans);
+  font-size: calc(9px * var(--ui-scale, 1));
+  font-weight: 600;
+  letter-spacing: .12em;
+  line-height: 1;
+  color: rgba(255, 255, 255, .85);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .45);
+}
+.tg-cover__art--0 { --tg-art-a: #2b1b3d; --tg-art-b: #6d3b6b; --tg-art-glow: rgba(255, 208, 138, .38); }
+.tg-cover__art--1 { --tg-art-a: #10253b; --tg-art-b: #245a78; --tg-art-glow: rgba(159, 230, 255, .34); }
+.tg-cover__art--2 { --tg-art-a: #2b1a1a; --tg-art-b: #7a3b32; --tg-art-glow: rgba(255, 196, 155, .36); }
+.tg-cover__art--3 { --tg-art-a: #142b26; --tg-art-b: #2f6b58; --tg-art-glow: rgba(182, 240, 207, .34); }
+.tg-cover__art--4 { --tg-art-a: #241f3a; --tg-art-b: #4b3f7a; --tg-art-glow: rgba(207, 194, 255, .36); }
+.tg-cover__art--art { --tg-art-a: #1a2436; --tg-art-b: #41567d; --tg-art-glow: rgba(180, 210, 255, .34); }
+.tg-cover--mini .tg-cover__art-cat, .tg-cover--r .tg-cover__art-cat { display: none; }
 .tg-cover__ph {
   position: absolute;
   inset: 0;
@@ -2385,6 +2459,14 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 .tg-upd .tg-btn + .tg-btn { margin-top: var(--sp-2); }
 /* ---------- 24. 焦点 / 动效收敛 ---------- */
 *:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* 搜索框是药丸容器内的无边框输入：聚焦时不能再画一圈突兀蓝框。
+   只豁免搜索输入，其它控件仍保留上面的无障碍焦点环。 */
+.tg-search__input:focus,
+.tg-search__input:focus-visible {
+  outline: none !important;
+  outline-offset: 0 !important;
+  box-shadow: none;
+}
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -3200,6 +3282,14 @@ body.splash-active .tg-main {
   font-size: 12px; color: var(--fb-text-2); background: var(--fb-canvas);
 }
 .fb-stats b { color: var(--fb-text); font-size: 14px; font-weight: 700; margin-right: 2px; }
+/* 顶部「继续加载」入口：11 条一页，底部按钮要滚很久才看得到，
+   用户体感就是「只加载了 11 条」。放在总量条里让分页入口一眼可见。 */
+.fb-stats__more {
+  margin-left: auto; padding: 4px 10px; border: 0; border-radius: 999px;
+  background: var(--fb-card); color: var(--fb-text); font-family: inherit;
+  font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.fb-stats__more:active { opacity: .7; }
 .fb-circles {
   display: flex; gap: 10px; overflow-x: auto; padding: 8px 16px 2px;
   background: var(--fb-canvas); scrollbar-width: none;

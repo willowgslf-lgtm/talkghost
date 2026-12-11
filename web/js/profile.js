@@ -265,6 +265,8 @@
 
   const PROFILE_KEY = 'profile';
   let profileFetching = null;
+  /** 每次登录会话只回源同步一次身份资料，避免切 Tab 反复打接口。 */
+  let profileSynced = false;
 
   /**
    * 从站点 payload 中尽力提取用户资料对象。
@@ -281,34 +283,63 @@
   }
 
   /**
-   * 归一化资料字段：缺失一律给空值 / null（禁止用 0 或空串冒充未知）。
-   * @param {*} src
-   * @returns {{cover:string,desc:string,user_title:string,verify:*,b2zy_badges:Array,lv:number|null}}
+   * 站点 b2zy_badges 有两种真实形态，必须都认：
+   *   · /api/login 下发的已经是名称数组：['个人认证']
+   *   · getUserInfo.user_data 下发的却是对象：{personal:{name:'个人认证',display:'…'}}
+   * 旧实现只收数组，回源时把勋章洗成 []，真机就出现「勋章没同步」。
+   * @param {*} value
+   * @returns {Array<string>}
    */
+  function badgeNames(value) {
+    const list = Array.isArray(value)
+      ? value
+      : (value && typeof value === 'object' ? Object.keys(value).map(function (key) { return value[key]; }) : []);
+    const out = [];
+    list.forEach(function (item) {
+      let label = '';
+      if (typeof item === 'string') label = item;
+      else if (item && typeof item === 'object') {
+        label = String(item.name || item.title || item.label || item.text || '');
+      }
+      label = label.trim();
+      if (label && out.indexOf(label) < 0) out.push(label);
+    });
+    return out;
+  }
+
   /**
-   * 等级 = 名称 + 编号（站点真源 author.lv.lv.name / b2-lvN）。
-   * 兼容三种输入：纯数字 lv、{lv:N,name}、{lv:{lv:N,name}}。
+   * 等级 = 名称 + 编号（站点真源 lv.lv.name / b2-lvN，或 lv.lv = 'lv1' 字符串）。
+   * 兼容：数字、'lvN' 字符串、{lv:N,name}、{lv:{lv:'lvN',name}}。
+   * 旧实现只做 Number('lv1') → null，导致登录响应有等级却渲染不出等级勋章。
    * 缺名称时不自造，只显示 lvN；缺编号时返回 null，不显示 0。
    */
+  function levelNumber(value) {
+    if (typeof value === 'string') {
+      const match = /^\s*lv\s*[-_]?\s*(\d+)\s*$/i.exec(value);
+      return match ? U.num(match[1]) : U.num(value);
+    }
+    return U.num(value);
+  }
+
   function readLv(raw) {
     if (raw === null || raw === undefined) return { level: null, name: '' };
     if (typeof raw === 'object') {
       const nested = (raw.lv && typeof raw.lv === 'object') ? raw.lv : raw;
-      const level = U.num(raw.level !== undefined ? raw.level : nested.level !== undefined ? nested.level : nested.lv);
-      return { level: level, name: String(nested.name || raw.name || '') };
+      const candidate = raw.level !== undefined ? raw.level
+        : (nested.level !== undefined ? nested.level : nested.lv);
+      return { level: levelNumber(candidate), name: String(nested.name || raw.name || '') };
     }
-    return { level: U.num(raw), name: '' };
+    return { level: levelNumber(raw), name: '' };
   }
 
   function normalizeProfile(src) {
     const s = src || {};
-    const badges = Array.isArray(s.b2zy_badges) ? s.b2zy_badges : [];
     return {
       cover: String(s.cover || ''),
       desc: String(s.desc || '').trim(),
       user_title: String(s.user_title || ''),
       verify: s.verify === undefined ? undefined : s.verify,
-      b2zy_badges: badges,
+      b2zy_badges: badgeNames(s.b2zy_badges),
       lv: readLv(s.lv)
     };
   }
@@ -392,18 +423,19 @@
     TG.store.del(PROFILE_KEY);
   }
 
-  /** 登录响应已带齐资料（新字段扩展完成）时无需再回源拉取。 */
+  /**
+   * 登录响应是否带齐身份认证字段。
+   * 旧实现只要 cover / desc / verify 任一字段存在就判定「齐全」，于是旧会话里
+   * 缺 user_title / b2zy_badges / lv 时永远不回源，真机勋章一直不显示。
+   * 这里按徽章真正依赖的四个字段判定，任一缺失都回源补齐。
+   */
   function profileComplete() {
     const session = TG.state.get('session');
     const src = session && session.ok && session.user ? profileSourceOf(session.user) : {};
-    const lv = readLv(src.lv).level;
-    const badges = src.b2zy_badges;
-    const nameOk = !uidLikeName(profileName(src));
-    const profileFields = !!(src.cover || String(src.desc || '').trim() || src.user_title ||
-      src.verify !== undefined || (Array.isArray(badges) && badges.length) || lv !== null);
-    // 昵称是 uid 形态时必须回源 getUserInfo 用真实 nickname/display_name 纠正；
-    // 否则 profileFields 齐全会跳过回源，"我的"页就一直显示 uid。
-    return nameOk && profileFields;
+    if (uidLikeName(profileName(src))) return false;
+    const p = normalizeProfile(src);
+    return !!(p.user_title && p.verify !== undefined && p.verify !== null &&
+      p.b2zy_badges.length && p.lv.level !== null);
   }
 
   /**
@@ -433,6 +465,7 @@
         session: { ok: true, user: user, expiresAt: cur.expiresAt || '' }
       });
       persistProfile(fields);
+      profileSynced = true;
       update();
     }).catch(function () {
       profileFetching = null;
@@ -440,9 +473,9 @@
     return profileFetching;
   }
 
-  /** 字段不齐时才回源拉取（登录响应已带字段则跳过）。 */
+  /** 每次登录会话最多回源一次；字段齐全则直接用登录响应。 */
   function fetchProfileIfNeeded() {
-    if (profileComplete()) return;
+    if (profileSynced || profileComplete()) return;
     fetchProfile();
   }
 
@@ -1004,7 +1037,8 @@
    * ========================================================================== */
 
   TG.bus.on('tg:session', function (session) {
-    // 登录态变化后允许新会话重新自动拉取一次
+    // 登录态变化后允许新会话重新自动拉取一次身份资料
+    profileSynced = false;
     rebirthAutoRequested = false;
     rebirthBusy = false;
     rebirthCode = '';

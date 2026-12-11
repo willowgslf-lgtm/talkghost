@@ -338,13 +338,34 @@
       const list = Array.isArray(res.data)
         ? res.data
         : (data.data || data.list || []);
-      const pages = num(data.pages) || num(res.pages) || 1;
-      const pageSize = (Array.isArray(list) ? list.length : 0) || feed.pageSize || 11;
+      const listLen = Array.isArray(list) ? list.length : 0;
+      // 真机「只加载 11 条」根因：站点 getTopicList 回 {pages:50,data:[11条]}，
+      // 旧版本地代理统一解包 data 时把 pages 丢掉，前端 num(pages)||1 恒为 1，
+      // 「加载更多」因此永远不出现。代理侧已修，但前端不能再依赖代理版本：
+      // pages 缺失时按「满页即可能还有下一页」继续提供分页入口，
+      // 直到某页不满 / 空页 / 全是重复帖子为止。
+      const sitePages = num(data.pages) || num(res.pages) || 0;
+      const pageSize = listLen || feed.pageSize || 11;
+      const items = (Array.isArray(list) ? list : []).map(normalizeTopic).filter(Boolean);
+      // 跨页去重：站点偶发重复回同一页时，不能无限显示「加载更多」。
+      const known = {};
+      // 静默刷新只拉第一页，目的就是替换旧列表，不能拿旧列表当去重基准。
+      if (!silent) feed.list.forEach(function (t) { known[topicKey(t.topic_id)] = true; });
+      const fresh = items.filter(function (t) {
+        const key = topicKey(t.topic_id);
+        if (known[key]) return false;
+        known[key] = true;
+        return true;
+      });
+      const hasMore = sitePages > 0
+        ? (paged < sitePages && fresh.length > 0)
+        : (fresh.length >= pageSize);
+      // 渲染层统一用 feed.paged < feed.pages 判断；pages 未知时用「至少还有一页」表达。
+      const pages = hasMore ? (sitePages > 0 ? sitePages : paged + 1) : paged;
       // 站点 getTopicList 只回 pages，不回 total；总量用 pages × 每页条数还原。
       // 圈子接口另有 topic_count 合计，作为 pages 缺失时的兜底。
       const total = num(data.total) || num(res.total) ||
-        (pages > 1 ? pages * pageSize : 0) || circleStats.topics;
-      const items = (Array.isArray(list) ? list : []).map(normalizeTopic).filter(Boolean);
+        (sitePages > 1 ? sitePages * pageSize : 0) || circleStats.topics;
       if (silent) {
         const beforeKey = feed.list.length ? topicKey(feed.list[0].topic_id) : '';
         const afterKey = items.length ? topicKey(items[0].topic_id) : '';
@@ -365,7 +386,7 @@
       feed.pages = pages;
       feed.pageSize = pageSize;
       feed.total = total;
-      feed.list = feed.list.concat(items);
+      feed.list = feed.list.concat(fresh);
       feed.loaded = true;
       feed.at = Date.now();
       return true;
@@ -650,14 +671,26 @@
    * 圈子数 / 圈子帖子数 = getAllCircleData 的 list.length 与 topic_count 之和。
    * 绝不用「当前页只有 11 条」冒充总量。
    */
+  /** 是否还能继续翻页（顶部与底部入口共用同一判断）。 */
+  function feedHasMore() {
+    return !!(feed.loaded && feed.list.length && feed.paged < feed.pages);
+  }
+
   function feedStatsHTML() {
     const topicTotal = num(feed.total) ||
       (num(feed.pages) > 1 ? num(feed.pages) * (num(feed.pageSize) || 11) : num(circleStats.topics));
     const loaded = feed.list.length;
+    // 11 条一页，底部的「加载更多」要滚很久才看得到；总量条里同时给一个入口，
+    // 用户一眼就能继续翻页，不再以为「只加载了 11 条」。
+    const more = feedHasMore()
+      ? '<button class="fb-stats__more" data-action="circle-more" type="button">继续加载 +' +
+        numText(num(feed.pageSize) || 11) + '</button>'
+      : '';
     return '<div class="fb-stats">' +
       '<span><b>' + numText(topicTotal, '0') + '</b> 条帖子</span>' +
       '<span><b>' + numText(circleStats.total || circles.length, '0') + '</b> 个圈子</span>' +
       '<span>已加载 ' + numText(loaded, '0') + ' 条</span>' +
+      more +
       '</div>';
   }
 
@@ -691,7 +724,7 @@
         ui.empty({ icon: 'i-chat', title: '这里还没有动态', desc: '换个分段或搜索试试' });
     }
     let more = '';
-    if (feed.paged < feed.pages) {
+    if (feedHasMore()) {
       more = '<button class="tg-circle-more" data-action="circle-more" type="button">' +
         icon('i-refresh') + '加载更多' + '</button>';
     } else {
@@ -800,7 +833,7 @@
 
   /** 加载更多。 */
   function loadMore() {
-    if (feed.locked || feed.paged >= feed.pages) return;
+    if (feed.locked || !feedHasMore()) return;
     loadFeed(false).then(renderBody);
   }
 
