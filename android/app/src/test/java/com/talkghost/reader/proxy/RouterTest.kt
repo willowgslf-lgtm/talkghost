@@ -975,7 +975,13 @@ class RouterTest {
         assertEquals("中国灵异网官方账号", identity.optString("badgeName"))
         val tags = identity.getJSONArray("tags")
         assertEquals(1, tags.length())
-        assertEquals("站长", tags.optString(0))
+        // identity.tags 必须与 server.py._author_tags 同形：[{name,color,desc}]。
+        // 旧实现只回字符串数组（optString(0)=="站长"），丢掉 color/desc；「我的」页
+        // .tg-badge--tag 是白字靠 color 做黑底，丢色后真机浅色主题下勋章看不见。
+        val tag0 = tags.getJSONObject(0)
+        assertEquals("站长", tag0.optString("name"))
+        assertEquals("#ef4444", tag0.optString("color"))
+        assertEquals("站点站长", tag0.optString("desc"))
         assertEquals("中国灵异网", identity.optString("name"))
     }
 

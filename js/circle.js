@@ -697,7 +697,10 @@
   /** 圈子条：站点真实 icon 作为封面图，旁附 topic_count。 */
   function feedCirclesHTML() {
     if (!circles.length) return '';
-    const items = circles.slice(0, 12).map(function (c) {
+    // 必须渲染全部圈子：站点实测 25 个（6 个分组），旧实现 slice(0, 12)
+    // 只显示前 12 个，用户体感就是「圈子太少、没接全」。容器 .fb-circles 是
+    // overflow-x:auto 横向滚动，全部渲染不会撑破布局，可左右滑动查看。
+    const items = circles.map(function (c) {
       const pic = c.icon
         ? '<img src="' + esc(c.icon) + '" alt="" loading="lazy">'
         : '<span>' + esc(c.name.slice(0, 1)) + '</span>';

@@ -1,11 +1,12 @@
 {
-  "version": "3.1.6",
-  "versionCode": 30106,
+  "version": "3.1.7",
+  "versionCode": 30107,
   "releasedAt": "2026-12-10",
   "size": 0,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
+    "3.1.7：修复个人主页特殊勋章（黑客松）真机不显示、灵异圈圈子全量展示",
     "3.1.6：修复TTS云端/离线均不可用(旧配置污染+模型下载死循环)、补特殊勋章黑客松",
     "3.1.5：勋章修复、小米MiMo直连朗读、封面补全、灵异圈翻页、搜索修复",
     "3.1.4：朗读多音色(小米MiMo+edge-tts)与离线兜底、封面/身份修复、故障日志上报",
@@ -27,6 +28,6 @@
     "3.0.9 修复：转生码改从站点用户主页 /users/<slug> 真实解析，支持 user_nicename 推导主页与多级回退",
     "3.0.9 修复：文章作者头像/相关故事封面从详情页真实字段回填，懒加载图片先取 data-src 再降级"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.1.6.bin",
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.1.7.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json"
 }

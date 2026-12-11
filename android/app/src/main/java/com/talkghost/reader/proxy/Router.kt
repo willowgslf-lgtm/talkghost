@@ -263,6 +263,91 @@ class Router(
 
     private fun obj(block: JSONObject.() -> Unit): JSONObject = JSONObject().apply(block)
 
+    /**
+     * 取 HTML 内联脚本中 `"marker"` 后紧跟的 JSON 值原文（对齐 server.py._json_after）。
+     *
+     * 站点把 authorBadges / authorTags 写成内联 JSON，中文用 \uXXXX 转义，数组里每个 tag
+     * 是 {name,color,desc} 对象。旧实现用 `"name":"..."` 正则只能抠出 name 字符串数组，
+     * color/desc 全丢；前端 .tg-badge--tag 是白字，靠站点 color 做背景，丢失后真机浅色
+     * 主题下勋章「看起来没显示」。这里改为取完整 JSON 值再交 JSONObject/JSONArray 解析，
+     * 由 org.json 统一处理 \uXXXX 转义（等价于 Python JSONDecoder().raw_decode）。
+     *
+     * 用花括号/方括号深度计数 + 字符串内转义跳过，精确找到值的结束位置；不支持的形态
+     * 返回空串，调用方按「无数据」降级，绝不拼造。
+     *
+     * @param text 作者页 HTML
+     * @param marker JSON key，含引号，如 `"authorTags"`
+     * @return marker 后 JSON 值原文；找不到 / 形态异常返回 ""
+     */
+    private fun jsonValueAfter(text: String, marker: String): String {
+        val keyAt = text.indexOf(marker)
+        if (keyAt < 0) return ""
+        val colon = text.indexOf(':', keyAt + marker.length)
+        if (colon < 0) return ""
+        var i = colon + 1
+        while (i < text.length && text[i] <= ' ') i++
+        if (i >= text.length) return ""
+        val open = text[i]
+        val close: Char
+        if (open == '{') close = '}'
+        else if (open == '[') close = ']'
+        else return ""
+        val start = i
+        var depth = 0
+        var inString = false
+        var escaped = false
+        while (i < text.length) {
+            val ch = text[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{', '[' -> depth++
+                    '}', ']' -> {
+                        depth--
+                        if (depth == 0 && ch == close) return text.substring(start, i + 1)
+                    }
+                }
+            }
+            i++
+        }
+        return ""
+    }
+
+    /** authorTags → [{name,color,desc}]，对齐 server.py._author_tags（只保留真实字段）。 */
+    private fun authorTags(raw: String): JSONArray {
+        val out = JSONArray()
+        if (raw.isEmpty()) return out
+        val parsed = JsonUtil.parseJson(raw)
+        val list: JSONArray = when (parsed) {
+            is JSONArray -> parsed
+            is JSONObject -> JSONArray().put(parsed)   // 单对象也兼容
+            else -> return out
+        }
+        for (k in 0 until list.length()) {
+            when (val item = list.opt(k)) {
+                is JSONObject -> {
+                    val name = item.optString("name").ifEmpty { item.optString("title") }
+                        .ifEmpty { item.optString("label") }
+                    if (name.isNotEmpty()) {
+                        out.put(obj {
+                            put("name", name)
+                            put("color", item.optString("color"))
+                            put("desc", item.optString("desc").ifEmpty { item.optString("description") })
+                        })
+                    }
+                }
+                is String -> if (item.isNotEmpty()) {
+                    out.put(obj { put("name", item); put("color", ""); put("desc", "") })
+                }
+            }
+        }
+        return out
+    }
+
     // ---------- GET routes ----------
 
     private fun handleStatus(sid: String?): Response {
@@ -692,20 +777,11 @@ class Router(
                 if (name.isNotEmpty()) out.put("badgeName", name)
             }
         }
-        val tagMarker = "\"authorTags\""
-        val ti = html.indexOf(tagMarker)
-        if (ti >= 0) {
-            val colon = html.indexOf(':', ti + tagMarker.length)
-            if (colon >= 0) {
-                val end = html.indexOf("\"badgeText\"", colon + 1)
-                val segment = html.substring(colon + 1, if (end > colon) end else minOf(colon + 2000, html.length))
-                val tags = AUTHOR_JSON_NAME_RE.findAll(segment)
-                    .map { JsonUtil.decodeJsonStringLiteral(it.groupValues[1]) }
-                    .filter { it.isNotEmpty() }
-                    .toList()
-                if (tags.isNotEmpty()) out.put("tags", JSONArray(tags))
-            }
-        }
+        // authorTags 必须按完整 JSON 解析成 [{name,color,desc}]，与 server.py._author_identity
+        // 一致。旧正则只抠 name、丢 color/desc，真机浅色主题下 .tg-badge--tag 白字无底色
+        // 因而「看不到勋章」；测试走 Python server.py 却能拿到 color，故测试 PASS 真机失败。
+        val tags = authorTags(jsonValueAfter(html, "\"authorTags\""))
+        if (tags.length() > 0) out.put("tags", tags)
         if (out.optString("name").isEmpty()) {
             val name = AUTHOR_DISPLAY_RE.find(html)?.groupValues?.get(1)?.trim() ?: ""
             if (name.isNotEmpty()) out.put("name", name)
