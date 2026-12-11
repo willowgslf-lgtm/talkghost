@@ -184,11 +184,66 @@
     return (d.getMonth() + 1) + '月' + d.getDate() + '日';
   }
 
-  /** 作者头像（缺省用首字母占位）。 */
+  /* ---- 圈子作者 → 作者主页（preset 直渲染，不查 articles 索引）---- */
+  /**
+   * 生成作者页 preset key 并登记 {name,avatar}。
+   * key 必须匹配 AUTHOR_RE = [\w-]+（ASCII）：优先用站点数字 id（c<id>）；
+   * 评论作者无 id 时用基于 name 的稳定短 hash，绝不用中文名（会含 % 触发 404）。
+   * @param {Object} a 圈子作者 {id,name,avatar}
+   * @returns {string} ASCII key
+   */
+  let presetSeq = 0;
+  const presetKeys = new Map();
+  function authorPresetKey(a) {
+    const id = a && num(a.id);
+    if (id > 0) {
+      const key = 'c' + id;
+      registerAuthorPreset(key, a);
+      return key;
+    }
+    // 无 id：按 name 复用同一 key（同一作者多次出现保持幂等），再退化为序号。
+    const name = String((a && a.name) || '匿名');
+    let key = presetKeys.get(name);
+    if (!key) {
+      let h = 0;
+      for (let i = 0; i < name.length; i += 1) {
+        h = ((h << 5) - h + name.charCodeAt(i)) | 0;
+      }
+      presetSeq += 1;
+      key = 'n' + presetSeq + '_' + Math.abs(h).toString(36);
+      presetKeys.set(name, key);
+    }
+    registerAuthorPreset(key, a);
+    return key;
+  }
+
+  /** 把 preset 登记到 overlays（缺失时静默跳过，不报错中断渲染）。 */
+  function registerAuthorPreset(key, a) {
+    if (!TG.overlays || !TG.overlays.author || typeof TG.overlays.author.registerPreset !== 'function') return;
+    TG.overlays.author.registerPreset(key, {
+      name: String((a && a.name) || '匿名'),
+      avatar: String((a && (a.avatar || a.user_avatar || a.avatar_url)) || '')
+    });
+  }
+
+  /**
+   * 作者头像（缺省用首字母占位），可点击打开作者主页。
+   * 用 <button data-action="open-author" data-key> 包住 ui.avatar 的纯 span，
+   * ui.js 的 closest('[data-action]') 会优先命中按钮自身，不会冒泡到父级 circle-open。
+   * @param {Object} a 圈子作者
+   * @param {string} [sizeCls]
+   * @returns {string}
+   */
   function authorAvatar(a, sizeCls) {
     if (!a) return '';
     const av = a.avatar || a.user_avatar || a.avatar_url || '';
-    return ui.avatar(a.name || '客', av, sizeCls || 'tg-avatar--32');
+    const name = a.name || '客';
+    const key = authorPresetKey(a);
+    // 内联重置 button 默认样式，避免为包裹层改 3 份 styles.css；外观与原 ui.avatar 一致。
+    return '<button class="tg-author-ava" type="button" data-action="open-author" data-key="' + esc(key) +
+      '" aria-label="查看 ' + esc(name) + ' 的主页" ' +
+      'style="display:inline-flex;padding:0;margin:0;border:0;background:transparent;cursor:pointer;vertical-align:middle">' +
+      ui.avatar(name, av, sizeCls || 'tg-avatar--32') + '</button>';
   }
 
   /** 动态类型标签。 */
@@ -643,10 +698,13 @@
     const avatarHTML = avatarUrl
       ? '<img class="fb-ava-img" src="' + esc(avatarUrl) + '" alt="' + esc(who) + '" loading="lazy">'
       : esc(who.slice(0, 1));
+    // 头像可点击打开作者主页：登记 preset 并以数字 id 作 key（ASCII，符合 AUTHOR_RE）。
+    const authorKey = authorPresetKey(t.author);
     const meta = (t.circle_name ? esc(t.circle_name) + ' · ' : '') + ago(t.time);
     const bm = !!topicBookmarks[id];
     return '<article class="fb-card" data-id="' + esc(id) + '">' +
-      '<div class="fb-card-head"><div class="fb-ava">' + avatarHTML + '</div>' +
+      '<div class="fb-card-head"><button class="fb-ava" type="button" data-action="open-author" data-key="' + esc(authorKey) +
+        '" aria-label="查看 ' + esc(who) + ' 的主页" style="padding:0;border:0;cursor:pointer;font-family:inherit">' + avatarHTML + '</button>' +
         '<div class="fb-meta"><b>' + esc(who) + '</b><span>' + meta + '</span></div>' +
         '<button class="iconbtn" data-action="circle-open" data-id="' + esc(id) + '" data-index="' + idx + '" aria-label="查看详情">' +
           icon('i-more') + '</button></div>' +
@@ -1418,8 +1476,12 @@
     const text = c.content
       ? esc(c.content)
       : '（这条评论没有文字内容）';
+    // 评论头像可点击打开作者主页：评论作者通常无 id，authorPresetKey 走 name-hash 稳定 key。
+    const authorKey = authorPresetKey(c.author || { name: name });
     return '<div class="' + cls + '"' + style + '>' +
-      '<span class="tg-comment__avatar">' + ui.avatar(name, (c.author && c.author.avatar) || '', 'tg-avatar--32') + '</span>' +
+      '<button class="tg-comment__avatar" type="button" data-action="open-author" data-key="' + esc(authorKey) +
+        '" aria-label="查看 ' + esc(name) + ' 的主页" style="display:inline-flex;padding:0;margin:0;border:0;background:transparent;cursor:pointer;vertical-align:middle">' +
+        ui.avatar(name, (c.author && c.author.avatar) || '', 'tg-avatar--32') + '</button>' +
       '<div class="tg-comment__body">' +
       '<div class="tg-comment__meta">' +
       '<span>' + esc(name) + '</span>' +

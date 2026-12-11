@@ -28,6 +28,21 @@
   let authorFetchSeq = 0;
 
   /**
+   * 圈子作者 preset 注册表：circle.js 渲染头像时按稳定 key 登记 {name,avatar}，
+   * 全局 open-author 委托点击时按 data-key 取用，走 preset 直渲染。
+   * 这样无需把头像 URL 塞进 data 属性（避免超长/特殊字符转义问题），
+   * 也让「非文章体系的圈子作者」能打开作者卡而不用查 articles 索引。
+   */
+  const authorPresets = new Map();
+  function registerAuthorPreset(key, preset) {
+    if (key === null || key === undefined || !preset || typeof preset !== 'object') return;
+    authorPresets.set(String(key), {
+      name: String(preset.name || ''),
+      avatar: String(preset.avatar || '')
+    });
+  }
+
+  /**
    * 认证文案：站点 authorBadges.name（「个人认证」等）优先；
    * 官方认证名里不一定带「认证」二字（如「中国灵异网官方账号」），
    * 此时用 verify=1 渲染「已认证」，称号另由 user_title 展示，不编造文案。
@@ -240,10 +255,23 @@
    * 作者页（层 40）
    * ========================================================================== */
 
-  function openAuthor(key) {
+  /**
+   * 打开作者主页。
+   * @param {string} key 作者标识（文章体系 slug，或圈子作者数字 id）
+   * @param {?{name:string, avatar?:string, id?:number}} [preset]
+   *   可选：圈子作者的本地资料。传入时走「preset 直渲染」——头部用 preset 的
+   *   name/avatar 保证一定有头像+昵称，且刻意跳过 fetchAuthorIdentity()，
+   *   因为圈子作者 id 属本地体系、与文章 slug 不同源，回源身份接口会串号。
+   *   非 preset 模式（文章页现有调用）行为完全不变。
+   */
+  function openAuthor(key, preset) {
     const el = ui.layer('author');
     if (!el) return;
-    const author = TG.data.authorOf(key);
+    const usePreset = !!(preset && typeof preset === 'object' && preset.name);
+    // preset 模式：用 preset 构造 author 基线，posts 恒空，绝不落到 !author 空壳分支。
+    const author = usePreset
+      ? { name: String(preset.name), avatar: String(preset.avatar || ''), url: '', bio: '', posts: [] }
+      : TG.data.authorOf(key);
     // 标记当前层的作者，避免异步身份回包落到后来打开的其他作者页上
     el.dataset.authorKey = String(key || '');
     if (TG.profile && typeof TG.profile.ensureBadgeStyle === 'function') {
@@ -268,9 +296,25 @@
         ? '<div class="tg-authorbio is-clamp" data-ref="bio">' + esc(author.bio) + '</div>' +
           '<button class="tg-authorbio__more" type="button" data-action="bio-more">展开</button>'
         : '';
-      // 昵称取 authorOf().name（articles[].author，真实显示名），不再展示 uid/slug。
+      // 昵称取 authorOf().name（文章体系）或 preset.name（圈子体系），不展示 uid/slug。
       // 认证 / 称号 / 等级由 /api/author/<key> 异步补齐，字段缺失时不渲染空壳。
-      const displayName = String(author.name || author.key);
+      const displayName = String(author.name || author.key || '');
+      // 非 preset（文章页）沿用原样渲染，行为零变化；preset（圈子作者）posts 恒空，
+      // 用占位文案替代「共 0 篇」空列表，并去掉副标题里的篇数。
+      let postsSection;
+      let subText;
+      if (usePreset) {
+        postsSection = '<div class="tg-sec__head"><h2 class="tg-sec__title">他的文章</h2></div>' +
+          '<div class="tg-authorhead__noarticles">TA 暂无收录文章</div>';
+        subText = esc(displayName);
+      } else {
+        subText = esc(displayName) + ' · 共 ' + author.posts.length + ' 篇';
+        postsSection = '<div class="tg-sec__head"><h2 class="tg-sec__title">他的文章</h2>' +
+          '<span class="tg-sec__count">' + author.posts.length + ' 篇</span></div>' +
+          '<div class="tg-list">' + author.posts.map(function (item) {
+            return ui.row.c(item);
+          }).join('') + '</div>';
+      }
       el.innerHTML = bar +
         '<div class="tg-layer__body">' +
           '<div class="tg-authorhead">' +
@@ -279,21 +323,19 @@
               '<div class="tg-authorhead__name" data-ref="authorName">' + esc(displayName) + '</div>' +
               '<div class="tg-account__badges" data-ref="authorBadges"></div>' +
               '<div class="tg-authorhead__sub" data-ref="authorSub" data-count="' + author.posts.length + '">' +
-                esc(displayName) + ' · 共 ' + author.posts.length + ' 篇' +
+                subText +
               '</div>' +
             '</div>' +
           '</div>' +
           bio +
           '<div class="tg-authorhead__hr"></div>' +
-          '<div class="tg-sec__head"><h2 class="tg-sec__title">他的文章</h2>' +
-            '<span class="tg-sec__count">' + author.posts.length + ' 篇</span></div>' +
-          '<div class="tg-list">' + author.posts.map(function (item) {
-            return ui.row.c(item);
-          }).join('') + '</div>' +
+          postsSection +
         '</div>';
     }
     ui.stack.push('author');
-    fetchAuthorIdentity(String(key || ''), el);
+    // preset 模式跳过身份回源：圈子作者 id 与文章 slug 不同源，回源会串到别人的
+    // 勋章/身份；宁可只显示昵称头像，也不能张冠李戴。非 preset 模式行为不变。
+    if (!usePreset) fetchAuthorIdentity(String(key || ''), el);
   }
 
   /* ==========================================================================
@@ -747,7 +789,10 @@
   });
 
   ui.on('open-author', function (el) {
-    openAuthor(el.getAttribute('data-key') || '');
+    const key = el.getAttribute('data-key') || '';
+    // 若该 key 在 preset 注册表里（圈子作者），带上本地资料走直渲染；
+    // 文章页的 slug 不在注册表，preset 为 undefined，行为完全兼容旧路径。
+    openAuthor(key, authorPresets.get(key));
   });
 
   ui.on('login', function () {
@@ -858,7 +903,11 @@
 
   TG.overlays = {
     search: { open: openSearch },
-    author: { open: openAuthor },
+    author: {
+      open: openAuthor,
+      /** 圈子作者头像渲染时登记 preset（key 需与元素 data-key 一致）。 */
+      registerPreset: registerAuthorPreset
+    },
     auth: { open: openAuth },
     sheets: sheets,
     sheetClose: function () {
