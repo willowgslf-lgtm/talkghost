@@ -432,9 +432,14 @@ class RouterTest {
         assertEquals("", remote.postCalls.last().token)
     }
 
-    /** 对照组：同一个 403「请先登录」带上 token 时，仍然按会话过期处理（真过期要能登出）。 */
+    /**
+     * 2026-12-11 评论掉登录修复：带 token + 泛泛「请先登录」（未说过期）不再判 auth，
+     * 一律 forbidden / HTTP 200，绝不回 401——站点对 commentSubmit 等业务写操作的
+     * 业务拒绝若判 auth，前端 noteAuthLost 会静默登出；重登后文案不变 → 死循环。
+     * 真过期（「登录已过期，请重新登录」）仍走 auth，见 authDetectionMatrix 场景3。
+     */
     @Test
-    fun upstream403LoginTextWithTokenIsAuth() {
+    fun upstream403LoginTextWithTokenIsNotAuth() {
         val remote = FakeRemote()
         val r = router(remote)
         val sid = loginFor(r, remote)
@@ -444,10 +449,44 @@ class RouterTest {
         val res = r.handle(
             req("POST", "/api/call", body = """{"endpoint":"topicVote","topic_id":131334}""", cookie = "tg_session=$sid"),
         )
-        assertEquals(401, res.status)
+        assertEquals(200, res.status)
         val out = JSONObject(String(res.body, Charsets.UTF_8))
         assertFalse(out.getBoolean("ok"))
-        assertEquals("auth", out.getString("reason"))
+        assertEquals(403, out.getInt("status"))
+        assertEquals("forbidden", out.optString("reason"))
+        assertFalse("泛泛请先登录不得判成 auth", out.optString("reason") == "auth")
+    }
+
+    /**
+     * 回归（2026-12-11 用户报告）：发评论被站点业务拒绝「请先登录之后再参与讨论」
+     * （403 + comment_error）时，带 token 也不得判 auth / 回 HTTP 401，否则前端
+     * noteAuthLost 静默登出 → 重登后文案不变 → 每次发评论必掉登录（死循环）。
+     */
+    @Test
+    fun commentSubmitBusinessLoginTextWithTokenIsNotAuth() {
+        val remote = FakeRemote()
+        val r = router(remote)
+        val sid = loginFor(r, remote)
+        remote.postCalls.clear()
+        remote.postHandler = { _, _, _ ->
+            403 to JSONObject()
+                .put("code", "comment_error")
+                .put("message", "请先登录之后再参与讨论")
+                .put("data", JSONObject().put("status", 403))
+        }
+        val res = r.handle(
+            req(
+                "POST", "/api/call",
+                body = """{"endpoint":"commentSubmit","comment_post_ID":131334,"comment":"test","comment_parent":0}""",
+                cookie = "tg_session=$sid",
+            ),
+        )
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertFalse(out.getBoolean("ok"))
+        val reason = out.optString("reason")
+        assertTrue("reason 必须是 param 或 forbidden，实际=$reason", reason == "param" || reason == "forbidden")
+        assertFalse("不得判为 auth", reason == "auth")
     }
 
     /** 对照：403 但文案没提登录（权限/参数问题）时，即使带了 token 也不得判成会话过期。 */
@@ -495,10 +534,11 @@ class RouterTest {
         assertEquals("forbidden", anonLogin.second.optString("reason"))
         assertEquals("操作没有成功，请稍后重试", anonLogin.second.optString("message"))
 
-        // 2) 有 token + 403「请先登录」→ auth，HTTP 401
+        // 2) 有 token + 403「请先登录」（未说过期）→ forbidden，HTTP 200，不登出
+        //    2026-12-11：泛泛「请先登录」不再视为会话过期，避免发评论被业务拒绝时掉登录
         val authedLogin = callOnce(403, loginText, withSession = true)
-        assertEquals(401, authedLogin.first)
-        assertEquals("auth", authedLogin.second.optString("reason"))
+        assertEquals(200, authedLogin.first)
+        assertEquals("forbidden", authedLogin.second.optString("reason"))
 
         // 3) 有 token + 403「登录已过期，请重新登录」→ auth，HTTP 401（本次补的关键场景）
         val authedExpired = callOnce(403, expiredText, withSession = true)
@@ -635,13 +675,14 @@ class RouterTest {
         remote.postCalls.clear()
         remote.postHandler = { _, _, _ -> 403 to JSONObject().put("message", "请先登录") }
         val res = r.handle(req("POST", "/api/call", body = """{"endpoint":"getUserInfo"}""", cookie = "tg_session=$sid"))
-        assertEquals(401, res.status)
+        // 2026-12-11：泛泛「请先登录」（无过期语义、无 code）带 token 也按业务失败 forbidden，
+        // 不再回 401 / 不再登出；站点原文被替换成中性文案。
+        assertEquals(200, res.status)
         val out = JSONObject(String(res.body, Charsets.UTF_8))
         assertFalse(out.getBoolean("ok"))
-        assertEquals(401, out.getInt("status"))
-        assertEquals("auth", out.getString("reason"))
-        assertEquals("请先登录", out.getString("message"))
-        assertFalse(out.has("data"))
+        assertEquals(403, out.getInt("status"))
+        assertEquals("forbidden", out.getString("reason"))
+        assertEquals("操作没有成功，请稍后重试", out.getString("message"))
     }
 
     @Test

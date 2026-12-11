@@ -1,11 +1,12 @@
 {
-  "version": "3.1.8",
-  "versionCode": 30108,
+  "version": "3.1.9",
+  "versionCode": 30109,
   "releasedAt": "2026-12-10",
   "size": 0,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
+    "3.1.9：修复发评论掉登录死循环（站点业务拒绝被误判为登录过期）",
     "3.1.8：修复灵异圈点头像打不开作者主页",
     "3.1.7：修复个人主页特殊勋章（黑客松）真机不显示、灵异圈圈子全量展示",
     "3.1.6：修复TTS云端/离线均不可用(旧配置污染+模型下载死循环)、补特殊勋章黑客松",
@@ -29,6 +30,6 @@
     "3.0.9 修复：转生码改从站点用户主页 /users/<slug> 真实解析，支持 user_nicename 推导主页与多级回退",
     "3.0.9 修复：文章作者头像/相关故事封面从详情页真实字段回填，懒加载图片先取 data-src 再降级"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.1.8.bin",
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.1.9.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json"
 }

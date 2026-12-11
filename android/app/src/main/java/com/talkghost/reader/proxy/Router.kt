@@ -1290,14 +1290,17 @@ class Router(
      * 对齐 server.py classify_site_error：审核文案优先于鉴权，再按 HTTP 状态归类。
      * 仅检查外层 message/error/code 及内层 data.message/data.error。
      *
-     * auth（会话过期）判定被**刻意收窄**（2026-12-10 真机反馈「点个赞就被踢下线」）：
-     *   - HTTP 401 → 一定是会话失效，判 auth；
-     *   - 站点 403 / 文案含「请先登录」→ **只有本次请求确实带了 token** 才判 auth。
-     *     匿名请求被站点要求登录属于正常业务失败，若判成 auth 会让前端 api.js 收到 401
-     *     后广播 tg:auth-lost → 静默登出，已登录用户平白被踢下线；
-     *   - code（user_error / circle_error / rest_forbidden）**不单独**作为 auth 依据：
-     *     站点在参数丢失、无权访问某条动态时也会用这些 code + 「请先登录」文案，
-     *     与真实过期无法区分，只能靠「有没有带 token」来判。
+     * auth（会话过期）判定被**刻意收窄**（2026-12-10「点个赞就被踢下线」，
+     * 2026-12-11「发评论就掉登录死循环」两次真机反馈后进一步收窄）：
+     *   - **真过期** = code 在 AUTH_CODES 或 message 命中 EXPIRED_PAT
+     *     （明确表达「已过期 / 请重新登录 / 登录失效」）。真过期带 token 仍判 auth，
+     *     让用户能正常被引导重登，这条绝不能修坏；
+     *   - **泛泛「请先登录 / 未登录 / 登录后」**（wantsLogin，只匹配 message）不等于过期：
+     *     站点对 commentSubmit 等业务写操作的**业务拒绝**回「请先登录之后再参与讨论」
+     *     （403 + comment_error），此前被当成 auth → 代理回 401 → 前端 noteAuthLost
+     *     静默登出；重登后文案不变 → 每次发评论必掉登录。现在一律判 forbidden，
+     *     匿名 / 带 token 都不回 401，绝不登出；
+     *   - code（user_error / circle_error / rest_forbidden）**不单独**作为 auth 依据。
      * @param status HTTP 状态码
      * @param res 解析后的响应体
      * @param hasToken 本次请求是否携带了登录令牌
@@ -1314,22 +1317,23 @@ class Router(
             }
         }
         val text = "$message $code"
-        // 文案型「要求登录 / 已过期」只看 message；code 里的 user_error 等不算（见上方说明）
-        // 只有登录失败状态码（401/403）或明确的失效 code 才把文案当会话过期。
-        // 站点成功的圈子列表可能带「登录后…」说明文字，曾让已登录用户拉
-        // getAllCircleData 被误判 auth → 代理回 401 → 发帖页红框。
-        val authish = code in AUTH_CODES ||
-            (status in setOf(401, 403) &&
-                (AUTH_PAT.containsMatchIn(message) || EXPIRED_PAT.containsMatchIn(message)))
+        // 2026-12-11 修正：把旧的 authish 拆成「真过期」与「泛泛要求登录」两类。
+        // 真过期（EXPIRED_PAT / AUTH_CODES）带 token 才判 auth；泛泛「请先登录」
+        // 只判 forbidden，绝不回 401——否则已登录用户发评论被站点业务拒绝时会被静默登出。
+        val expired = code in AUTH_CODES || EXPIRED_PAT.containsMatchIn(message)
+        val wantsLogin = AUTH_PAT.containsMatchIn(message)
         return when {
             MODERATED_PAT.containsMatchIn(text) -> "moderated"
             // comment_error / invitation_error 常带 403，实际是参数/频率问题；
-            // 但若文案明确要求（重新）登录，仍要走 auth 分支（token 过期就是这个 code）。
-            code == "comment_error" && !authish -> "param"
-            code == "invitation_error" && !authish && !MODERATED_PAT.containsMatchIn(text) -> "param"
-            status == 401 -> "auth"
-            // 文案明确要求登录/已过期：只有带了 token 才算会话过期；匿名请求属于业务失败（绝不登出）
-            authish -> if (hasToken) "auth" else "forbidden"
+            // 只有「真过期」才不走 param（token 过期就是这个 code，交给下面的 expired 分支）。
+            code == "comment_error" && !expired -> "param"
+            code == "invitation_error" && !expired && !MODERATED_PAT.containsMatchIn(text) -> "param"
+            // 真过期：带 token 照旧 auth（引导重登，不能修坏）；匿名按业务失败处理。
+            expired -> if (hasToken) "auth" else "forbidden"
+            // 泛泛「请先登录 / 登录后」但没说过期：业务拒绝，绝不回 401、绝不登出。
+            wantsLogin -> "forbidden"
+            // 裸 401 且无文案：兜底按会话失效处理；匿名请求仍不判 auth。
+            status == 401 -> if (hasToken) "auth" else "forbidden"
             // 403 但文案没提登录：权限/参数问题，不是会话过期，同样不得登出
             status == 403 -> "forbidden"
             status == 400 || status == 422 -> "param"
