@@ -157,7 +157,6 @@ jobs:
           target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           print("MiMo key injected (not printed)")
           PY
-          PY
 
       - name: Inject version into build.gradle
         run: |
