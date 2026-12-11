@@ -483,7 +483,7 @@ final class ArticleParser: HtmlListener {
                     author["author_url"] = href
                     if let r = href.range(of: "/author/") {
                         let rest = href[r.upperBound...]
-                        let key = rest.prefix(while: { $0.isLetterOrDigit || $0 == "_" || $0 == "-" })
+                        let key = rest.prefix(while: { ($0.isLetter || $0.isNumber) || $0 == "_" || $0 == "-" })
                         author["author_id"] = String(key)
                     }
                 }

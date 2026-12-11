@@ -27,7 +27,7 @@ enum Json {
         if !JSONSerialization.isValidJSONObject(obj) {
             return Data("{\"ok\":false,\"message\":\"serialization error\"}".utf8)
         }
-        return try? JSONSerialization.data(withJSONObject: obj) ?? Data()
+        return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }
 
     static func string(_ obj: Any) -> String { String(data: serialize(obj), encoding: .utf8) ?? "" }
@@ -45,7 +45,7 @@ enum Json {
         case let s as String: return s
         case let b as Bool: return b ? "true" : "false"
         case let n as NSNumber:
-            if n.isBoolean { return n.boolValue ? "true" : "false" }
+            if CFGetTypeID(n as CFTypeRef) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
             return n.stringValue
         default: return String(describing: v)
         }

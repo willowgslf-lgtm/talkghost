@@ -26,7 +26,7 @@ final class TalkGhostProxyServer {
     @discardableResult
     func start() -> UInt16 {
         if port != 0 { return port }
-        let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return 0 }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -197,42 +197,38 @@ final class TalkGhostProxyServer {
     // MARK: - 路由（对齐 server.py）
 
     private func route(_ req: Req) -> Resp {
-        do {
-            let sid = sessions.cookieSid(req.headers["cookie"])
-            if req.method == "GET" {
-                if req.path == "/api/status" { return handleStatus(sid) }
-                // TTS 为后迭代功能：MVP 用 stub 明确回报不可用，避免启动并行探测落 404。
-                // 返回 200 + ok:false，前端 ttsStatus() 判定为 engine 降级，不视为传输错误。
-                if req.path == "/api/tts/status" {
-                    return json(["ok": false, "engine": "none", "reason": "unsupported"], 200)
-                }
-                if req.path == "/api/sync" { return handleSync(req.query) }
-                if req.path.range(of: "^/api/article/(\\d+)$", options: .regularExpression) != nil {
-                    let id = String(req.path.dropFirst("/api/article/".count))
-                    return handleArticle(id)
-                }
-                if req.path.range(of: "^/api/author/([\\w-]+)$", options: .regularExpression) != nil {
-                    let key = String(req.path.dropFirst("/api/author/".count))
-                    return handleAuthor(key)
-                }
-                if req.path.hasPrefix("/api/") {
-                    return json(["ok": false, "message": "不支持的 GET 接口"], 404)
-                }
-                return serveStatic(req.path)
+        let sid = sessions.cookieSid(req.headers["cookie"])
+        if req.method == "GET" {
+            if req.path == "/api/status" { return handleStatus(sid) }
+            // TTS 为后迭代功能：MVP 用 stub 明确回报不可用，避免启动并行探测落 404。
+            // 返回 200 + ok:false，前端 ttsStatus() 判定为 engine 降级，不视为传输错误。
+            if req.path == "/api/tts/status" {
+                return json(["ok": false, "engine": "none", "reason": "unsupported"], 200)
             }
-            if req.method == "POST" {
-                switch req.path {
-                case "/api/login": return handleLogin(req)
-                case "/api/avatar": return handleAvatar(sid)
-                case "/api/logout": return handleLogout(sid)
-                case "/api/call": return handleCall(req, sid)
-                default: return json(["ok": false, "message": "不支持的接口"], 404)
-                }
+            if req.path == "/api/sync" { return handleSync(req.query) }
+            if req.path.range(of: "^/api/article/(\\d+)$", options: .regularExpression) != nil {
+                let id = String(req.path.dropFirst("/api/article/".count))
+                return handleArticle(id)
             }
-            return json(["ok": false, "message": "不支持的请求方法"], 501)
-        } catch {
-            return json(["ok": false, "message": "local proxy error: \(error.localizedDescription)"], 500)
+            if req.path.range(of: "^/api/author/([\\w-]+)$", options: .regularExpression) != nil {
+                let key = String(req.path.dropFirst("/api/author/".count))
+                return handleAuthor(key)
+            }
+            if req.path.hasPrefix("/api/") {
+                return json(["ok": false, "message": "不支持的 GET 接口"], 404)
+            }
+            return serveStatic(req.path)
         }
+        if req.method == "POST" {
+            switch req.path {
+            case "/api/login": return handleLogin(req)
+            case "/api/avatar": return handleAvatar(sid)
+            case "/api/logout": return handleLogout(sid)
+            case "/api/call": return handleCall(req, sid)
+            default: return json(["ok": false, "message": "不支持的接口"], 404)
+            }
+        }
+        return json(["ok": false, "message": "不支持的请求方法"], 501)
     }
 
     // MARK: helpers
@@ -412,7 +408,8 @@ final class TalkGhostProxyServer {
             posts = ListPageParser().parse(html)
         }
         let capped = Array(posts.prefix(50))
-        return json(["ok": true, "author": author ?? NSNull(), "posts": capped], 200)
+        let authorValue: Any = author ?? NSNull()
+        return json(["ok": true, "author": authorValue, "posts": capped], 200)
     }
 
     // MARK: POST 路由
@@ -493,7 +490,7 @@ final class TalkGhostProxyServer {
         if let b = anonVal as? Bool { forceAnonymous = b }
         else if let n = anonVal as? NSNumber { forceAnonymous = n.boolValue }
         else { forceAnonymous = false }
-        let valid = !endpoint.isEmpty && endpoint.allSatisfy { $0.isLetterOrDigit || $0 == "_" || $0 == "/" || $0 == "-" }
+        let valid = !endpoint.isEmpty && endpoint.allSatisfy { ($0.isLetter || $0.isNumber) || $0 == "_" || $0 == "/" || $0 == "-" }
         if !valid { return errorJson("接口名不合法", 400) }
         let entry = sessions.get(sid)
         // 与 server.py / Android Router.kt 一致：匿名或只读接口允许无会话；其余必须已登录。
