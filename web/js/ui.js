@@ -57,13 +57,18 @@
    * 缺图时不渲染 img，直接给「首字」占位，绝不出现破图图标或渐变。
    * @param {Object} item 文章对象
    * @param {string} sizeCls tg-cover--f | --r | --c | --d | --mini
+   * @param {{eager?:boolean}} [opts] eager=true 时用 loading="eager"，供在
+   *   display:none 容器中一次性插入的场景（书库）使用：真机 WebView 不会在容器
+   *   转可见后重新计算 lazy 图，封面会永久空白。缺图仍走首字占位降级。
    */
-  function cover(item, sizeCls) {
+  function cover(item, sizeCls, opts) {
     const article = item || {};
+    const o = opts || {};
     const src = article.image ? String(article.image) : '';
     const ch = U.firstChar(article.title);
+    const loading = o.eager ? 'eager' : 'lazy';
     const inner = src
-      ? '<img class="tg-cover__img" src="' + esc(src) + '" alt="" loading="lazy" decoding="async" data-ph="' + esc(ch) + '">'
+      ? '<img class="tg-cover__img" src="' + esc(src) + '" alt="" loading="' + loading + '" decoding="async" data-ph="' + esc(ch) + '">'
       : '<span class="tg-cover__ph">' + esc(ch) + '</span>';
     return '<span class="tg-cover ' + (sizeCls || '') + '">' + inner + '</span>';
   }
@@ -167,7 +172,8 @@
   /**
    * C 紧凑行 h=64：标题 2 行 + meta + 右封面 48×64。
    * @param {Object} item
-   * @param {{kw?:string}} [opts] kw 存在时标题/摘要做关键词高亮
+   * @param {{kw?:string, eager?:boolean}} [opts] kw 存在时标题/摘要做关键词高亮；
+   *   eager=true 时封面用加载即取（书库在隐藏容器里一次性插入，lazy 在真机不回填）
    */
   function rowC(item, opts) {
     const o = opts || {};
@@ -177,7 +183,7 @@
         '<span class="tg-row__title">' + title + '</span>' +
         '<span class="tg-row__meta">' + metaFull(item) + '</span>' +
       '</span>' +
-      cover(item, 'tg-cover--c') +
+      cover(item, 'tg-cover--c', { eager: o.eager }) +
       '</button>';
   }
 

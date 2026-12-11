@@ -13,6 +13,130 @@
   const ui = TG.ui;
 
   /* ==========================================================================
+   * 作者身份（昵称 / 认证 / 称号 / 等级）
+   *
+   * 本地 articles.js 只有 author（昵称）/ author_id（slug），没有认证与称号字段。
+   * 站点 b2/v1/getUserPublicData(user_id=<WP 数字 id>) 匿名可读，返回真实字段：
+   *   name / user_title / verify / lv.lv.{name,lv}；作者页 HTML 的
+   *   authorBadges（个人认证等）/ authorTags（站长、女神等 tag）由代理一并解析。
+   * 代理路由 /api/author/<key> 在 server.py 与 Router.kt 两侧同时返回 identity，
+   * 因此桌面 / WebView 行为一致；拿不到数据时只显示本地索引已有的内容，不造假。
+   * ========================================================================== */
+
+  /** 同一 key 在一次会话内只联网拉一次；无网络时保留本地索引展示。 */
+  const authorIdentityCache = new Map();
+  let authorFetchSeq = 0;
+
+  /**
+   * 认证文案：站点 authorBadges.name（「个人认证」等）优先；
+   * 官方认证名里不一定带「认证」二字（如「中国灵异网官方账号」），
+   * 此时用 verify=1 渲染「已认证」，称号另由 user_title 展示，不编造文案。
+   * @param {Object} identity
+   * @returns {*}
+   */
+  function verifyLabel(identity) {
+    const named = String(identity.badgeName || '');
+    const verified = identity.verify === true || identity.verify === 1 || identity.verify === '1';
+    if (verified && named && /认证|实名/i.test(named)) return named;
+    if (verified) return '已认证';
+    return named || identity.verify;
+  }
+
+  /**
+   * 站点身份资料 → profile.js 的资料结构（复用 tg-badge--* 样式，不自创样式）。
+   * getUserPublicData 的 lv 是 {lv:{name,lv:'lvN'}}，profile.js readLv 只认数字，
+   * 这里把 'lvN' 归一化成 {level:N,name}，避免渲染出 lvNaN。
+   * @param {Object} identity /api/author/<key> 的 identity 字段
+   * @returns {{user_title:string, verify:*, b2zy_badges:Array, lv:*}|null}
+   */
+  function identityProfile(identity) {
+    if (!identity || typeof identity !== 'object') return null;
+    let lvRaw = identity.lv;
+    // 桌面代理下发 {lv:{name,lv:'lvN'}}；旧版原生代理可能只下发内层 {name,lv:'lvN'}，
+    // 甚至直接是 'lvN'。三者都归一化成 {level:N,name}，杜绝渲染出 lvNaN。
+    if (lvRaw && typeof lvRaw === 'object' && lvRaw.lv && typeof lvRaw.lv === 'object') {
+      lvRaw = lvRaw.lv;
+    }
+    if (lvRaw && typeof lvRaw === 'object') {
+      if (typeof lvRaw.lv === 'string' || typeof lvRaw.lv === 'number') {
+        const m = /^lv(\d+)$/i.exec(String(lvRaw.lv).trim());
+        lvRaw = m ? { level: Number(m[1]), name: String(lvRaw.name || '') } : null;
+      } else if (lvRaw.level !== undefined) {
+        lvRaw = { level: Number(lvRaw.level), name: String(lvRaw.name || '') };
+      } else {
+        lvRaw = null;
+      }
+    } else if (typeof lvRaw === 'string' || typeof lvRaw === 'number') {
+      const m = /^lv(\d+)$/i.exec(String(lvRaw).trim());
+      lvRaw = m ? { level: Number(m[1]), name: '' } : null;
+    }
+    if (lvRaw && (!Number.isFinite(Number(lvRaw.level)) || Number(lvRaw.level) < 0)) lvRaw = null;
+    const tags = Array.isArray(identity.tags) ? identity.tags : [];
+    const p = {
+      user_title: String(identity.user_title || ''),
+      verify: verifyLabel(identity),
+      b2zy_badges: tags.map(function (tag) {
+        if (typeof tag === 'string') return tag;
+        return (tag && (tag.name || tag.title)) ? String(tag.name || tag.title) : '';
+      }).filter(Boolean),
+      lv: lvRaw || null
+    };
+    const hasBadge = !!(p.lv && p.lv.level !== null && p.lv.level !== undefined) ||
+      !!p.verify || !!p.user_title || p.b2zy_badges.length > 0;
+    return hasBadge ? p : null;
+  }
+
+  /**
+   * 把联网拿到的身份资料补进已打开的作者页（仅更新头部，不动文章列表）。
+   * @param {HTMLElement} el 作者层节点
+   * @param {string} key 作者 slug
+   * @param {Object} identity 站点身份资料
+   */
+  function applyAuthorIdentity(el, key, identity) {
+    if (!el || el.dataset.authorKey !== key || !identity || typeof identity !== 'object') return;
+    if (TG.profile && typeof TG.profile.ensureBadgeStyle === 'function') {
+      TG.profile.ensureBadgeStyle();
+    }
+    const p = identityProfile(identity);
+    if (p && TG.profile && typeof TG.profile.badgesHTML === 'function') {
+      const box = el.querySelector('[data-ref="authorBadges"]');
+      if (box) box.innerHTML = TG.profile.badgesHTML(p);
+    }
+    const name = String(identity.name || '').trim();
+    if (!name) return;
+    const nameEl = el.querySelector('[data-ref="authorName"]');
+    if (nameEl) nameEl.textContent = name;
+    const subEl = el.querySelector('[data-ref="authorSub"]');
+    if (subEl && subEl.dataset.count) {
+      subEl.textContent = name + ' · 共 ' + subEl.dataset.count + ' 篇';
+    }
+  }
+
+  /**
+   * 异步补齐作者身份；离线 / 代理不支持时静默降级，不影响本地索引展示。
+   * @param {string} key 作者 slug
+   * @param {HTMLElement} el 作者层节点
+   */
+  function fetchAuthorIdentity(key, el) {
+    if (!key || !el || !TG.api || typeof TG.api.get !== 'function') return;
+    if (authorIdentityCache.has(key)) {
+      applyAuthorIdentity(el, key, authorIdentityCache.get(key));
+      return;
+    }
+    const seq = ++authorFetchSeq;
+    TG.api.get('/api/author/' + encodeURIComponent(key), { timeout: 12000 })
+      .then(function (env) {
+        if (seq !== authorFetchSeq || !env || !env.ok || !env.data) return;
+        const identity = (env.data && env.data.identity) ? env.data.identity : null;
+        authorIdentityCache.set(key, identity);
+        applyAuthorIdentity(el, key, identity);
+      })
+      .catch(function () {
+        // 离线或代理不支持新增字段：保留本地索引的昵称与文章数
+      });
+  }
+
+  /* ==========================================================================
    * 搜索（层 60）
    * ========================================================================== */
 
@@ -120,6 +244,11 @@
     const el = ui.layer('author');
     if (!el) return;
     const author = TG.data.authorOf(key);
+    // 标记当前层的作者，避免异步身份回包落到后来打开的其他作者页上
+    el.dataset.authorKey = String(key || '');
+    if (TG.profile && typeof TG.profile.ensureBadgeStyle === 'function') {
+      TG.profile.ensureBadgeStyle();
+    }
     const bar = '<div class="tg-bar">' +
       '<button class="tg-iconbtn" type="button" aria-label="返回" data-action="close" data-layer="author">' + icon('i-back') + '</button>' +
       '<div class="tg-bar__title">作者主页</div>' +
@@ -139,13 +268,19 @@
         ? '<div class="tg-authorbio is-clamp" data-ref="bio">' + esc(author.bio) + '</div>' +
           '<button class="tg-authorbio__more" type="button" data-action="bio-more">展开</button>'
         : '';
+      // 昵称取 authorOf().name（articles[].author，真实显示名），不再展示 uid/slug。
+      // 认证 / 称号 / 等级由 /api/author/<key> 异步补齐，字段缺失时不渲染空壳。
+      const displayName = String(author.name || author.key);
       el.innerHTML = bar +
         '<div class="tg-layer__body">' +
           '<div class="tg-authorhead">' +
-            ui.avatar(author.name, author.avatar, 'tg-avatar--72') +
+            ui.avatar(displayName, author.avatar, 'tg-avatar--72') +
             '<div class="tg-authorhead__main">' +
-              '<div class="tg-authorhead__name">' + esc(author.name) + '</div>' +
-              '<div class="tg-authorhead__sub">' + esc(author.key) + ' · 共 ' + author.posts.length + ' 篇</div>' +
+              '<div class="tg-authorhead__name" data-ref="authorName">' + esc(displayName) + '</div>' +
+              '<div class="tg-account__badges" data-ref="authorBadges"></div>' +
+              '<div class="tg-authorhead__sub" data-ref="authorSub" data-count="' + author.posts.length + '">' +
+                esc(displayName) + ' · 共 ' + author.posts.length + ' 篇' +
+              '</div>' +
             '</div>' +
           '</div>' +
           bio +
@@ -158,6 +293,7 @@
         '</div>';
     }
     ui.stack.push('author');
+    fetchAuthorIdentity(String(key || ''), el);
   }
 
   /* ==========================================================================

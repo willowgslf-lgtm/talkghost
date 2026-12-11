@@ -550,6 +550,7 @@ class Router(
 
     private fun handleAuthor(key: String): Response {
         var author = SiteSync.fetchAuthorRest(remote, key)
+        var pageHtml = ""
         val posts = mutableListOf<JSONObject>()
         if (author != null) {
             // WP REST 拉作者文章（author 含 wp_id 时；当前 server.py 生效版不带 wp_id，此分支保留结构等价）
@@ -594,6 +595,7 @@ class Router(
             if (st != 200 || html.isEmpty()) {
                 return Response.errorJson("未找到该作者", 404)
             }
+            pageHtml = html
             var name = ""
             val mTitle = OG_TITLE_RE.find(html)
             if (mTitle != null) {
@@ -616,12 +618,101 @@ class Router(
             author.put("author_bio", bio)
             author.put("wp_id", "")
         }
+        // 作者身份：B2 slug 不是 WP 数字 id，getUserPublicData 必须传数字 id；
+        // 数字 id 与 authorBadges / authorTags 都在同一份作者页 HTML 里。
+        var identityWpId = author?.optString("wp_id") ?: ""
+        if (identityWpId.isEmpty() && key.all { it.isDigit() }) identityWpId = key
+        if (pageHtml.isEmpty()) {
+            val (hst, h) = remote.httpGet(SiteConfig.SITE + "/users/" + urlEncodeComponent(key))
+            if (hst == 200 && h.isNotEmpty()) pageHtml = h
+        }
+        if (identityWpId.isEmpty() && pageHtml.isNotEmpty()) {
+            identityWpId = AUTHOR_WP_ID_RE.find(pageHtml)?.groupValues?.get(1) ?: ""
+        }
+        val identity = authorIdentity(remote, identityWpId, pageHtml)
         val capped = if (posts.size > 50) posts.subList(0, 50) else posts
         return Response.json(obj {
             put("ok", true)
             put("author", author)
             put("posts", JSONArray(capped))
+            put("identity", identity)
         })
+    }
+
+    /**
+     * 作者身份资料，契约与 server.py._author_identity 一致：
+     * REST 权威字段优先，HTML 补认证名 / tag / 降级昵称与等级；缺失一律留空。
+     */
+    private fun authorIdentity(remote: RemoteFetcher, wpId: String, html: String): JSONObject {
+        val out = obj {
+            put("name", "")
+            put("user_title", "")
+            put("verify", JSONObject.NULL)
+            put("lv", JSONObject.NULL)
+            put("badgeName", "")
+            put("tags", JSONArray())
+            put("desc", "")
+        }
+        if (wpId.isNotEmpty()) {
+            val (status, data) = remote.requestRemote(
+                "b2/v1/getUserPublicData",
+                linkedMapOf("user_id" to wpId),
+                null,
+            )
+            if (status == 200 && data is JSONObject) {
+                val name = data.optString("name")
+                if (name.isNotEmpty()) out.put("name", name)
+                val title = data.opt("user_title")
+                if (title is String && title.isNotEmpty()) out.put("user_title", title)
+                val verify = data.opt("verify")
+                if (verify != null) out.put("verify", verify)
+                // 与 server.py._author_identity 保持同一形状：下发完整 lv 对象
+                // {vip:{...}, lv:{name,lv:'lvN'}}；前端 identityProfile 再取内层。
+                // 早期版本只下发内层，前端会把字符串 'lvN' 当等级对象，渲染出 lvNaN。
+                val lv = data.opt("lv")
+                if (lv != null) out.put("lv", lv)
+                val desc = data.optString("desc")
+                if (desc.isNotEmpty()) out.put("desc", desc)
+            }
+        }
+        if (html.isEmpty()) return out
+        val badgeMarker = "\"authorBadges\""
+        val bi = html.indexOf(badgeMarker)
+        if (bi >= 0) {
+            val colon = html.indexOf(':', bi + badgeMarker.length)
+            if (colon >= 0) {
+                val end = html.indexOf("\"authorTags\"", colon + 1)
+                val segment = html.substring(colon + 1, if (end > colon) end else minOf(colon + 2000, html.length))
+                val name = AUTHOR_JSON_NAME_RE.find(segment)?.groupValues?.get(1) ?: ""
+                if (name.isNotEmpty()) out.put("badgeName", name)
+            }
+        }
+        val tagMarker = "\"authorTags\""
+        val ti = html.indexOf(tagMarker)
+        if (ti >= 0) {
+            val colon = html.indexOf(':', ti + tagMarker.length)
+            if (colon >= 0) {
+                val end = html.indexOf("\"badgeText\"", colon + 1)
+                val segment = html.substring(colon + 1, if (end > colon) end else minOf(colon + 2000, html.length))
+                val tags = AUTHOR_JSON_NAME_RE.findAll(segment).map { it.groupValues[1] }.toList()
+                if (tags.isNotEmpty()) out.put("tags", JSONArray(tags))
+            }
+        }
+        if (out.optString("name").isEmpty()) {
+            val name = AUTHOR_DISPLAY_RE.find(html)?.groupValues?.get(1)?.trim() ?: ""
+            if (name.isNotEmpty()) out.put("name", name)
+        }
+        if (out.isNull("lv")) {
+            val m = AUTHOR_LV_RE.find(html)
+            if (m != null) {
+                val inner = obj {
+                    put("lv", "lv" + m.groupValues[1])
+                    put("name", AUTHOR_LV_NAME_RE.find(html)?.groupValues?.get(1)?.trim() ?: "")
+                }
+                out.put("lv", obj { put("lv", inner) })
+            }
+        }
+        return out
     }
 
     // ---------- POST routes ----------
@@ -1085,8 +1176,12 @@ class Router(
         }
         val text = "$message $code"
         // 文案型「要求登录 / 已过期」只看 message；code 里的 user_error 等不算（见上方说明）
-        val authish = AUTH_PAT.containsMatchIn(message) || EXPIRED_PAT.containsMatchIn(message) ||
-            code in AUTH_CODES
+        // 只有登录失败状态码（401/403）或明确的失效 code 才把文案当会话过期。
+        // 站点成功的圈子列表可能带「登录后…」说明文字，曾让已登录用户拉
+        // getAllCircleData 被误判 auth → 代理回 401 → 发帖页红框。
+        val authish = code in AUTH_CODES ||
+            (status in setOf(401, 403) &&
+                (AUTH_PAT.containsMatchIn(message) || EXPIRED_PAT.containsMatchIn(message)))
         return when {
             MODERATED_PAT.containsMatchIn(text) -> "moderated"
             // comment_error / invitation_error 常带 403，实际是参数/频率问题；
@@ -1652,6 +1747,12 @@ class Router(
         // B2 用户页静态信息（对齐 server.py 回退解析）
         private val OG_TITLE_RE = Regex("""<meta property="og:title" content="([^"]+)"""")
         private val USER_BIO_RE = Regex("""<p class="user-bio"[^>]*>([\s\S]{0,2000}?)</p>""")
+        // 作者身份：数字 WP id（getUserPublicData 只认它）、昵称、等级、认证名与 tag
+        private val AUTHOR_WP_ID_RE = Regex("\"authorId\"\\s*:\\s*\"(\\d+)\"")
+        private val AUTHOR_DISPLAY_RE = Regex("id=\"userDisplayName\"[^>]*>([^<]+)</span>")
+        private val AUTHOR_LV_RE = Regex("class=\"lv-icon user-lv b2-lv(\\d+)\"")
+        private val AUTHOR_LV_NAME_RE = Regex("class=\"tg-lv-title-chip\"[^>]*>([^<]+)</span>")
+        private val AUTHOR_JSON_NAME_RE = Regex("\"name\"\\s*:\\s*\"([^\"]+)\"")
 
         /**
          * 未登录也可读取的站点接口（对齐 server.py ANON_ENDPOINTS 与 js/api.js READ_ONLY_ENDPOINTS）。

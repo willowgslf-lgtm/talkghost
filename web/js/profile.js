@@ -899,23 +899,28 @@
     if (!el) return;
     const r = TG.diag.buildReport();
     const preview = JSON.stringify(r, null, 2).slice(0, 4000);
+    /* 诊断日志页专属容器 .tg-diag-sheet：白底黑字样式全部限定在此作用域，
+       不再复用通用 .tg-sheet 的暗色 token；不改动共享的 #layer-sheet 层，
+       因此字号面板 / 关于 / 清空收藏等其它 sheet 仍保持原有主题。 */
     el.innerHTML =
-      '<div class="tg-layer__head">' +
-        '<button class="tg-layer__close" data-action="close" data-layer="sheet" type="button">' + icon('i-close') + '</button>' +
-        '<h2 class="tg-layer__title">诊断日志</h2>' +
-      '</div>' +
-      '<div class="tg-layer__body">' +
-        '<div class="tg-row tg-row--t"><span>traceId</span><span>' + esc(r.traceId) + '</span></div>' +
-        '<div class="tg-row tg-row--t"><span>错误 / 接口 / 动作</span><span>' +
-          r.errors.length + ' / ' + r.http.length + ' / ' + r.actions.length + '</span></div>' +
-        '<div class="tg-row tg-row--t"><span>构建标记</span><span>' + esc(r.build.assetBuild) + '</span></div>' +
-        '<div class="tg-row tg-row--t"><span>待上报</span><span>' + TG.diag.pending() + ' 份</span></div>' +
-        '<pre class="tg-diag-preview" style="white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.5;padding:12px;margin:8px 0;background:var(--surface-2);border-radius:8px;max-height:220px;overflow:auto">' + esc(preview) + '</pre>' +
-        '<div style="display:flex;gap:8px;padding:0 16px 16px">' +
-          '<button class="tg-btn tg-btn--primary" data-action="diag-upload" type="button" style="flex:1">一键上报</button>' +
-          '<button class="tg-btn" data-action="diag-retry" type="button" style="flex:1">重试待上报</button>' +
+      '<div class="tg-diag-sheet" role="document">' +
+        '<div class="tg-layer__head tg-diag-sheet__head">' +
+          '<button class="tg-layer__close tg-diag-sheet__close" data-action="close" data-layer="sheet" type="button" aria-label="关闭诊断日志">' + icon('i-close') + '</button>' +
+          '<h2 class="tg-layer__title tg-diag-sheet__title">诊断日志</h2>' +
         '</div>' +
-        '<div class="tg-row tg-row--t"><span>上报回执</span><span data-el="diag-receipt">—</span></div>' +
+        '<div class="tg-layer__body tg-diag-sheet__body">' +
+          '<div class="tg-row tg-row--t"><span>traceId</span><span>' + esc(r.traceId) + '</span></div>' +
+          '<div class="tg-row tg-row--t"><span>错误 / 接口 / 动作</span><span>' +
+            r.errors.length + ' / ' + r.http.length + ' / ' + r.actions.length + '</span></div>' +
+          '<div class="tg-row tg-row--t"><span>构建标记</span><span>' + esc(r.build.assetBuild) + '</span></div>' +
+          '<div class="tg-row tg-row--t"><span>待上报</span><span>' + TG.diag.pending() + ' 份</span></div>' +
+          '<pre class="tg-diag-preview tg-diag-sheet__preview">' + esc(preview) + '</pre>' +
+          '<div class="tg-diag-sheet__actions">' +
+            '<button class="tg-btn tg-btn--primary tg-diag-sheet__btn--primary" data-action="diag-upload" type="button">一键上报</button>' +
+            '<button class="tg-btn tg-diag-sheet__btn--ghost" data-action="diag-retry" type="button">重试待上报</button>' +
+          '</div>' +
+          '<div class="tg-row tg-row--t"><span>上报回执</span><span data-el="diag-receipt">—</span></div>' +
+        '</div>' +
       '</div>';
     ui.stack.push('sheet');
   });
@@ -969,6 +974,9 @@
   TG.profile = {
     mount: mount,
     update: update,
-    refresh: fetchProfile
+    refresh: fetchProfile,
+    /* 作者页复用同一套徽章样式与渲染逻辑，避免两处各写一份。 */
+    ensureBadgeStyle: injectCoverStyle,
+    badgesHTML: badgesHTML
   };
 })(window.TG = window.TG || {});

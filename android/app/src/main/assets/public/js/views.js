@@ -320,7 +320,10 @@
         '<span class="tg-month__count">' + month.items.length + ' 篇</span>' +
         '</div>' +
         '<div class="tg-list">' + month.items.map(function (item) {
-          return ui.row.c(item);
+          // 书库整屏在 display:none 时一次性 innerHTML 插入（mount() 先 render 后 activate）。
+          // 真机 WebView 不会在容器转可见后重新计算 loading="lazy"，封面会永久空白
+          // （发现页在可见容器里逐批追加所以正常）。书库封面改 eager，与发现页同源同口径。
+          return ui.row.c(item, { eager: true });
         }).join('') + '</div>';
     }).join('');
 

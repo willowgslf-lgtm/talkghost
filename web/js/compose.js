@@ -52,33 +52,96 @@
     saveDraft();
   }
 
-  /** 站点 list 结构：{tags:[], list:[{tag_name, list:[circle...]}]}；代理可能已上抽一层。 */
-  function flatten(payload) {
-    const rows = Array.isArray(payload)
-      ? payload
-      : ((payload && (payload.list || payload.data || payload.circles)) || []);
-    const out = [];
-    rows.forEach(function (group) {
-      if (!group) return;
-      if (Array.isArray(group.list)) {
-        group.list.forEach(function (c) { out.push(c); });
-      } else if (group.id || group.name) {
-        out.push(group);
+  /**
+   * 摊平站点圈子名单。匿名实测是 {tags,list:[{tag_name,list:[circle]}]}，
+   * 登录态可能多包一层 {code,message,data:{...}}（两层 data 时旧实现直接
+   * rows.forEach 抛错 → catch → 红框）。本实现按深度递归找 list/data/circles，
+   * 只把真正带 id/name 的条目当圈子，嵌套分组继续下钻。
+   * @param {*} payload
+   * @param {number} [depth]
+   * @returns {Array<Object>}
+   */
+  function flatten(payload, depth) {
+    const level = Number(depth) || 0;
+    if (level > 5 || !payload || typeof payload !== 'object') return [];
+    if (Array.isArray(payload)) {
+      const out = [];
+      for (let i = 0; i < payload.length; i += 1) {
+        const group = payload[i];
+        if (!group || typeof group !== 'object') continue;
+        if (Array.isArray(group.list) || Array.isArray(group.data) || Array.isArray(group.circles)) {
+          const inner = flatten(group, level + 1);
+          for (let j = 0; j < inner.length; j += 1) out.push(inner[j]);
+        } else if (group.id || group.circle_id || group.name || group.title) {
+          out.push(group);
+        }
       }
-    });
-    return out;
+      return out;
+    }
+    const preferred = payload.list || payload.data || payload.circles || payload.rows;
+    if (!preferred) return [];
+    return flatten(preferred, level + 1);
   }
 
-  function appliedJoinedIds(payload) {
+  /**
+   * 从「已加入圈子」接口抽出 id。该接口本身就是成员资格集合，
+   * 所以只要来自它的 id 都算已加入，不要求条目带 in_circle 标记。
+   * @param {*} payload
+   * @param {boolean} [assumeJoined] true=整棵结构都按已加入集合解释
+   * @returns {number[]}
+   */
+  function appliedJoinedIds(payload, assumeJoined) {
     const ids = [];
-    // getCurrentUserCircleData 的 circles 就是「已加入」集合，条目本身可能只带 id，
-    // 不能再要求它带 in_circle:true（站点返回里通常没有这个字段）。
-    const direct = payload && Array.isArray(payload.circles) ? payload.circles : null;
-    (direct || flatten(payload)).forEach(function (c) {
-      const id = Number(c && (c.id || c.circle_id)) || 0;
-      if (id <= 0) return;
-      if (direct || c.in_circle === true || c.joined === true || c.is_joined === true) ids.push(id);
-    });
+    function addId(value) {
+      const id = Number(value && typeof value === 'object'
+        ? (value.id || value.circle_id || value.circleId)
+        : value) || 0;
+      if (id > 0 && ids.indexOf(id) < 0) ids.push(id);
+    }
+    /** 站点带 circle_id 时 circles 是 {"219":{...}} 字典；匿名无参时是数组。 */
+    function visit(item, depth, joined) {
+      if (!item || typeof item !== 'object') {
+        if (joined) addId(item);
+        return;
+      }
+      const explicitTrue = item.in_circle === true || item.joined === true || item.is_joined === true;
+      const explicitFalse = item.in_circle === false || item.joined === false || item.is_joined === false;
+      if (explicitTrue || (joined && !explicitFalse && (item.id || item.circle_id || item.circleId))) {
+        addId(item);
+      } else if (!explicitFalse) {
+        walk(item, depth + 1, joined);
+      }
+    }
+    function walk(value, depth, joined) {
+      if (!value || depth > 5) return;
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i += 1) visit(value[i], depth, joined);
+        return;
+      }
+      if (typeof value !== 'object') return;
+      if (value.circles && typeof value.circles === 'object') {
+        // 字典按 value 遍历；数组按元素遍历，两者都可能是站点的真实形状。
+        const rows = Array.isArray(value.circles)
+          ? value.circles
+          : Object.keys(value.circles).map(function (k) { return value.circles[k]; });
+        for (let i = 0; i < rows.length; i += 1) visit(rows[i], depth + 1, joined || true);
+        return;
+      }
+      if (Array.isArray(value.list) || Array.isArray(value.data)) {
+        walk(value.list || value.data, depth + 1, joined);
+        return;
+      }
+      if (value.data && typeof value.data === 'object') {
+        walk(value.data, depth + 1, joined);
+        return;
+      }
+      // 直接就是「id → 圈子」字典（某些登录态返回不套 circles 键）
+      const keys = Object.keys(value);
+      if (keys.length && keys.every(function (k) { return /^\d+$/.test(k); })) {
+        for (let i = 0; i < keys.length; i += 1) visit(value[keys[i]], depth + 1, joined);
+      }
+    }
+    walk(payload, 0, !!assumeJoined);
     return ids;
   }
 
@@ -170,17 +233,19 @@
   }
 
   /**
-   * 公开只读圈子接口：站点对无效 Bearer 也回 403（实测 jwt_auth_invalid_token），
-   * 而匿名 POST 稳定 200。登录态过期但本地会话还在时，先原样请求，失败再匿名重试，
-   * 避免发帖页直接落成「圈子列表加载失败」红框。
+   * 公开只读圈子接口：站点对无效 Bearer 回 403（实测 jwt_auth_invalid_token），
+   * 本地代理也可能把「带 token 但业务失败」归一成 status 200 + reason=forbidden。
+   * 这两种失败都不该让发帖页落成红框 —— 两个接口匿名 POST 实测稳定 200，
+   * 所以任何一次失败都再匿名请求一次，拿站点真源回来。
    * @param {string} endpoint
    * @param {Object} params
    */
-  function readCircleEndpoint(endpoint, params) {
+  function readCircleEndpoint(endpoint, params, usable) {
     return TG.api.call(endpoint, params).then(function (res) {
-      if (res && res.ok) return res;
-      const authish = !!res && (res.status === 401 || res.status === 403 || res.reason === 'auth');
-      return authish ? TG.api.call(endpoint, params, { anonymous: true }) : res;
+      // ok:true 但业务体为空（站点把失败写在 data.status 里、代理仍判成功）
+      // 同样要匿名重取，否则真机就是「有登录态却红框」。
+      if (res && res.ok && (!usable || usable(res.data))) return res;
+      return TG.api.call(endpoint, params, { anonymous: true });
     });
   }
 
@@ -198,14 +263,20 @@
     circlesError = false;
     renderChips();
     return Promise.all([
-      readCircleEndpoint('getAllCircleData', { paged: 1 }),
-      readCircleEndpoint('getCurrentUserCircleData', {})
+      readCircleEndpoint('getAllCircleData', { paged: 1 }, function (data) {
+        return flatten(data).length > 0;
+      }),
+      readCircleEndpoint('getCurrentUserCircleData', {}, function (data) {
+        return appliedJoinedIds(data, true).length > 0;
+      })
     ]).then(function (results) {
       loading = false;
       const allRes = results[0];
       const meRes = results[1];
-      const joinedIds = appliedJoinedIds(meRes && meRes.ok ? meRes.data : null);
-      const raw = flatten(allRes && allRes.ok ? allRes.data : null);
+      // 即使信封被代理判成失败，只要 data 里还有业务体就用它——
+      // 「status 200 + reason=forbidden + 完整 data」在已登录真实场景下出现过。
+      const joinedIds = appliedJoinedIds(meRes && meRes.data ? meRes.data : null, true);
+      const raw = flatten(allRes && allRes.data ? allRes.data : null);
       circles = raw.map(function (c) {
         const id = Number(c && (c.id || c.circle_id)) || 0;
         return {

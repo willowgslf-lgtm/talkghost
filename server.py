@@ -453,7 +453,12 @@ def classify_site_error(status: int, payload: object, has_token: bool = True) ->
         if isinstance(inner, dict):
             msg = msg or str(inner.get("message") or inner.get("error") or "")
     text = msg + " " + code
-    authish = bool(_AUTH_PAT.search(msg) or _EXPIRED_PAT.search(msg) or code in _AUTH_CODES)
+    # 只有登录失败状态码（401/403）或明确的失效 code 才把文案当会话过期。
+    # 站点成功的圈子列表里可能带「登录后…」这类说明文字，曾导致已登录用户
+    # 拉取 getAllCircleData 被误判 auth → 代理回 401 → 发帖页红框。
+    authish = code in _AUTH_CODES or (
+        status in (401, 403) and bool(_AUTH_PAT.search(msg) or _EXPIRED_PAT.search(msg))
+    )
     if _MODERATED_PAT.search(text):
         return "moderated"
     # comment_error / invitation_error 常带 403，实际是参数/频率问题；
@@ -1028,6 +1033,107 @@ def fetch_author_rest(key: str) -> dict | None:
     }
 
 
+# ---------------------------------------------------------------------------
+# 作者页身份资料（昵称 / 个人认证 / 称号 tag / 等级）
+#
+# 实测（2026-12-11，匿名 curl）站点：
+#   POST /wp-json/b2/v1/getUserPublicData  user_id=<WP 数字 id>
+#   → {"name":"小九术士","user_title":"小九术士","verify":1,
+#      "lv":{"lv":{"name":"通灵大师","lv":"lv3",...}}}
+# 本地 articles.js 只有 author（昵称）与 author_id（B2 slug），拿不到数字 id；
+# 作者主页 HTML 的 `cfg.authorId` 是真实数字 id，同时带 authorBadges / authorTags，
+# 因此从同一份 HTML 解析 id + 徽章/标签，再走公开 REST 拿权威字段。
+# 全部字段缺失时 identity 仍返回空结构，前端按「没有数据」处理，绝不造假。
+# ---------------------------------------------------------------------------
+
+_AUTHOR_ID_RE = re.compile(r'"authorId"\s*:\s*"(\d+)"')
+_AUTHOR_DISPLAY_RE = re.compile(r'id="userDisplayName"[^>]*>([^<]+)</span>')
+_AUTHOR_LV_RE = re.compile(r'class="lv-icon user-lv b2-lv(\d+)"')
+_AUTHOR_LV_NAME_RE = re.compile(r'class="tg-lv-title-chip"[^>]*>([^<]+)</span>')
+
+
+def _json_after(text: str, marker: str):
+    """从 HTML 内联脚本中取出 marker 后的 JSON 值；失败返回 None。"""
+    idx = text.find(marker)
+    if idx < 0:
+        return None
+    colon = text.find(':', idx + len(marker))
+    if colon < 0:
+        return None
+    start = colon + 1
+    while start < len(text) and text[start].isspace():
+        start += 1
+    try:
+        return json.JSONDecoder().raw_decode(text, start)[0]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _primary_badge_name(raw: object) -> str:
+    """作者页只显示一个认证：企业 > 职业（兴趣）> 个人，与站点脚本一致。"""
+    if not isinstance(raw, dict):
+        return ""
+    best = None
+    best_rank = 99
+    for slug, badge in raw.items():
+        if not isinstance(badge, dict):
+            continue
+        kind = str(badge.get("type") or ("personal" if slug == "personal" else "interest"))
+        rank = 0 if kind == "enterprise" else (2 if kind == "personal" else 1)
+        if rank < best_rank:
+            best_rank = rank
+            best = badge
+    if not isinstance(best, dict):
+        return ""
+    return str(best.get("name") or best.get("display") or best.get("title") or "")
+
+
+def _author_tags(raw: object) -> list:
+    """authorTags → [{name,color,desc}]，只保留真实存在的 name。"""
+    out: list = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "")
+            if name:
+                out.append({"name": name, "color": str(item.get("color") or ""), "desc": str(item.get("desc") or "")})
+        elif isinstance(item, str) and item:
+            out.append({"name": item, "color": "", "desc": ""})
+    return out
+
+
+def _author_identity(wp_id: str, html: str = "") -> dict:
+    """组装作者身份资料；REST 权威字段优先，HTML 只做补充与降级。"""
+    identity = {
+        "name": "", "user_title": "", "verify": None, "lv": None,
+        "badgeName": "", "tags": [], "desc": "",
+    }
+    if wp_id:
+        status, data = request_remote("b2/v1/getUserPublicData", {"user_id": str(wp_id)})
+        if status == 200 and isinstance(data, dict):
+            identity["name"] = str(data.get("name") or "")
+            title = data.get("user_title")
+            identity["user_title"] = str(title) if isinstance(title, str) else ""
+            identity["verify"] = data.get("verify")
+            identity["lv"] = data.get("lv")
+            identity["desc"] = str(data.get("desc") or "")
+    if not html:
+        return identity
+    identity["badgeName"] = _primary_badge_name(_json_after(html, '"authorBadges"'))
+    identity["tags"] = _author_tags(_json_after(html, '"authorTags"'))
+    if not identity["name"]:
+        m = _AUTHOR_DISPLAY_RE.search(html)
+        if m:
+            identity["name"] = m.group(1).strip()
+    if not identity["lv"]:
+        m = _AUTHOR_LV_RE.search(html)
+        if m:
+            nm = _AUTHOR_LV_NAME_RE.search(html)
+            identity["lv"] = {"lv": {"lv": "lv" + m.group(1), "name": nm.group(1).strip() if nm else ""}}
+    return identity
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1262,6 +1368,7 @@ class Handler(BaseHTTPRequestHandler):
             key = m.group(1)
             author = fetch_author_rest(key)
             posts: list[dict] = []
+            html = ""
             if author:
                 wp_id = author.get("wp_id", "")
                 if wp_id:
@@ -1307,7 +1414,23 @@ class Handler(BaseHTTPRequestHandler):
                     "author_bio": bio,
                     "wp_id": "",
                 }
-            self.send_json({"ok": True, "author": author, "posts": posts[:50]})
+            # B2 用户页后缀（author_id）不是 WP 数字 id，getUserPublicData 必须传数字。
+            # 数字 id 与 authorBadges / authorTags 都在同一份作者页 HTML 里，取一次就够。
+            wp_id = str((author.get("wp_id") or "") if author else "")
+            if not wp_id and html:
+                mid = _AUTHOR_ID_RE.search(html)
+                if mid:
+                    wp_id = mid.group(1)
+            if not wp_id:
+                status, html = http_get(SITE + "/users/" + urllib.parse.quote(key))
+                if status == 200 and html:
+                    mid = _AUTHOR_ID_RE.search(html)
+                    if mid:
+                        wp_id = mid.group(1)
+            identity = _author_identity(wp_id, html)
+            self.send_json({
+                "ok": True, "author": author, "posts": posts[:50], "identity": identity,
+            })
             return
         if path.startswith("/api/"):
             self.send_json({"ok": False, "message": "不支持的 GET 接口"}, 404)

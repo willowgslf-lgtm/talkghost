@@ -3298,3 +3298,128 @@ body.splash-active .tg-main {
 @media (prefers-reduced-motion: reduce) {
   .tg-topbar .cp-publish, .cp-tool, .cp-chip, .cp-kind__btn, .fb-tabs button, .fb-card-title { transition: none; }
 }
+/* ---------- 诊断日志页（profile.js diag-open 专属）：白底黑字 ----------
+   原页面把 .tg-layer__head/.tg-layer__body 直接挂在通用 #layer-sheet 下，
+   背景继承全局暗色 token（--bg #000 / --surface-2 #16202a），因此呈深色。
+   这里只在页面专属容器 .tg-diag-sheet 内固定亮色值，不修改共享层与全局 token，
+   字号面板 / 关于 / 清空收藏等其它 sheet 的暗色主题不受影响。 */
+.tg-diag-sheet {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  padding-top: var(--safe-top);
+  background: #ffffff;
+  color: #0f1419;
+  border-top: 1px solid #eff3f4;
+}
+.tg-diag-sheet__head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 16px;
+  background: #ffffff;
+  border-bottom: 1px solid #eff3f4;
+  color: #0f1419;
+}
+.tg-diag-sheet__title {
+  flex: 1 1 auto;
+  margin: 0;
+  color: #0f1419;
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 700;
+  line-height: 1.3;
+}
+.tg-diag-sheet__close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-left: -8px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 50%;
+  color: #0f1419;
+  cursor: pointer;
+}
+.tg-diag-sheet__close .icon { width: 22px; height: 22px; stroke: #0f1419; }
+.tg-diag-sheet__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 8px var(--gutter) calc(16px + var(--safe-bottom));
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  background: #ffffff;
+  color: #0f1419;
+}
+.tg-diag-sheet .tg-row--t {
+  background: #ffffff;
+  border-bottom: 1px solid #eff3f4;
+  color: #0f1419;
+}
+.tg-diag-sheet .tg-row--t:active { background: #eff3f4; }
+.tg-diag-sheet .tg-row--t > span {
+  min-width: 0;
+  color: #0f1419;
+  font-size: calc(14px * var(--ui-scale, 1));
+  line-height: 1.4;
+}
+.tg-diag-sheet .tg-row--t > span + span {
+  max-width: 62%;
+  color: #536471;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.tg-diag-sheet__preview {
+  box-sizing: border-box;
+  margin: 8px 0;
+  padding: 12px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: #f7f9f9;
+  color: #0f1419;
+  border: 1px solid #eff3f4;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.tg-diag-sheet__actions {
+  display: flex;
+  gap: 8px;
+  padding: 8px 0 12px;
+}
+.tg-diag-sheet__actions .tg-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  border-radius: 8px;
+  font-size: calc(14px * var(--ui-scale, 1));
+}
+.tg-diag-sheet__btn--primary {
+  background: #1d9bf0;
+  border-color: #1d9bf0;
+  color: #ffffff;
+}
+.tg-diag-sheet__btn--primary:active { background: #1a8cd8; opacity: 1; }
+.tg-diag-sheet__btn--ghost {
+  background: #ffffff;
+  border: 1px solid #cfd9de;
+  color: #0f1419;
+}
+.tg-diag-sheet__btn--ghost:active { background: #eff3f4; }
+.tg-diag-sheet__actions .tg-btn:disabled,
+.tg-diag-sheet__actions .tg-btn[aria-disabled="true"] {
+  background: #eff3f4;
+  border-color: #eff3f4;
+  color: #536471;
+}

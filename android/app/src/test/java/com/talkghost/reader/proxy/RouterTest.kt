@@ -866,6 +866,41 @@ class RouterTest {
     }
 
     @Test
+    fun authorIdentityKeepsFullLvObject() {
+        // 等级契约必须与 server.py 一致：identity.lv = {vip:{...}, lv:{name,lv:'lvN'}}。
+        // 只下发内层会让前端把 'lvN' 字符串当等级对象，徽章渲染成 lvNaN。
+        val remote = FakeRemote()
+        remote.postHandler = { path, data, _ ->
+            if (path == "b2/v1/getUserPublicData") {
+                assertEquals("5", data!!["user_id"])
+                200 to JSONObject(
+                    """{"name":"昵称X","user_title":"称号X","verify":1,"lv":{"vip":{},"lv":{"name":"通灵大师","lv":"lv3"}}}""",
+                )
+            } else {
+                404 to JSONObject()
+            }
+        }
+        remote.getHandler = { url ->
+            if (url.endsWith("/users/slugx")) {
+                200 to """<html><head><meta property="og:title" content="昵称X的基本信息 _ 中国灵异网"></head>
+                    <body><script>{"authorId":"5","authorBadges":{},"authorTags":[]}</script></body></html>""".trimIndent()
+            } else {
+                404 to ""
+            }
+        }
+        val r = router(remote)
+        val res = r.handle(req("GET", "/api/author/slugx"))
+        assertEquals(200, res.status)
+        val identity = JSONObject(String(res.body, Charsets.UTF_8)).getJSONObject("identity")
+        assertEquals("昵称X", identity.optString("name"))
+        assertEquals("称号X", identity.optString("user_title"))
+        assertEquals(1, identity.optInt("verify"))
+        val lv = identity.getJSONObject("lv").getJSONObject("lv")
+        assertEquals("lv3", lv.optString("lv"))
+        assertEquals("通灵大师", lv.optString("name"))
+    }
+
+    @Test
     fun authorNotFound() {
         val remote = FakeRemote()
         remote.postHandler = { _, _, _ -> 404 to JSONObject() }
