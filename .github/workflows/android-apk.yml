@@ -203,9 +203,11 @@ jobs:
           mkdir -p dist
           cp "$SRC" dist/app-release.apk
           SIZE=$(stat -c%s dist/app-release.apk)
+          SHA256=$(sha256sum dist/app-release.apk | cut -d' ' -f1)
           echo "kind=$KIND" >> $GITHUB_OUTPUT
           echo "size=$SIZE" >> $GITHUB_OUTPUT
-          echo "APK kind=$KIND size=$((SIZE/1024/1024)) MB"
+          echo "sha256=$SHA256" >> $GITHUB_OUTPUT
+          echo "APK kind=$KIND size=$((SIZE/1024/1024)) MB sha256=$SHA256"
 
       - name: Generate version.json
         run: |
@@ -215,8 +217,10 @@ jobs:
             "versionCode": ${{ steps.ver.outputs.code }},
             "releasedAt": "$(date -u +%Y-%m-%d)",
             "size": ${{ steps.apk.outputs.size }},
+            "sha256": "${{ steps.apk.outputs.sha256 }}",
             "force": false,
             "minVersion": "1.0.0",
+            "mirrors": ["https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"],
             "changelog": ["${{ github.event.inputs.changelog || 'New version published. Please update for the full experience.' }}"],
             "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/app-release.apk",
             "remoteUrl": "https://github.com/${{ github.repository }}/releases/latest/download/version.json"

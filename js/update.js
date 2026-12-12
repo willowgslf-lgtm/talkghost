@@ -152,6 +152,7 @@
         '<div class="tg-upd__hint">' + (state.hasTotal ? '正在下载 ' + pct + '%' : '正在下载…') + '</div>';
     } else if (state.phase === 'failed') {
       action = '<button class="tg-btn tg-btn--primary tg-btn--block" type="button" data-action="update-download">重新下载</button>' +
+        '<button class="tg-btn tg-btn--block" type="button" data-action="update-retry-line">换线路重试</button>' +
         '<div class="tg-upd__hint is-warn">' + esc(state.error || '下载失败') + '</div>';
     } else if (!m.apkUrl) {
       action = '<button class="tg-btn tg-btn--block" type="button" disabled>安装包暂未上传</button>' +
@@ -325,8 +326,8 @@
       state.phase = 'failed';
       state.error = '下载失败：' + (err && err.message ? err.message : '网络异常');
       renderPanel();
-      setBarText('下载失败，可重试');
-      TG.toast('下载失败，可重试', 'warn');
+      setBarText('下载失败，可换线路重试');
+      TG.toast('下载失败，可换线路重试', 'warn');
     });
   }
 
@@ -391,6 +392,12 @@
   });
 
   ui.on('update-download', function () {
+    download();
+  });
+
+  // 换线路重试：原生下载器每次请求自动轮换到下一个镜像，残包走 Range 续传，用户零操作
+  ui.on('update-retry-line', function () {
+    TG.toast('正在切换下载线路重试…');
     download();
   });
 

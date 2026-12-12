@@ -7,6 +7,7 @@ import android.content.Intent
 import androidx.core.content.FileProvider
 import com.talkghost.reader.tts.CompositeTtsEngine
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -1769,6 +1770,9 @@ class Router(
             meta.put("version", appVersionName.ifEmpty { meta.optString("version") })
             meta.put("versionCode", appVersionCode)
         }
+        // 3.2.0：把 mirrors 规范化回 meta，供下载器做镜像轮换。
+        // 老版本云端 version.json 无该字段时退回内置默认镜像，保证用户零操作切换。
+        meta.put("mirrors", JSONArray(mirrorsOf(meta)))
         // 远端安装包走本地代理下载：WebView 里跨域 fetch 会被 CORS 拦，
         // 同源的 /api/app/download 由原生直连才下载得下来
         if (meta.optString("apkUrl", "").startsWith("http")) {
@@ -1787,10 +1791,12 @@ class Router(
      * 且不把整个安装包读进内存（旧实现一次性 requestBinary 会因 ~195MB OOM 闪退）。
      */
     private fun handleAppDownload(): Response {
-        val apkUrl = resolveVersion().optString("apkUrl", "")
+        val meta = resolveVersion()
+        val apkUrl = meta.optString("apkUrl", "")
         if (!apkUrl.startsWith("http")) return Response.errorJson("安装包暂未上传", 404)
-        // 流式打开远端安装包：只拿响应体流，边下载边转发，内存占用恒定
-        val (status, stream) = remote.openBinaryStream(apkUrl, null, null)
+        // 流式打开远端安装包：走镜像轮换（大文件），只拿响应体流边下边转发，内存恒定
+        val opts = DownloadMirror.options(mirrorsOf(meta), 0L)
+        val (status, stream) = remote.openBinaryStream(apkUrl, opts, null)
         if (status !in 200..299 || stream.input == null) {
             return Response.errorJson("安装包下载失败（HTTP $status）", 502)
         }
@@ -1808,11 +1814,12 @@ class Router(
     /**
      * GET /api/app/save-apk：流式下载远端 APK，边写盘边转发给客户端。
      *
-     * - 缓存复用：若 cacheDir/apk/talkghost-<version>.apk 已存在且大小与 version.json 一致，
-     *   直接返回 JSON {ok:true, name, size, cached:true}，前端无需重新下载。
-     * - 新下载：打开远端二进制流，FileWritingInputStream 边读远端边写文件，
-     *   ProxyServer 边读该流边转发给客户端（XHR onprogress 拿进度），内存占用恒定 256KB。
-     * - 流正常结束时 FileWritingInputStream 保留文件；异常中断时删除残缺文件。
+     * - 缓存复用：cacheDir/apk/talkghost-<version>.apk 通过 size + sha256 校验才复用，
+     *   返回 JSON {ok:true, name, size, cached:true}，前端无需重新下载。
+     * - 新下载：打开远端二进制流（GitHub 发布资产走镜像轮换，支持 Range 续传），
+     *   FileWritingInputStream 边读远端边写 .part，ProxyServer 边读边转发（XHR 拿进度），内存恒定。
+     * - 读完 .part 后按 size + sha256 校验，通过才落名为可安装 APK；
+     *   停滞/断流时保留 .part 供下次从断点续传，坏包校验失败才删除。
      */
     private fun handleSaveApk(): Response {
         val ctx = context ?: return Response.errorJson("原生上下文不可用", 500)
@@ -1824,10 +1831,12 @@ class Router(
         val apkDir = File(ctx.cacheDir, "apk")
         if (!apkDir.exists()) apkDir.mkdirs()
         val apkFile = File(apkDir, "talkghost-$version.apk")
+        val partFile = File(apkDir, "talkghost-$version.apk.part")
         val expectedSize = meta.optLong("size", 0L)
+        val expectedSha256 = meta.optString("sha256", "")
 
-        // 缓存复用：文件已存在且大小与 version.json 一致
-        if (apkFile.exists() && expectedSize > 0 && apkFile.length() == expectedSize) {
+        // 缓存复用：size + sha256 双重校验通过才复用（sha256 缺省时退化为 size 校验）
+        if (apkFileValid(apkFile, expectedSize, expectedSha256)) {
             return Response.json(obj {
                 put("ok", true)
                 put("name", apkFile.name)
@@ -1836,25 +1845,40 @@ class Router(
             })
         }
 
-        // 清理不完整的旧缓存（前次下载失败残留）
-        if (apkFile.exists() && (expectedSize <= 0 || apkFile.length() != expectedSize)) {
-            try { apkFile.delete() } catch (_: Exception) { }
+        // 上次已下满但未落地的 .part：校验通过直接落名，不重复下载
+        if (apkFileValid(partFile, expectedSize, expectedSha256) && promoteApk(partFile, apkFile)) {
+            return Response.json(obj {
+                put("ok", true)
+                put("name", apkFile.name)
+                put("size", apkFile.length())
+                put("cached", true)
+            })
         }
 
-        // 新下载：打开远端流
-        val (status, stream) = remote.openBinaryStream(apkUrl, null, null)
+        // 残包续传：保留上次中断的 .part，从已下载字节处请求 Range
+        val resumeFrom = if (partFile.exists() && (expectedSize <= 0 || partFile.length() < expectedSize)) {
+            partFile.length()
+        } else {
+            0L
+        }
+        val opts = DownloadMirror.options(mirrorsOf(meta), resumeFrom)
+        val (status, stream) = remote.openBinaryStream(apkUrl, opts, null)
         if (status !in 200..299 || stream.input == null) {
-            return Response.errorJson("安装包下载失败（HTTP $status）", 502)
+            return Response.errorJson("安装包下载失败（HTTP $status），可换线路重试", 502)
         }
 
+        // 服务器忽略 Range（返回 200）必须从头覆盖，否则残包与新响应拼接会损坏 APK
+        val append = resumeFrom > 0 && stream.partial
         val fileOut = try {
-            FileOutputStream(apkFile)
+            FileOutputStream(partFile, append)
         } catch (e: Exception) {
             stream.input?.close()
             return Response.errorJson("无法创建本地缓存文件", 500)
         }
 
-        val teeStream = FileWritingInputStream(stream.input!!, fileOut, apkFile)
+        val teeStream = FileWritingInputStream(
+            stream.input!!, fileOut, partFile, apkFile, expectedSize, expectedSha256
+        )
         return Response.stream(
             200,
             mutableListOf(
@@ -1862,7 +1886,7 @@ class Router(
                 "Cache-Control" to "no-store",
             ),
             teeStream,
-            stream.contentLength,
+            if (append) null else stream.contentLength,
         )
     }
 
@@ -1882,8 +1906,8 @@ class Router(
         if (!apkFile.exists()) {
             return Response.errorJson("安装包尚未下载，请先下载", 404)
         }
-        if (expectedSize > 0 && Math.abs(apkFile.length() - expectedSize) > APK_SIZE_TOLERANCE) {
-            return Response.errorJson("安装包文件不完整，请重新下载", 500)
+        if (!apkFileValid(apkFile, expectedSize, meta.optString("sha256", ""))) {
+            return Response.errorJson("安装包校验失败，请换线路重新下载", 500)
         }
 
         // FileProvider 授权 URI（Manifest 已注册，file_paths.xml 已授权 cache-path）
@@ -2046,7 +2070,7 @@ class Router(
          * 而且提示是「文件不完整，请重新下载」——重下多少次都一样，等于把更新通道焊死。
          * 这里只用来识别「明显被截断」，256KB 的容差对 195MB 的包足够，也不会放过真实的截断。
          */
-        private const val APK_SIZE_TOLERANCE = 256L * 1024L
+        // APK_SIZE_TOLERANCE 已提升为文件顶层常量，供 apkFileValid / handleInstall 共用
 
         private const val TTS_RATE_MIN = 0.5f
         private const val TTS_RATE_MAX = 2.0f
@@ -2114,20 +2138,76 @@ class Router(
     }
 }
 
+/** APK 大小容差，供顶层校验函数与 Router 内部共用。 */
+private const val APK_SIZE_TOLERANCE = 256L * 1024L
+
 /**
- * Tee 输入流：读取远端流的同时将数据写入文件，实现「边下载边落盘」。
+ * APK 完整性校验：size 必须在容差内，且 sha256（若提供）逐字节匹配。
+ * 只有校验通过的文件才允许落地为可安装 APK。
+ */
+private fun apkFileValid(file: File, expectedSize: Long, expectedSha256: String): Boolean {
+    if (!file.exists() || !file.isFile || file.length() <= 0L) return false
+    if (expectedSize > 0L && Math.abs(file.length() - expectedSize) > APK_SIZE_TOLERANCE) return false
+    if (expectedSha256.isBlank()) return true
+    return try {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+        actual.equals(expectedSha256.trim(), ignoreCase = true)
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/** 校验通过的 .part 落名为目标 APK；目标已存在时先移除（Windows renameTo 不覆盖）。 */
+private fun promoteApk(part: File, target: File): Boolean {
+    if (!part.exists()) return false
+    if (target.exists() && !target.delete()) return false
+    if (part.renameTo(target)) return true
+    return try {
+        FileOutputStream(target).use { out -> FileInputStream(part).use { it.copyTo(out) } }
+        part.delete()
+        target.exists()
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/** 从 version.json 读取 mirrors；缺失或非法时退回内置默认镜像。 */
+private fun mirrorsOf(meta: JSONObject): List<String> {
+    val arr = meta.optJSONArray("mirrors") ?: return DownloadMirror.DEFAULT_MIRRORS
+    val out = ArrayList<String>()
+    for (i in 0 until arr.length()) {
+        val m = arr.optString(i, "")
+        if (m.startsWith("http") && !out.contains(m)) out.add(m)
+    }
+    return if (out.isEmpty()) DownloadMirror.DEFAULT_MIRRORS else out
+}
+
+/**
+ * Tee 输入流：读取远端流的同时将数据写入 .part 文件，实现「边下载边落盘」。
  *
  * ProxyServer 的 writeStreamingResponse 从本流读取数据写 socket（转发给客户端拿进度），
  * 本类在每次 read() 时同时将字节写入文件输出流。内存占用恒定（单个缓冲区）。
  *
- * 流正常结束（read 返回 -1）时：刷新并关闭文件流，保留文件。
- * 流异常中断（远端断流 / 客户端断开 / 写盘失败）时：关闭文件流并删除残缺文件，
- * 避免下次启动误用不完整的 APK。
+ * 读到流末尾（read 返回 -1）时：按 size + sha256 校验 .part，通过才落名为目标 APK，
+ * 校验失败删除坏包；停滞/断流（远端超时 / 客户端断开 / 写盘失败）时保留 .part 残包，
+ * 下次请求以 Range 从断点续传，不再删了重来。
  */
 private class FileWritingInputStream(
     private val remote: InputStream,
     private val fileOut: FileOutputStream,
-    private val apkFile: File,
+    private val partFile: File,
+    private val targetFile: File,
+    private val expectedSize: Long,
+    private val expectedSha256: String,
 ) : InputStream() {
 
     /** 是否已完整读取到流末尾（read 返回 -1）。 */
@@ -2159,18 +2239,23 @@ private class FileWritingInputStream(
     override fun close() {
         try {
             if (completed) {
-                // 正常完成：刷新并关闭文件流，保留 APK 文件
+                // 读到流末尾：先落 .part，再按 size + sha256 校验，通过后才落名为可安装 APK
                 fileOut.flush()
                 fileOut.close()
+                if (apkFileValid(partFile, expectedSize, expectedSha256)) {
+                    promoteApk(partFile, targetFile)
+                } else {
+                    // 校验失败：坏包绝不落地，删除 .part
+                    try { partFile.delete() } catch (_: Exception) { }
+                }
             } else {
-                // 异常中断：关闭文件流并删除残缺文件
+                // 停滞/断流：保留 .part 残包，下次请求用 Range 续传，不再删了重来
                 fileOut.close()
-                try { apkFile.delete() } catch (_: Exception) { }
             }
         } catch (_: IOException) {
-            // 关闭异常：确保文件流关闭
             try { fileOut.close() } catch (_: Exception) { }
+        } finally {
+            try { remote.close() } catch (_: IOException) { }
         }
-        try { remote.close() } catch (_: IOException) { }
     }
 }

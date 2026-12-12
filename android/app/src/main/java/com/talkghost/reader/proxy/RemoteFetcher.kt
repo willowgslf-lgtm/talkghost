@@ -6,6 +6,8 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 
 /**
@@ -53,7 +55,68 @@ interface RemoteFetcher {
 class RemoteBinaryStream(
     val input: InputStream?,
     val contentLength: Long?,
+    /** 实际响应码：206 表示 Range 部分内容，200 表示完整响应。 */
+    val statusCode: Int = 200,
+    /** 是否为 206 部分响应；Router 据此决定残包追加写还是覆盖写。 */
+    val partial: Boolean = false,
 )
+
+/**
+ * GitHub Releases 下载镜像轮换与 URL 改写。
+ *
+ * 背景：COS 欠费曾让老用户更新链路全断；3.2.0 起内置更新源改为 GitHub Releases，
+ * 并内置三个免费镜像做加速/容灾。version.json 等小文件保持直连（实测稳定），
+ * 只有发布资产（APK 等大文件）走镜像。
+ *
+ * cursor 每次请求递增：前端「换线路重试」再次请求时自动落到下一镜像，用户零操作。
+ */
+object DownloadMirror {
+    /** Router 通过 openBinaryStream 的 data 传参；接口签名不变，fake 实现可安全忽略。 */
+    const val KEY_MIRRORS = "tg_mirrors"
+    const val KEY_RANGE_START = "tg_range_start"
+
+    /** 内置默认镜像，与 version.json 的 mirrors 字段保持一致。 */
+    val DEFAULT_MIRRORS: List<String> = listOf(
+        "https://ghfast.top/",
+        "https://gh-proxy.com/",
+        "https://ghproxy.net/",
+    )
+
+    private val cursor = AtomicInteger(0)
+
+    /** 构造下载选项；mirrors 为空时不写该键，HttpRemoteClient 退回默认值。 */
+    fun options(mirrors: List<String>?, rangeStart: Long): Map<String, String> {
+        val opts = HashMap<String, String>(2)
+        if (!mirrors.isNullOrEmpty()) opts[KEY_MIRRORS] = mirrors.joinToString(",")
+        if (rangeStart > 0) opts[KEY_RANGE_START] = rangeStart.toString()
+        return opts
+    }
+
+    /** 返回单调递增的镜像起点（取模由调用方完成）。 */
+    fun rotate(): Int = cursor.getAndIncrement() and Int.MAX_VALUE
+
+    /** 是否为 GitHub Release 资产直链。 */
+    fun isGithubRelease(url: String): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        if (!lower.contains("github.com/")) return false
+        return lower.contains("/releases/download/") || lower.contains("/releases/latest/download/")
+    }
+
+    /** 是否属于需走镜像的大文件；version.json 等小文件恒直连。 */
+    fun isLargeAsset(url: String): Boolean {
+        if (!isGithubRelease(url)) return false
+        val path = url.substringBefore("?").lowercase(Locale.ROOT)
+        return !path.endsWith("version.json")
+    }
+
+    /** 前置镜像前缀：https://ghfast.top/ + https://github.com/... → 可用加速直链。 */
+    fun rewrite(url: String, mirror: String): String {
+        if (!isLargeAsset(url)) return url
+        val prefix = mirror.trim().trimEnd('/')
+        if (prefix.isEmpty()) return url
+        return "$prefix/$url"
+    }
+}
 
 /** form 编码，对齐 urllib.parse.urlencode（application/x-www-form-urlencoded）。 */
 fun formEncode(data: Map<String, String>): String =
@@ -203,38 +266,71 @@ class HttpRemoteClient : RemoteFetcher {
      * 大文件（APK 安装包）由路由层边读边转发给客户端，内存占用恒定。
      * 非 2xx 时丢弃错误体（小）并返回 null 流，路由层按状态码转 502。
      */
+    /**
+     * 流式打开远端二进制响应（不把整个文件读进内存）。
+     *
+     * 3.2.0 起：
+     * - [data] 作为下载选项（[DownloadMirror.KEY_MIRRORS] / [DownloadMirror.KEY_RANGE_START]）：
+     *   大文件按镜像列表轮换，连接失败/读取停滞自动切下一镜像，末尾直连兜底；
+     * - 支持 Range: bytes=N-，206（部分）/200（服务器忽略 Range）通过
+     *   [RemoteBinaryStream.partial] 告知路由层追加写还是覆盖写；
+     * - version.json 等小文件与普通站点请求保持原直连行为。
+     */
     override fun openBinaryStream(path: String, data: Map<String, String>?, token: String?): Pair<Int, RemoteBinaryStream> {
-        val url = if (path.startsWith("http")) path else SiteConfig.REST + path.trimStart('/')
-        val conn = URL(url).openConnection() as HttpURLConnection
-        try {
-            conn.requestMethod = if (data != null) "POST" else "GET"
-            conn.connectTimeout = 25000
-            // 大文件下载：放宽单次读间隔超时，避免慢速移动网络下误判断流
-            conn.readTimeout = 60000
-            conn.setRequestProperty("User-Agent", SiteConfig.UA)
-            conn.setRequestProperty("Accept", "*/*")
-            if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
-            if (data != null) {
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                if (data.isNotEmpty()) {
-                    conn.outputStream.use { it.write(formEncode(data).toByteArray(Charsets.UTF_8)) }
-                }
+        val original = if (path.startsWith("http")) path else SiteConfig.REST + path.trimStart('/')
+        val rangeStart = data?.get(DownloadMirror.KEY_RANGE_START)?.toLongOrNull() ?: 0L
+        val mirrors = data?.get(DownloadMirror.KEY_MIRRORS)
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.startsWith("http") }
+            ?: DownloadMirror.DEFAULT_MIRRORS
+
+        // 只有 GitHub Release 的大文件资产走镜像；version.json 小文件恒直连
+        val candidates: List<String> = if (DownloadMirror.isLargeAsset(original)) {
+            val ordered = ArrayList<String>(mirrors.size + 1)
+            if (mirrors.isNotEmpty()) {
+                val start = DownloadMirror.rotate() % mirrors.size
+                for (i in mirrors.indices) ordered.add(mirrors[(start + i) % mirrors.size])
             }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                // 非 2xx：读尽并关闭错误体（通常为小 JSON），返回 null 流让路由层转 502
-                conn.errorStream?.use { }
-                return code to RemoteBinaryStream(null, null)
-            }
-            val length = conn.contentLength.takeIf { it > 0 }?.toLong()
-            val raw = conn.inputStream ?: return code to RemoteBinaryStream(null, null)
-            // 包装：关闭流时断开连接，避免连接泄漏；流保持开启直到路由层消费完毕
-            return code to RemoteBinaryStream(DisconnectingStream(raw, conn), length)
-        } catch (e: IOException) {
-            try { conn.disconnect() } catch (_: Exception) { }
-            return 502 to RemoteBinaryStream(null, null)
+            ordered.add("") // 空串 = GitHub 直连兜底
+            ordered
+        } else {
+            listOf("")
         }
+
+        var lastCode = 502
+        for (mirror in candidates) {
+            val url = if (mirror.isEmpty()) original else DownloadMirror.rewrite(original, mirror)
+            val conn = try {
+                URL(url).openConnection() as HttpURLConnection
+            } catch (_: Exception) {
+                continue
+            }
+            try {
+                conn.requestMethod = "GET"
+                conn.connectTimeout = 15000
+                // 停滞看门狗：25s 内无任何数据到达即判停滞，交给上层轮换下一镜像
+                conn.readTimeout = 25000
+                conn.setRequestProperty("User-Agent", SiteConfig.UA)
+                conn.setRequestProperty("Accept", "*/*")
+                if (rangeStart > 0) conn.setRequestProperty("Range", "bytes=$rangeStart-")
+                if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
+
+                val code = conn.responseCode
+                lastCode = code
+                if (code !in 200..299) {
+                    conn.errorStream?.use { }
+                    continue
+                }
+                val length = conn.contentLength.takeIf { it > 0 }?.toLong()
+                val raw = conn.inputStream ?: continue
+                return code to RemoteBinaryStream(DisconnectingStream(raw, conn), length, code, code == 206)
+            } catch (e: IOException) {
+                try { conn.disconnect() } catch (_: Exception) { }
+                continue
+            }
+        }
+        return lastCode to RemoteBinaryStream(null, null)
     }
 
     private fun readBody(conn: HttpURLConnection, code: Int): String {
