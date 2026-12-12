@@ -148,8 +148,11 @@
         '<div class="tg-upd__hint">已下载完成，点击安装，在系统弹窗中确认。</div>';
     } else if (state.phase === 'downloading') {
       const pct = Math.round(state.progress);
-      action = '<div class="tg-upd__progress"><i style="width:' + (state.hasTotal ? pct : 0) + '%"></i></div>' +
-        '<div class="tg-upd__hint">' + (state.hasTotal ? '正在下载 ' + pct + '%' : '正在下载…') + '</div>';
+      // 稳定 id：进度回调用 DOM 属性直改，不重建整个 sheet（否则滑入动画反复播放导致晃动）。
+      action = '<div class="tg-upd__progress"><i id="tg-upd-bar" style="width:' +
+        (state.hasTotal ? pct : 0) + '%"></i></div>' +
+        '<div class="tg-upd__hint" id="tg-upd-hint-text">' +
+        (state.hasTotal ? '正在下载 ' + pct + '%' : '正在下载…') + '</div>';
     } else if (state.phase === 'failed') {
       action = '<button class="tg-btn tg-btn--primary tg-btn--block" type="button" data-action="update-download">重新下载</button>' +
         '<button class="tg-btn tg-btn--block" type="button" data-action="update-retry-line">换线路重试</button>' +
@@ -179,9 +182,18 @@
     return 'talkghost-' + v + '.apk';
   }
 
+  /**
+   * 只更新面板 body：外壳（含 .tg-sheet 与滑入动画节点）保持不动，
+   * 状态切换时不会重播动画；首次打开时才创建完整外壳。
+   */
   function renderPanel() {
     const el = ui.layer('sheet');
     if (!el) return;
+    const existingBody = el.querySelector('.tg-sheet__body');
+    if (existingBody) {
+      existingBody.innerHTML = panelBody();
+      return;
+    }
     const closable = !(state.meta && state.meta.force);
     el.innerHTML = '<div class="tg-sheet" role="document">' +
       '<div class="tg-sheet__grab" aria-hidden="true"></div>' +
@@ -193,6 +205,16 @@
       '</div>' +
       '<div class="tg-sheet__body">' + panelBody() + '</div>' +
       '</div>';
+  }
+
+  /** 下载进度直改 DOM，绝不触碰 innerHTML —— 避免 sheet 重建重播滑入动画。 */
+  function updateProgressDom() {
+    if (typeof document === 'undefined') return;
+    const pct = Math.round(state.progress);
+    const bar = document.getElementById('tg-upd-bar');
+    if (bar) bar.style.width = (state.hasTotal ? pct : 0) + '%';
+    const hint = document.getElementById('tg-upd-hint-text');
+    if (hint) hint.textContent = state.hasTotal ? '正在下载 ' + pct + '%' : '正在下载…';
   }
 
   function openPanel() {
@@ -308,7 +330,7 @@
             state.progress = Math.min(99, (received / total) * 100);
           }
           if (state.phase === 'downloading') {
-            renderPanel();
+            updateProgressDom();
             setBarText(state.hasTotal ? '正在下载 ' + Math.round(state.progress) + '%' : '正在下载…');
           }
           return pump();

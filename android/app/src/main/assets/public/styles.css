@@ -1030,6 +1030,9 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 .tg-layer--sheet { z-index: var(--z-sheet); }
 .tg-layer--auth { z-index: var(--z-auth); }
 .tg-layer--circle { z-index: var(--z-circle); }
+/* 消息通知层：与搜索同级，必须 flex 才能让 .tg-msg 撑满并提供返回按钮 */
+.tg-layer--message { z-index: var(--z-search); }
+.tg-layer--message.is-open { display: flex; flex-direction: column; }
 .tg-layer--comments.is-open,
 .tg-layer--player.is-open { display: block; }
 .tg-bar {

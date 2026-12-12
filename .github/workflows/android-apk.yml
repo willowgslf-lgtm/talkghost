@@ -102,6 +102,7 @@ jobs:
       - name: Capacitor copy
         run: npx cap copy android
 
+
       # Router.kt reads assets/diag-config.json at runtime. Never store it in git.
       # Use a restricted CAM sub-account: PutObject on talkghost/diag/* only.
       - name: Inject diag upload config
@@ -210,22 +211,53 @@ jobs:
           echo "APK kind=$KIND size=$((SIZE/1024/1024)) MB sha256=$SHA256"
 
       - name: Generate version.json
+        env:
+          CHANGELOG_INPUT: ${{ github.event.inputs.changelog }}
+          APK_SIZE: ${{ steps.apk.outputs.size }}
+          APK_SHA256: ${{ steps.apk.outputs.sha256 }}
+          APK_KIND: ${{ steps.apk.outputs.kind }}
+          RESOLVED_VERSION: ${{ steps.ver.outputs.version }}
+          RESOLVED_CODE: ${{ steps.ver.outputs.code }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
-          cat > dist/version.json <<JSON_EOF
-          {
-            "version": "${{ steps.ver.outputs.version }}",
-            "versionCode": ${{ steps.ver.outputs.code }},
-            "releasedAt": "$(date -u +%Y-%m-%d)",
-            "size": ${{ steps.apk.outputs.size }},
-            "sha256": "${{ steps.apk.outputs.sha256 }}",
-            "force": false,
-            "minVersion": "1.0.0",
-            "mirrors": ["https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"],
-            "changelog": ["${{ github.event.inputs.changelog || 'New version published. Please update for the full experience.' }}"],
-            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/app-release.apk",
-            "remoteUrl": "https://github.com/${{ github.repository }}/releases/latest/download/version.json"
-          }
-          JSON_EOF
+          # 更新说明以仓库 update/version.json 的中文 changelog 为真源；
+          # workflow_dispatch 手动输入的 changelog 只作为最新一条插入，不再回落到英文默认。
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+
+          base = json.loads(pathlib.Path('update/version.json').read_text(encoding='utf-8'))
+          changelog = list(base.get('changelog') or [])
+          extra = os.environ.get('CHANGELOG_INPUT', '').strip()
+          if extra and extra not in changelog:
+              changelog.insert(0, extra)
+
+          meta = dict(base)
+          meta.update({
+              'version': os.environ['RESOLVED_VERSION'],
+              'versionCode': int(os.environ['RESOLVED_CODE']),
+              'releasedAt': base.get('releasedAt') or datetime.date.today().isoformat(),
+              'size': int(os.environ['APK_SIZE']),
+              'sha256': os.environ['APK_SHA256'],
+              'changelog': changelog,
+              # GitHub Release 是自包含兜底源：这里强制指回 GitHub，不随仓库内置源切 COS 而漂移
+              'apkUrl': 'https://github.com/%s/releases/latest/download/app-release.apk' % os.environ['REPO_SLUG'],
+              'remoteUrl': 'https://github.com/%s/releases/latest/download/version.json' % os.environ['REPO_SLUG'],
+          })
+          pathlib.Path('dist/version.json').write_text(
+              json.dumps(meta, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+          notes = [
+              'Version: %s (versionCode %s)' % (meta['version'], meta['versionCode']),
+              'Type: %s' % os.environ.get('APK_KIND', 'release'),
+              '',
+              '更新说明：',
+          ] + ['- %s' % line for line in changelog[:10]]
+          pathlib.Path('dist/release-notes.md').write_text('\n'.join(notes) + '\n', encoding='utf-8')
+          print('changelog entries=%d first=%s' % (len(changelog), changelog[0] if changelog else ''))
+          PY
           cat dist/version.json
 
       - name: Upload workflow artifacts
@@ -240,14 +272,7 @@ jobs:
         with:
           name: Talkghost ${{ steps.ver.outputs.version }}
           tag_name: ${{ github.ref_name }}
-          body: |
-            Version: ${{ steps.ver.outputs.version }} (versionCode ${{ steps.ver.outputs.code }})
-            Type: ${{ steps.apk.outputs.kind }}
-
-            Release notes: ${{ github.event.inputs.changelog || 'New version published' }}
-
-            In-app update source: point TG_UPDATE_URL to the URL below.
-            https://github.com/${{ github.repository }}/releases/latest/download/version.json
+          body_path: dist/release-notes.md
           files: |
             dist/app-release.apk
             dist/version.json

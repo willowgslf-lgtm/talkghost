@@ -895,6 +895,18 @@
         after: null
       };
     },
+    'logout-confirm': function () {
+      return {
+        title: '退出登录',
+        body: '<div class="tg-sheet__group">' +
+          '<div class="tg-sheet__hint">确定要退出当前账号吗？退出后本机不再保留站点会话，需要重新登录。</div>' +
+          '<div class="tg-sheet__opts tg-sheet__opts--stack">' +
+          '<button class="tg-btn tg-btn--danger tg-btn--block" type="button" data-action="logout-confirm-do">退出登录</button>' +
+          '<button class="tg-btn tg-btn--ghost tg-btn--block" type="button" data-action="close" data-layer="sheet">取消</button>' +
+          '</div></div>',
+        after: null
+      };
+    },
     'clear-bookmarks': function () {
       const count = TG.data.bookmarks().length;
       return {

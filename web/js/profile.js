@@ -931,6 +931,9 @@
       ui.row.t('离线缓存', bytes === null || bytes < 1024 ? '—' : U.fmtSize(bytes)) +
       ui.row.t('诊断日志', TG.diag && TG.diag.pending() ? TG.diag.pending() + ' 份待上报' : '查看 / 一键上报', { action: 'diag-open', chevron: true }) +
       ui.row.t('清空收藏', '清除', { action: 'clear-bookmarks', danger: true }) +
+      (TG.state.get('session').ok
+        ? ui.row.t('退出登录', '', { action: 'logout', danger: true })
+        : '') +
       '<a class="tg-row tg-row--t" href="https://www.talkghost.com" target="_blank" rel="noopener noreferrer">' +
       '<span class="tg-row__label">访问原网站</span><span class="tg-row__value">↗</span></a>' +
       ui.row.t('关于 · v' + ((TG.update && TG.update.localVersion && TG.update.localVersion()) || '3.0.1') +
@@ -1096,6 +1099,36 @@
     update();
     TG.views.update('saved');
     TG.toast('收藏已清空');
+  });
+
+  ui.on('logout', function () {
+    if (!TG.state.get('session').ok) {
+      TG.toast('当前未登录', 'warn');
+      return;
+    }
+    TG.overlays.sheets.open('logout-confirm');
+  });
+
+  ui.on('logout-confirm-do', function () {
+    TG.overlays.sheetClose();
+    if (!TG.api || typeof TG.api.logout !== 'function') {
+      TG.toast('当前版本不支持退出登录', 'warn');
+      return;
+    }
+    TG.api.logout().then(function (res) {
+      if (!res || !res.ok) {
+        TG.toast((res && res.message) || '退出失败，请重试', 'warn');
+        return;
+      }
+      // 用户主动退出：走 session.forget 清本地痕迹并发 tg:session，
+      // 刻意不广播 tg:auth-lost，避免误弹「登录已过期」。
+      TG.session.forget();
+      TG.state.set({ messageUnread: 0 });
+      update();
+      TG.toast('已退出登录');
+    }).catch(function () {
+      TG.toast('退出失败，请重试', 'warn');
+    });
   });
 
   ui.on('diag-open', function () {

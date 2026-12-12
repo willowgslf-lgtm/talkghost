@@ -1,11 +1,12 @@
 {
-  "version": "3.3.0",
-  "versionCode": 30300,
+  "version": "3.3.1",
+  "versionCode": 30301,
   "releasedAt": "2026-12-12",
   "size": 0,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
+    "3.3.1：修复消息通知页无法返回、更新弹窗晃动、新增退出登录，更新源切回COS",
     "3.3.0：新增QQ登录、消息通知中心、私密圈子权限过滤、修正版本号显示",
     "3.2.0：更新源迁移到 GitHub+镜像加速（不再依赖对象存储）",
     "3.1.9：修复发评论掉登录死循环（站点业务拒绝被误判为登录过期）",
@@ -32,6 +33,6 @@
     "3.0.9 修复：转生码改从站点用户主页 /users/<slug> 真实解析，支持 user_nicename 推导主页与多级回退",
     "3.0.9 修复：文章作者头像/相关故事封面从详情页真实字段回填，懒加载图片先取 data-src 再降级"
   ],
-  "apkUrl": "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk",
-  "remoteUrl": "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/version.json"
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.3.1.bin",
+  "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json"
 }
