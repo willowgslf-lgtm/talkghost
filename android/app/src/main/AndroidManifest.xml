@@ -27,6 +27,15 @@
 
         </activity>
 
+        <!-- 网页版 QQ 登录：独立 WebView 加载 talkghost.com 站点自己的 QQ 授权页，
+             拿到站点 b2_token 后回传 MainActivity；不跳手机 QQ App，账户不可外部调起。 -->
+        <activity
+            android:name=".QqLoginActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/AppTheme.NoActionBar" />
+
         <!-- 3.0.5 播放闪退根治：Sherpa-ONNX 63MB 模型与 native 推理缓冲区隔离在此进程。
              native malloc 失败 / OOM killer 最多杀掉 :tts，主进程 WebView 与本地代理存活。 -->
         <service

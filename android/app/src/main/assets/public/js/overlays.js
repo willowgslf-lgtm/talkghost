@@ -252,6 +252,135 @@
   }
 
   /* ==========================================================================
+   * 消息通知（层 message）
+   * ========================================================================== */
+
+  let msgSeq = 0;
+
+  /**
+   * 站点消息正文模板渲染。
+   * 只替换白名单 ${key}，未知键替空串；替换后的整段统一 HTML 转义，杜绝注入。
+   * 标题不要按 type 硬编码中文：实测 post_up 的 type_text 是「连续签到奖励」。
+   * @param {Object} item 站点原始消息项
+   * @returns {string} 已转义的正文 HTML 文本
+   */
+  function renderMsg(item) {
+    const m = item && typeof item === 'object' ? item : {};
+    const fromList = Array.isArray(m.from) ? m.from : [];
+    const from = fromList.length ? fromList[0] : null;
+    const post = m.post && typeof m.post === 'object' ? m.post : {};
+    const map = {
+      from: (from && (from.name || from.display_name)) || '站点',
+      post_id: String(post.title || m.post_id || ''),
+      gold_page: String(m.post_id || '')
+    };
+    // 站点真实样本字段是 msg（占位符 ${from}/${post_id}/${gold_page} 就在其中）；
+    // 其余候选只为兼容改版，不能漏掉 msg，否则通知正文整片空白。
+    const tpl = String(
+      m.msg || m.content || m.message || m.text || m.description || m.excerpt || m.template || ''
+    );
+    return esc(tpl.replace(/\$\{([A-Za-z_]\w*)\}/g, function (all, key) {
+      return Object.prototype.hasOwnProperty.call(map, key) ? String(map[key]) : '';
+    }));
+  }
+
+  /** 单条通知卡片。链接只认站点 post.link，绝不自己拼 URL。 */
+  function msgItemHTML(item) {
+    const m = item && typeof item === 'object' ? item : {};
+    const fromList = Array.isArray(m.from) ? m.from : [];
+    const from = fromList.length && fromList[0] ? fromList[0] : {};
+    const post = m.post && typeof m.post === 'object' ? m.post : {};
+    // 只认站点 post.link 且必须是 http(s)：不自行拼 URL，也不放行 javascript:/intent://。
+    const rawLink = typeof post.link === 'string' ? post.link.trim() : '';
+    const link = /^https?:\/\//i.test(rawLink) ? rawLink : '';
+    const date = m.date && typeof m.date === 'object' ? m.date : {};
+    const when = [date.day, date.time].filter(Boolean).map(String).join(' ');
+    const unread = String(m.read) === '0' ? ' is-unread' : '';
+    // 站点 from[0] 同时给 avatar 与 avatar_webp，webp 优先（与项目其它头像口径一致）。
+    const avatarUrl = from.avatar_webp || from.avatar || '';
+    const avatarHTML = avatarUrl
+      ? '<img class="tg-msg__ava" src="' + esc(avatarUrl) + '" alt="" loading="lazy">'
+      : '<span class="tg-msg__ava tg-msg__ava--ph">' + esc(String(from.name || '站').slice(0, 1)) + '</span>';
+    return '<' + (link ? 'a class="tg-msg__item' + unread + '" data-msg-link="' + esc(link) + '" href="' + esc(link) + '" target="_blank" rel="noopener noreferrer"'
+      : 'div class="tg-msg__item' + unread + '"') + '>' +
+      avatarHTML +
+      '<span class="tg-msg__main">' +
+        '<span class="tg-msg__head">' +
+          '<b class="tg-msg__type">' + esc(m.type_text || '通知') + '</b>' +
+          (from.name ? '<span class="tg-msg__from">' + esc(from.name) + '</span>' : '') +
+          (when ? '<time class="tg-msg__time">' + esc(when) + '</time>' : '') +
+        '</span>' +
+        '<span class="tg-msg__text">' + renderMsg(m) + '</span>' +
+      '</span>' +
+      (unread ? '<i class="tg-msg__dot" aria-label="未读"></i>' : '') +
+      '</' + (link ? 'a' : 'div') + '>';
+  }
+
+  /**
+   * 打开消息通知层。数据走 TG.api.message.list() → /api/call(getUserMessage)。
+   * 站点没有「标记已读」端点，故只在本地把未读角标清零，不向站点写任何状态。
+   */
+  function openMessage() {
+    const el = ui.layer('message');
+    if (!el) return;
+    const seq = ++msgSeq;
+    el.innerHTML = '<div class="tg-msg">' +
+      '<div class="tg-msg__bar">' +
+        '<button class="tg-iconbtn" type="button" aria-label="返回" data-action="close" data-layer="message">' + icon('i-back') + '</button>' +
+        '<span class="tg-msg__title">消息通知</span>' +
+      '</div>' +
+      '<div class="tg-msg__body" data-ref="msgBody">' + ui.skeleton('topic') + '</div>' +
+      '</div>';
+    const body = el.querySelector('[data-ref="msgBody"]');
+    ui.stack.push('message');
+
+    // 点击条目：只走站点自带的 post.link，交给系统浏览器，不离开本地代理页面栈。
+    if (body) {
+      body.addEventListener('click', function (ev) {
+        let node = ev.target;
+        while (node && node !== body && !(node.getAttribute && node.getAttribute('data-msg-link'))) {
+          node = node.parentNode;
+        }
+        const link = node && node.getAttribute ? node.getAttribute('data-msg-link') : '';
+        if (!link) return;
+        ev.preventDefault();
+        try {
+          window.open(link, '_blank', 'noopener');
+        } catch (err) {
+          /* 老 WebView 可能拒绝 window.open：保留 <a> 的默认行为 */
+        }
+      });
+    }
+
+    if (!TG.api || !TG.api.message || typeof TG.api.message.list !== 'function') {
+      if (body) body.innerHTML = ui.empty({ icon: 'i-chat', title: '当前版本不支持消息通知', desc: '请升级到最新版' });
+      return;
+    }
+    TG.api.message.list().then(function (env) {
+      if (seq !== msgSeq || !body) return;
+      if (!env || !env.ok) {
+        const msg = (env && env.message) || '消息加载失败';
+        body.innerHTML = ui.empty({
+          icon: 'i-chat',
+          title: /登录|请先/.test(msg) ? '登录后查看消息' : '消息暂时加载不出来',
+          desc: msg
+        });
+        return;
+      }
+      const data = env.data || {};
+      const rows = Array.isArray(data.rows) ? data.rows : [];
+      body.innerHTML = rows.length
+        ? rows.map(msgItemHTML).join('')
+        : ui.empty({ icon: 'i-chat', title: '暂无消息', desc: '有新通知时会显示在这里' });
+      // 站点无标记已读端点：这里只清本地角标，绝不伪造已读请求。
+      TG.state.set({ messageUnread: 0 });
+    }).catch(function () {
+      if (seq !== msgSeq || !body) return;
+      body.innerHTML = ui.empty({ icon: 'i-chat', title: '消息暂时加载不出来', desc: '请稍后再试' });
+    });
+  }
+
+  /* ==========================================================================
    * 作者页（层 40）
    * ========================================================================== */
 
@@ -365,6 +494,7 @@
           '<div class="tg-auth__err" role="alert"></div>' +
           '<button class="tg-btn tg-btn--primary tg-btn--block" type="submit">登录并同步</button>' +
         '</form>' +
+        '<button class="tg-btn tg-btn--ghost tg-btn--block tg-auth__qq" type="button" data-action="qq-login">使用 QQ 登录</button>' +
         '<p class="tg-auth__foot">若站点要求验证码，请先在网页端完成</p>' +
         '<p class="tg-auth__foot">登录后 30 天内免登录；密码不保存，仅本机保留站点会话。</p>' +
       '</div>' +
@@ -379,11 +509,30 @@
     el.innerHTML = authHTML(pending && pending.reason ? pending.reason : '');
     const form = el.querySelector('.tg-auth__form');
     if (form) form.addEventListener('submit', onSubmitAuth);
+    const qqBtn = el.querySelector('[data-action="qq-login"]');
+    if (qqBtn) qqBtn.addEventListener('click', onQqLogin);
     ui.stack.push('auth');
     U.raf(function () {
       const input = el.querySelector('#authUser');
       if (input) input.focus();
     });
+  }
+
+  /**
+   * QQ 网页授权：交给原生拉起独立 WebView 完成站点自己的 QQ 登录；
+   * 拿到的 b2_token 由 MainActivity 回调 TG.onQqLoginToken 建会话。
+   * 桥不可用（桌面浏览器 / 老安装包）时只提示，不崩、不伪装成功。
+   */
+  function onQqLogin() {
+    if (!window.TGNative || typeof window.TGNative.startQqLogin !== 'function') {
+      TG.toast('当前环境不支持 QQ 登录，请用账号密码', 'warn');
+      return;
+    }
+    try {
+      window.TGNative.startQqLogin();
+    } catch (err) {
+      TG.toast('无法打开 QQ 登录页，请重试', 'warn');
+    }
   }
 
   function onSubmitAuth(ev) {
@@ -908,7 +1057,16 @@
       /** 圈子作者头像渲染时登记 preset（key 需与元素 data-key 一致）。 */
       registerPreset: registerAuthorPreset
     },
-    auth: { open: openAuth },
+    message: { open: openMessage },
+    auth: {
+      open: openAuth,
+      /** QQ 登录成功后消费 openAuth({replay}) 的待重放动作（与密码登录收尾一致）。 */
+      consumeReplay: function () {
+        const replay = pending && typeof pending.replay === 'function' ? pending.replay : null;
+        pending = null;
+        if (replay) setTimeout(replay, 260);
+      }
+    },
     sheets: sheets,
     sheetClose: function () {
       if (ui.stack.top() && ui.stack.top().name === 'sheet') ui.stack.pop();

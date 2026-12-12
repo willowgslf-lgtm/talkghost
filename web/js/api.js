@@ -272,6 +272,32 @@
         noAuthBroadcast: noAuthBroadcast
       }, options)).then(normalizeCall);
     },
+    /**
+     * 消息通知：复用 /api/call 的 getUserMessage 透传，不新增代理路由。
+     * 代理把站点 {pages, unread, data:[...]} 归一成 {rows, pages, unread}；
+     * 同时兼容旧代理直接下发数组的形状，避免版本不一致时列表空白。
+     * @returns {Promise<Object>} Envelope.data = {rows, unread, pages}
+     */
+    message: {
+      list: function (opts) {
+        // 未登录时读消息返回 401 是「该接口需要登录」，不是会话过期：
+        // 抑制全局 auth-lost 广播，避免进「我的」就误弹「登录已过期」。
+        return api.call('getUserMessage', {}, Object.assign({ noAuthBroadcast: true }, opts || {}))
+          .then(function (env) {
+          if (!env || !env.ok) return env || envelope(false, 0, null, '消息读取失败', 'network');
+          const d = env.data || {};
+          const rows = d.rows || (d.data && d.data.rows) ||
+            (Array.isArray(d) ? d : (Array.isArray(d.data) ? d.data : []));
+          const uv = Number(d.unread !== undefined ? d.unread : (d.data && d.data.unread));
+          const pv = Number(d.pages !== undefined ? d.pages : (d.data && d.data.pages));
+          return envelope(true, env.status || 200, {
+            rows: Array.isArray(rows) ? rows : [],
+            unread: isFinite(uv) ? uv : 0,
+            pages: isFinite(pv) && pv > 0 ? pv : 1
+          }, '');
+        });
+      }
+    },
     /** 会话探活：proxy 存活即 ok，是否登录看 data.ok；带上 30 天有效期的 expiresAt。 */
     status: function () {
       return request('/api/status', { timeout: 6000 }).then(function (raw) {
@@ -301,6 +327,32 @@
         }
         const msg = pickMessage(body) || httpMessage(raw.status);
         // 登录失败 ≠ 会话过期：这里不广播 tg:auth-lost
+        return envelope(false, raw.status, null, msg, raw.status === 401 ? 'auth' : classify(raw));
+      });
+    },
+    /**
+     * QQ 网页授权登录：把站点 Cookie 里的 b2_token 交给本地代理换成 tg_session。
+     * 与 login() 同形；凭证无效属「本次登录失败」，不是既有会话过期，
+     * 故 noAuthBroadcast=true，避免误广播 tg:auth-lost 把用户静默登出。
+     * @param {string} token 站点 b2_token（Bearer JWT）
+     * @returns {Promise<Object>} Envelope.data = {user, expiresAt}
+     */
+    loginWithToken: function (token) {
+      return request('/api/loginWithToken', {
+        method: 'POST',
+        body: { token: String(token || '') },
+        timeout: 20000,
+        noAuthBroadcast: true
+      }).then(function (raw) {
+        if (raw.status === 0) return raw;
+        const body = raw.data || {};
+        if (raw.ok && body.ok) {
+          return envelope(true, raw.status, {
+            user: body.user || null,
+            expiresAt: body.expiresAt || ''
+          }, '');
+        }
+        const msg = pickMessage(body) || httpMessage(raw.status);
         return envelope(false, raw.status, null, msg, raw.status === 401 ? 'auth' : classify(raw));
       });
     },

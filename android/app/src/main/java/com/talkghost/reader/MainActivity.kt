@@ -1,8 +1,11 @@
 package com.talkghost.reader
 
+import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebView
 import android.widget.Toast
@@ -12,6 +15,7 @@ import androidx.core.view.WindowInsetsCompat
 import com.getcapacitor.BridgeActivity
 import com.getcapacitor.CapConfig
 import com.talkghost.reader.proxy.TalkGhostProxy
+import org.json.JSONObject
 
 /**
  * 主界面：把 WebView 指向内嵌代理（http://127.0.0.1:<随机端口>/）。
@@ -63,6 +67,9 @@ class MainActivity : BridgeActivity() {
          * 避免全面屏手势误触直接清后台。
          */
         private const val BACK_PRESS_INTERVAL_MS = 2000L
+
+        /** QQ 网页授权登录 Activity 的 requestCode。 */
+        private const val REQ_QQ_LOGIN = 3021
     }
 
     /** 上一次「在根页面收到返回」的时间戳（单调时钟，毫秒）；0 表示尚未记录。 */
@@ -127,8 +134,39 @@ class MainActivity : BridgeActivity() {
         // 页面开始加载后，延迟注入 inset（覆盖 onCreate 阶段页面未就绪的情况）
         val wv = bridge?.webView
         if (wv != null) {
+            // QQ 网页授权桥：前端 auth 层「使用 QQ 登录」→ 拉起独立 WebView Activity，
+            // 站点自己在授权页完成 QQ 登录；拿到的 b2_token 走 onActivityResult 回前端。
+            wv.addJavascriptInterface(object : Any() {
+                @JavascriptInterface
+                fun startQqLogin() {
+                    // @JavascriptInterface 在 WebView 的 JS 线程回调，切回主线程再起 Activity。
+                    runOnUiThread {
+                        startActivityForResult(
+                            Intent(this@MainActivity, QqLoginActivity::class.java),
+                            REQ_QQ_LOGIN,
+                        )
+                    }
+                }
+            }, "TGNative")
             wv.postDelayed({ injectInsets(wv, cachedTop, cachedBottom) }, 600)
         }
+    }
+
+    /**
+     * QQ 网页授权结果回传。
+     * 只有 RESULT_OK 且带 token 才调用前端；取消 / 超时静默返回，
+     * 不弹错、不广播 tg:auth-lost（避免把已有会话误登出）。
+     */
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_QQ_LOGIN || resultCode != Activity.RESULT_OK) return
+        val token = data?.getStringExtra(QqLoginActivity.EXTRA_B2_TOKEN).orEmpty()
+        if (token.isEmpty()) return
+        val webView = bridge?.webView ?: return
+        // JSONObject.quote 负责 JS 字符串转义，杜绝 token 里的引号/反斜杠破坏注入脚本。
+        val js = "window.TG && typeof TG.onQqLoginToken === 'function' && " +
+            "TG.onQqLoginToken(${JSONObject.quote(token)})"
+        webView.evaluateJavascript(js, null)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

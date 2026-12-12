@@ -211,6 +211,72 @@ class RouterTest {
         assertTrue(JSONObject(String(res.body, Charsets.UTF_8)).getBoolean("ok"))
     }
 
+    // ---------- /api/loginWithToken（QQ 网页授权） ----------
+
+    @Test
+    fun loginWithTokenCreatesSession() {
+        val remote = FakeRemote()
+        remote.postHandler = { path, _, token ->
+            when {
+                path.startsWith("jwt-auth/v1/token/validate") -> 200 to JSONObject()
+                path.startsWith("b2/v1/getUserInfo") -> {
+                    assertEquals("QQ_TOKEN_123", token)
+                    200 to JSONObject("""{"user_data":{"id":"8023","name":"QQ昵称"}}""")
+                }
+                else -> 404 to JSONObject()
+            }
+        }
+        val r = router(remote)
+        val res = r.handle(req("POST", "/api/loginWithToken", body = """{"token":"QQ_TOKEN_123"}"""))
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertTrue(out.getBoolean("ok"))
+        val user = out.getJSONObject("user")
+        assertEquals("8023", user.optString("id"))
+        assertEquals("QQ昵称", user.optString("name"))
+        assertTrue(out.optString("expiresAt").isNotEmpty())
+
+        val cookie = res.headers.first { it.first == "Set-Cookie" }.second
+        assertTrue(cookie.startsWith("tg_session="))
+        assertTrue(cookie.contains("HttpOnly"))
+        val sid = cookie.removePrefix("tg_session=").substringBefore(';')
+        val status = JSONObject(String(r.handle(req("GET", "/api/status", cookie = "tg_session=$sid")).body, Charsets.UTF_8))
+        assertTrue(status.getBoolean("ok"))
+        assertEquals("QQ昵称", status.getJSONObject("user").optString("name"))
+
+        // 凭证必须以 Bearer 透传给站点 validate（fake 的 requestRemoteJson 委托给 requestRemote）
+        assertTrue(remote.postCalls.any {
+            it.path.startsWith("jwt-auth/v1/token/validate") && it.token == "QQ_TOKEN_123"
+        })
+    }
+
+    @Test
+    fun loginWithTokenRejectsInvalidToken() {
+        val remote = FakeRemote()
+        remote.postHandler = { path, _, _ ->
+            if (path.startsWith("jwt-auth/v1/token/validate")) {
+                403 to JSONObject().put("message", "invalid token")
+            } else {
+                200 to JSONObject()
+            }
+        }
+        val r = router(remote)
+        val res = r.handle(req("POST", "/api/loginWithToken", body = """{"token":"BAD_TOKEN"}"""))
+        assertEquals(401, res.status)
+        assertTrue(String(res.body, Charsets.UTF_8).contains("QQ 登录凭证无效"))
+        assertFalse(res.headers.any { it.first == "Set-Cookie" })
+        assertFalse("非法凭证不得继续拉取用户资料", remote.postCalls.any { it.path.startsWith("b2/v1/getUserInfo") })
+    }
+
+    @Test
+    fun loginWithTokenEmptyBody() {
+        val remote = FakeRemote()
+        val r = router(remote)
+        val res = r.handle(req("POST", "/api/loginWithToken", body = """{"token":""}"""))
+        assertEquals(400, res.status)
+        assertEquals(0, remote.postCalls.size)
+    }
+
     // ---------- logout / avatar ----------
 
     private fun loginFor(router: Router, remote: FakeRemote): String {
@@ -297,6 +363,33 @@ class RouterTest {
         assertTrue(out.getBoolean("ok"))
         assertEquals(200, out.getInt("status"))
         assertEquals("c1", (out.get("data") as JSONArray).optString(0))
+    }
+
+    @Test
+    fun callUserMessageKeepsPagesAndUnread() {
+        val remote = FakeRemote()
+        val r = router(remote)
+        val sid = loginFor(r, remote)
+        remote.postCalls.clear()
+        remote.postHandler = { path, _, token ->
+            assertEquals("b2/v1/getUserMessage", path)
+            assertEquals("JWT9", token)
+            200 to JSONObject()
+                .put("pages", 4)
+                .put("unread", 3)
+                .put("data", JSONArray().put(JSONObject().put("id", "m1")))
+        }
+        val res = r.handle(
+            req("POST", "/api/call", body = """{"endpoint":"getUserMessage"}""", cookie = "tg_session=$sid")
+        )
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertTrue(out.getBoolean("ok"))
+        val data = out.getJSONObject("data")
+        assertEquals(1, data.getJSONArray("rows").length())
+        assertEquals("m1", data.getJSONArray("rows").getJSONObject(0).optString("id"))
+        assertEquals(4, data.getInt("pages"))
+        assertEquals(3, data.getInt("unread"))
     }
 
     @Test

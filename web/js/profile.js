@@ -911,8 +911,13 @@
       { name: 'new-comments', icon: 'i-spark', label: '最新评论' }
     ];
     return '<div class="tg-grid4">' + cells.map(function (cell) {
+      let badge = '';
+      if (cell.name === 'message') {
+        const n = U.num(TG.state.get('messageUnread')) || 0;
+        if (n > 0) badge = '<span class="tg-grid4__badge">' + (n > 99 ? '99+' : n) + '</span>';
+      }
       return '<button class="tg-grid4__cell" type="button" data-action="feature" data-name="' + cell.name + '">' +
-        icon(cell.icon) + '<span>' + cell.label + '</span></button>';
+        icon(cell.icon) + badge + '<span>' + cell.label + '</span></button>';
     }).join('') + '</div>';
   }
 
@@ -952,6 +957,17 @@
           fetchProfileIfNeeded();
           update();
         }
+      });
+    }
+    // 进入「我的」Tab 拉一次消息未读数，只用于宫格角标（本地展示，不写站点状态）。
+    if (TG.state.get('session').ok && TG.api && TG.api.message &&
+        typeof TG.api.message.list === 'function') {
+      TG.api.message.list().then(function (env) {
+        if (!env || !env.ok || !env.data) return;
+        const n = U.num(env.data.unread) || 0;
+        if (n !== (U.num(TG.state.get('messageUnread')) || 0)) TG.state.set({ messageUnread: n });
+      }).catch(function () {
+        /* 离线 / 未登录静默降级：不打扰用户，角标保持上次的值 */
       });
     }
     // 登录响应已带字段则不回源；字段不全时拉一次完整资料
@@ -1030,7 +1046,16 @@
       TG.bus.emit('tg:tab', 'saved');
       return;
     }
-    const labels = { message: '消息', comments: '我的评论', 'new-comments': '最新评论' };
+    if (name === 'message') {
+      if (TG.overlays && TG.overlays.message && typeof TG.overlays.message.open === 'function') {
+        TG.overlays.message.open();
+      } else {
+        TG.toast('当前版本不支持消息通知', 'warn');
+      }
+      return;
+    }
+    // 私信 / 我的评论列表不在这次范围内，保持原「即将开放」文案不动。
+    const labels = { comments: '我的评论', 'new-comments': '最新评论' };
     TG.toast((labels[name] || '该功能') + '即将开放');
   });
 

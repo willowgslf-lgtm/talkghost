@@ -138,6 +138,7 @@ interface TtsEngine {
  * GET  /api/article/<id>    单篇正文
  * GET  /api/author/<key>    作者资料 + 文章
  * POST /api/login           登录（转发 jwt-auth/v1/token，JWT 仅存内存，HttpOnly Cookie 会话）
+ * POST /api/loginWithToken   QQ 网页授权：站点 b2_token 核验后换本机会话（HttpOnly Cookie）
  * POST /api/tts             Android 原生 TextToSpeech 合成（WAV 字节流，引擎不可用返回 503 降级）
  * POST /api/avatar          头像刷新（b2/v1/getUserInfo）
  * POST /api/logout          登出
@@ -190,6 +191,7 @@ class Router(
             }
             "POST" -> when (req.path) {
                 "/api/login" -> handleLogin(req)
+                "/api/loginWithToken" -> handleLoginWithToken(req)
                 "/api/tts" -> handleTts(req)
                 "/api/tts/cloud" -> handleTtsCloud(req)
                 "/api/tts/cloud/config" -> handleTtsCloudConfig(req)
@@ -875,36 +877,7 @@ class Router(
                 put("lv", if (jr.has("lv")) jr.opt("lv") else JSONObject.NULL)
             }
             // 登录成功后拉取用户资料以同步头像与资料字段（失败不影响登录）
-            val (_, info) = remote.requestRemoteJson("b2/v1/getUserInfo", JSONObject(), token)
-            if (info is JSONObject) {
-                val data = info.opt("data")
-                val avatar = JsonUtil.findAvatar(info).ifEmpty { JsonUtil.findAvatar(data) }
-                if (avatar.isNotEmpty()) user.put("avatar", avatar)
-                // 真机 getUserInfo 的 user_data 在顶层（不是 data.user_data），两种都兼容。
-                val ud = info.optJSONObject("user_data") ?: (data as? JSONObject)?.optJSONObject("user_data")
-                if (ud != null) {
-                    val name = ud.optString("name")
-                        .ifEmpty { ud.optString("display_name") }
-                        .ifEmpty { ud.optString("nickname") }
-                        .ifEmpty { ud.optString("user_nicename") }
-                    if (name.isNotEmpty()) user.put("name", name)
-                    val email = ud.optString("user_email")
-                    if (email.isNotEmpty()) user.put("email", email)
-                    if (ud.optString("user_code").isNotEmpty()) {
-                        user.put("user_code", ud.optString("user_code"))
-                    }
-                }
-                // 同步背景图/简介/头衔/认证状态/徽章/等级（对齐 server.py _pick_profile_fields：
-                // data 与 data.user_data 合并探测，字符串缺失给空串，verify/lv 原样透传，徽章非数组给空数组）
-                // 只覆盖「确实取到」的字段：登录响应本身已有 cover/desc/lv 等真值时，
-                // 不能被 getUserInfo 的空串 / 空数组 / null 抹掉（真机响应字段分布不一）。
-                pickProfileFields(info).forEach { (k, v) ->
-                    if (v is String && v.isEmpty()) return@forEach
-                    if (v is JSONArray && v.length() == 0) return@forEach
-                    if (v === JSONObject.NULL) return@forEach
-                    user.put(k, v)
-                }
-            }
+            enrichUserFromToken(token, user)
             val now = System.currentTimeMillis() / 1000
             sessions.put(sid, Sessions.Entry(token, user, now))
             val expiresAt = isoOf(now + Sessions.TTL)
@@ -923,6 +896,127 @@ class Router(
         val msg = if (res is JSONObject && res.has("message")) res.optString("message") else "登录失败"
         val code = if (status in 400..499) status else 401
         return Response.json(obj { put("ok", false); put("message", msg) }, code)
+    }
+
+    /**
+     * token → getUserInfo → 把用户资料补进 user（失败不影响登录）。
+     * 从原 handleLogin 逐行抽出，供密码登录与 QQ 网页授权登录复用，行为零变化：
+     * 只覆盖「确实取到」的字段，不让 getUserInfo 的空串 / 空数组 / null 抹掉已有真值。
+     */
+    private fun enrichUserFromToken(token: String, user: JSONObject) {
+        val (_, info) = remote.requestRemoteJson("b2/v1/getUserInfo", JSONObject(), token)
+        if (info is JSONObject) {
+            val data = info.opt("data")
+            val avatar = JsonUtil.findAvatar(info).ifEmpty { JsonUtil.findAvatar(data) }
+            if (avatar.isNotEmpty()) user.put("avatar", avatar)
+            // 真机 getUserInfo 的 user_data 在顶层（不是 data.user_data），两种都兼容。
+            val ud = info.optJSONObject("user_data") ?: (data as? JSONObject)?.optJSONObject("user_data")
+            if (ud != null) {
+                val name = ud.optString("name")
+                    .ifEmpty { ud.optString("display_name") }
+                    .ifEmpty { ud.optString("nickname") }
+                    .ifEmpty { ud.optString("user_nicename") }
+                if (name.isNotEmpty()) user.put("name", name)
+                val email = ud.optString("user_email")
+                if (email.isNotEmpty()) user.put("email", email)
+                if (ud.optString("user_code").isNotEmpty()) {
+                    user.put("user_code", ud.optString("user_code"))
+                }
+                // QQ 登录只有 token、没有 jwt-auth 响应体，id 只能从 getUserInfo 补；
+                // 密码登录已有真值则绝不覆盖，旧行为零变化。
+                if (user.optString("id").isEmpty()) {
+                    val uid = ud.optString("id").ifEmpty { ud.optString("user_id") }
+                    if (uid.isNotEmpty()) user.put("id", uid)
+                }
+            }
+            // 同步背景图/简介/头衔/认证状态/徽章/等级（对齐 server.py _pick_profile_fields）
+            pickProfileFields(info).forEach { (k, v) ->
+                if (v is String && v.isEmpty()) return@forEach
+                if (v is JSONArray && v.length() == 0) return@forEach
+                if (v === JSONObject.NULL) return@forEach
+                user.put(k, v)
+            }
+        }
+    }
+
+    /**
+     * QQ 网页授权专用：由站点 b2_token 构造 user。
+     * 密码登录的 jwt-auth/v1/token 响应自带资料；QQ 流程只有一个 token，
+     * 因此先给最小可用 user，再复用 [enrichUserFromToken] 补齐（拉不到也不阻断）。
+     */
+    private fun buildUserFromToken(token: String): JSONObject {
+        val user = obj {
+            put("id", "")
+            put("name", "QQ用户")
+            put("email", "")
+            put("user_code", "")
+            put("avatar", "")
+            put("cover", "")
+            put("signature", "")
+            put("desc", "")
+            put("user_title", "")
+            put("verify", JSONObject.NULL)
+            put("b2zy_badges", JSONArray())
+            put("lv", JSONObject.NULL)
+        }
+        enrichUserFromToken(token, user)
+        return user
+    }
+
+    /**
+     * 核验 QQ 登录拿到的 b2_token 确实是站点签发的凭证（不信任前端传入值）。
+     * WP jwt-auth 的 validate 端点只收 POST，先走 POST；个别站点变体只挂 GET，
+     * 404/405 时再试一次 GET。若 validate 端点根本没部署（仍 404/405），
+     * 退化为 getUserInfo 探测：拿到任一用户标识才放行。
+     */
+    private fun verifyQqToken(token: String): Boolean {
+        var status = remote.requestRemoteJson("jwt-auth/v1/token/validate", JSONObject(), token).first
+        if (status == 404 || status == 405) {
+            status = remote.requestRemote("jwt-auth/v1/token/validate", null, token).first
+        }
+        if (status == 200) return true
+        if (status != 404 && status != 405) return false
+        val (infoStatus, info) = remote.requestRemoteJson("b2/v1/getUserInfo", JSONObject(), token)
+        return infoStatus == 200 && hasSiteIdentity(info)
+    }
+
+    /** 从 getUserInfo 的多种字段分布里判断是否确实返回了某个用户。 */
+    private fun hasSiteIdentity(info: Any): Boolean {
+        if (info !is JSONObject) return false
+        val data = info.opt("data") as? JSONObject
+        val candidates = listOf(info, data, info.optJSONObject("user_data"), data?.optJSONObject("user_data"))
+        return candidates.any { o ->
+            o != null && listOf("id", "user_id", "name", "user_code").any { key ->
+                o.optString(key).isNotEmpty()
+            }
+        }
+    }
+
+    /**
+     * POST /api/loginWithToken —— QQ 网页授权成功后，用站点 b2_token 建本机会话。
+     * 与 handleLogin 同一套会话落盘 + HttpOnly Cookie 下发，全 App 登录态互通。
+     */
+    private fun handleLoginWithToken(req: Request): Response {
+        val token = parseBody(req).optString("token").trim()
+        if (token.isEmpty()) return Response.errorJson("QQ 登录凭证不能为空", 400)
+        if (!verifyQqToken(token)) {
+            return Response.errorJson("QQ 登录凭证无效，请重试", 401)
+        }
+        val sid = sessions.newSid()
+        val user = buildUserFromToken(token)
+        val now = System.currentTimeMillis() / 1000
+        sessions.put(sid, Sessions.Entry(token, user, now))
+        return Response.json(
+            obj {
+                put("ok", true)
+                put("user", user)
+                put("expiresAt", isoOf(now + Sessions.TTL))
+            },
+            200,
+            listOf(
+                "Set-Cookie" to "tg_session=$sid; Path=/; Max-Age=${Sessions.COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax",
+            ),
+        )
     }
 
     /**
@@ -1257,6 +1351,19 @@ class Router(
                 data = obj {
                     put("pages", res.optInt("pages", 1))
                     put("data", rows)
+                }
+            }
+        }
+        // 消息通知：站点 getUserMessage 返回 {pages, unread, data:[...]}。
+        // 统一解包 data 会把 pages/unread 丢掉，未读角标与分页都会失效，
+        // 故同 getTopicList 做一次特判，把三者一起包进 data 下发给前端。
+        if (ok && endpoint == "getUserMessage" && res is JSONObject && res.has("data")) {
+            val rows = res.optJSONArray("data")
+            if (rows != null) {
+                data = obj {
+                    put("rows", rows)
+                    put("pages", res.optInt("pages", 1))
+                    put("unread", res.optInt("unread", 0))
                 }
             }
         }

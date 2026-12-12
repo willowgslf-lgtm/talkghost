@@ -489,6 +489,8 @@
     tab: 'discover',
     list: { filter: 'all', cat: null, sort: 'date', rendered: 0, feed: 'rec' },
     session: { ok: false, user: null },
+    /** 消息未读数（本地角标；站点无标记已读端点，仅作展示，不回写） */
+    messageUnread: 0,
     prefs: { fontScale: 1, theme: 'dark', bg: 'default', voice: 'zh-CN-XiaoxiaoNeural', rate: 1 },
     overlay: [],
     reader: { id: null, paraIdx: -1, scrollTop: 0 },
@@ -896,5 +898,52 @@
       /* 同上：异常时交回原生 */
     }
     return 'false';
+  };
+
+  /* ==========================================================================
+   * 11. QQ 网页授权回调（MainActivity 读到站点 b2_token 后注入）
+   *
+   * 与返回键入口同理：core.js 先于 api.js / overlays.js 加载，
+   * 这里只定义函数，调用时才访问 TG.api / TG.overlays / TG.ui。
+   * 收尾严格对齐 overlays.js 的 onSubmitAuth（同一 state 结构 / tg:session / toast）。
+   * ========================================================================== */
+  TG.onQqLoginToken = function (token) {
+    const value = String(token || '');
+    if (!value) {
+      TG.toast('QQ 登录未取得凭证，请重试', 'warn');
+      return Promise.resolve(envelope(false, 0, null, 'QQ 登录未取得凭证，请重试', 'param'));
+    }
+    if (!TG.api || typeof TG.api.loginWithToken !== 'function') {
+      TG.toast('当前版本不支持 QQ 登录', 'warn');
+      return Promise.resolve(envelope(false, 404, null, '当前版本不支持 QQ 登录', 'unsupported'));
+    }
+    return TG.api.loginWithToken(value).then(function (env) {
+      if (!env || !env.ok) {
+        TG.toast((env && env.message) || 'QQ 登录失败，请重试', 'warn');
+        return env || envelope(false, 0, null, 'QQ 登录失败，请重试', 'network');
+      }
+      const payload = env.data || {};
+      // 与 onSubmitAuth 415-424 完全同形；只关 auth 层，避免误关其它覆盖层。
+      state.set({
+        session: {
+          ok: true,
+          user: payload.user || null,
+          expiresAt: payload.expiresAt || ''
+        }
+      });
+      bus.emit('tg:session', state.get('session'));
+      if (TG.ui && TG.ui.stack && TG.ui.stack.top() && TG.ui.stack.top().name === 'auth') {
+        TG.ui.stack.pop();
+      }
+      TG.toast('登录成功');
+      // 消费 openAuth({replay}) 传入的待重放动作（密码登录同样有这一步）
+      if (TG.overlays && TG.overlays.auth && typeof TG.overlays.auth.consumeReplay === 'function') {
+        TG.overlays.auth.consumeReplay();
+      }
+      return env;
+    }).catch(function () {
+      TG.toast('QQ 登录失败，请重试', 'warn');
+      return envelope(false, 0, null, 'QQ 登录失败，请重试', 'network');
+    });
   };
 })(window.TG = window.TG || {});

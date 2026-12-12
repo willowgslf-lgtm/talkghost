@@ -322,6 +322,12 @@
       count: num(c.count || c.user_count || c.members),
       topic_count: num(c.topic_count || c.post_count || 0),
       user_count: num(c.user_count || c.members || 0),
+      // 站点圈级 type='lv' 表示权限圈；仅用于标识/提示，真正的可见性以帖子级 allow_read 为准。
+      type: String(c.type || ''),
+      restricted: c.type === 'lv',
+      // 用于「尚未进入权限圈」的提示判断；字段缺失时按「已在圈内」处理，不误伤。
+      in_circle: c.in_circle !== false && c.is_member !== false,
+      is_circle_admin: !!(c.is_circle_admin || c.is_admin),
       tags: c.tags || []
     };
   }
@@ -567,8 +573,23 @@
       cover: cover,
       images: images,
       files: files,
-      videos: videos
+      videos: videos,
+      // 帖子级权限：站点真实字段是 allow_read={allow:false,type:'current_circle_read'}。
+      // 缺省 / 字段缺失一律放行，绝不能因改版漏字段把公开帖误判成私密帖。
+      allowRead: !(t.allow_read && t.allow_read.allow === false),
+      // 权限上下文原样保留，供后续接口（如评论）使用，不参与本地判定。
+      role: String(t.role || (t.data && t.data.role) || '')
     };
+  }
+
+  /**
+   * 帖子级可见性判定。
+   * 同一圈里会混有公开帖与私密帖，必须逐帖过滤，不能按圈级 type 整圈拦。
+   * @param {Object} t normalizeTopic 归一后的动态
+   * @returns {boolean} 是否允许展示正文
+   */
+  function canReadCircleTopic(t) {
+    return !t || t.allowRead !== false;
   }
 
   /** 附件区（图片 / 视频 / 文件）：信息流与详情层共用，保证两处口径一致。 */
@@ -668,6 +689,8 @@
         return (b.t.vote + b.t.comment_count) - (a.t.vote + a.t.comment_count);
       });
     }
+    // 逐帖过滤私密帖：圈级 type 不能代表单条动态的可见性。
+    pool = pool.filter(function (x) { return canReadCircleTopic(x.t); });
     const out = [];
     pool.forEach(function (x) {
       const key = String(topicKey(x.t.topic_id));
@@ -762,10 +785,17 @@
       const pic = c.icon
         ? '<img src="' + esc(c.icon) + '" alt="" loading="lazy">'
         : '<span>' + esc(c.name.slice(0, 1)) + '</span>';
+      // 权限圈加锁标记，但仍可点击：圈内可能混有公开帖，靠帖子级 allow_read 逐条过滤。
+      const lock = c.restricted
+        ? '<svg class="fb-circle-chip__lock" viewBox="0 0 24 24" aria-hidden="true">' +
+          '<path d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5zm0 2a3 3 0 0 1 3 3v3H9V7a3 3 0 0 1 3-3z" fill="currentColor"/></svg>权限圈'
+        : '';
       return '<button class="fb-circle-chip' + (c.id === currentCircle ? ' is-active' : '') +
+        (c.restricted ? ' is-restricted' : '') +
         '" data-action="circle-pick" data-circle="' + c.id + '" type="button">' +
         '<i class="fb-circle-chip__pic">' + pic + '</i>' +
         '<span class="fb-circle-chip__name">' + esc(c.name) + '</span>' +
+        (lock ? '<span class="fb-circle-chip__tag">' + lock + '</span>' : '') +
         '<small>' + numText(c.topic_count) + '</small></button>';
     }).join('');
     return '<div class="fb-circles">' + items + '</div>';
@@ -777,6 +807,10 @@
       return ui.skeleton('topic');
     }
     const pool = fbPool();
+    // 有私密帖被过滤时，统计条数以「实际可见」为准，不再拿站点原始 total 冒充可见量。
+    const shownTotal = pool.length < feed.list.length
+      ? pool.length
+      : (num(feed.total) || circleStats.topics || pool.length);
     if (!pool.length) {
       return feedStatsHTML() + feedCirclesHTML() +
         '<button class="fb-search" data-action="open-search" type="button">' +
@@ -789,7 +823,7 @@
       more = '<button class="tg-circle-more" data-action="circle-more" type="button">' +
         icon('i-refresh') + '加载更多' + '</button>';
     } else {
-      more = '<div class="fb-end">共 ' + numText(feed.total || circleStats.topics || pool.length) +
+      more = '<div class="fb-end">共 ' + numText(shownTotal) +
         ' 条帖子 · ' + numText(circleStats.total || circles.length) + ' 个圈子 · 内容来自 talkghost.com</div>';
     }
     return feedStatsHTML() + feedCirclesHTML() +
@@ -888,6 +922,11 @@
   /** 选择圈子。 */
   function pickCircle(id) {
     currentCircle = num(id);
+    const c = circles.find(function (x) { return x.id === currentCircle; });
+    if (c && c.restricted && !c.in_circle && !c.is_circle_admin) {
+      // 只提示、不硬拦：权限圈里也可能有公开帖，进圈后由 allow_read 逐帖过滤。
+      TG.toast('这是权限圈子，你还没有进入权限', 'warn');
+    }
     renderBar();
     loadFeed(true).then(renderBody);
   }
@@ -990,6 +1029,9 @@
       vote_set: false,
       comment_count: 0,
       circle_name: '',
+      /** 帖子级权限：默认放行；详情接口明确 allow_read.allow=false 时置 false。 */
+      allowRead: true,
+      role: '',
       /** 详情正文是否已就绪（列表页带过来的数据也算就绪）。 */
       detail_loaded: false,
       /** 详情降级文案（拉取失败时给用户一句人话，而不是空白）。 */
@@ -1014,6 +1056,8 @@
     t.vote_set = !!card.vote_set;
     t.comment_count = num(card.comment_count);
     t.circle_name = String(card.circle_name || '');
+    t.allowRead = card.allowRead !== false;
+    t.role = String(card.role || '');
     // 附件必须随卡片带进详情：详情接口经常不回附件，漏带就会出现「列表有、详情没有」
     if (card.images && card.images.length) t.images = card.images.slice();
     if (card.files && card.files.length) t.files = card.files.slice();
@@ -1067,7 +1111,8 @@
     ui.stack.push('circle');
     // 先补详情再拉评论：详情接口匿名可读，能补全「无索引入口」缺失的正文与作者。
     loadTopicDetail(id).then(function () {
-      loadComments(true);
+      // 私密帖不拉评论：站点评论接口可能对无权限用户返回错误或泄露摘要。
+      if (openTopic && openTopic.allowRead !== false) loadComments(true);
     });
   }
 
@@ -1097,6 +1142,20 @@
   function applyDetail(raw) {
     const d = normalizeTopic(raw);
     if (!d) return;
+    // 帖子级门禁：详情明确 allow_read.allow=false 时，正文/附件一律不落进 openTopic，
+    // 也不覆盖列表卡片带过来的数据；只打标记，由 renderTopicLayer 渲染统一提示。
+    if (raw.allow_read && raw.allow_read.allow === false) {
+      openTopic.allowRead = false;
+      openTopic.role = d.role;
+      openTopic.detail_loaded = true;
+      openTopic.detail_error = '';
+      openTopic.content = '';
+      openTopic.images = [];
+      openTopic.files = [];
+      openTopic.videos = [];
+      return;
+    }
+    if (raw.allow_read && raw.allow_read.allow !== false) openTopic.allowRead = true;
     const rawAuthor = raw.author || raw.user || {};
     const hasAuthor = !!(rawAuthor.name || rawAuthor.nickname || rawAuthor.display_name);
     const rawMeta = (raw.meta && typeof raw.meta === 'object') ? raw.meta : {};
@@ -1160,6 +1219,20 @@
     const t = openTopic;
     if (!t) {
       el.innerHTML = '';
+      return;
+    }
+    // 帖子级门禁：无权限时只渲染中文提示 + 返回按钮，不渲染正文/附件/评论/回复框。
+    if (t.allowRead === false) {
+      el.innerHTML =
+        '<div class="tg-layer__head">' +
+        '<button class="tg-layer__close" data-action="close" data-layer="circle" type="button">' + icon('i-close') + '</button>' +
+        '<h2 class="tg-layer__title">动态详情</h2>' +
+        '</div>' +
+        '<div class="tg-layer__body tg-ctopic">' +
+        '<div class="tg-ctopic__restricted">' + icon('i-clock') +
+        '<p>这条动态仅圈内成员可见</p>' +
+        '<button class="tg-btn tg-btn--ghost" type="button" data-action="close" data-layer="circle">返回</button>' +
+        '</div></div>';
       return;
     }
     // 正文三态：有正文 → 正文；详情已就绪但为空 → (无正文)；否则 → 加载中 / 降级文案
