@@ -131,6 +131,8 @@
   /**
    * 发帖成功后本地留痕：去重、unshift、上限 50 条。
    * source==='circle' 时可用 topicId/circleName/content 记录圈子动态兜底。
+   * 覆盖范围仅 article/circle（App 内只有这两个发布入口）；快讯等站点类型
+   * 不写本机留痕，统一走网络源，拿不到就诚实降级（Q6 拍板，不扩展结构）。
    * @param {{source?:string, id:string, topicId?:string, title?:string, url?:string,
    *          date?:string, circleName?:string, content?:string}} post
    */

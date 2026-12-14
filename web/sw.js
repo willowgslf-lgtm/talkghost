@@ -1,11 +1,11 @@
-/* TalkGhost 离线缓存 v16
+/* TalkGhost 离线缓存 v17
  * 变化点：
- *   1. 缓存桶版本 v16（3.3.6 消息跳转修复：强制失效 v15 缓存桶，确保 overlays.js 等新资源生效）
+ *   1. 缓存桶版本 v17（3.3.7 我的发布全类型收录 + slug 用户文章修复：强制失效 v16 缓存桶，确保 overlays.js 等新资源生效）
  *   2. ASSETS 新增 js/calendar.js（3.3.5 日历签到模块）
  *   3. activate 时保留 tg-tts-* 音频桶（播放器三层缓存的第二层）
  *   4. 静态资源网络优先，保证代码更新立即生效；离线回退缓存
  */
-const CACHE = 'talkghost-reader-v16';
+const CACHE = 'talkghost-reader-v17';
 const TTS_PREFIX = 'tg-tts-';
 const ASSETS = [
   './',

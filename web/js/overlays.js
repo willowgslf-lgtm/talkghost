@@ -1479,18 +1479,83 @@
   }
 
   /**
-   * 双源并行拉取：文章源（3.3.2 原路径）与圈子源（本轮新增）各自 catch，互不影响。
+   * 快讯条目归一（best-effort）：站点无样本，字段按 B2 常见结构取值；
+   * 拿不到 id 的行直接跳过（不伪造），调用方据此标 coverage:partial。
+   * @param {*} item
+   * @returns {Object|null} {id,title,url,date,sortTs,meta,content}
+   */
+  function normalizeNewsflashRow(item) {
+    if (!item || typeof item !== 'object') return null;
+    const rawId = item.id == null ? (item.newsflash_id == null ? item.nfid : item.newsflash_id) : item.id;
+    const id = String(rawId == null ? '' : rawId).trim();
+    if (!id || id === '0') return null;
+    const strip = function (v) { return String(v == null ? '' : v).replace(/<[^>]*>/g, '').trim(); };
+    const rawDate = item.date == null ? (item.time == null ? item.created_at : item.time) : item.date;
+    const title = strip(item.title) || strip(item.content) || strip(item.text).slice(0, 60);
+    return {
+      id: id,
+      title: title || '未命名快讯',
+      url: String(item.link || item.url || item.permalink || ''),
+      date: String(rawDate == null ? '' : rawDate),
+      sortTs: myPostSortTs(rawDate),
+      meta: String(item.category_name || item.type_name || ''),
+      content: strip(item.content || item.text).slice(0, 200)
+    };
+  }
+
+  /**
+   * 快讯源：POST /api/call → b2/v1/getNewsflashesList（只读白名单，匿名 200）。
+   * normalizeCallResult 会把站点 {data:[...],pages} 上抽一层，故兼容数组/两种对象形状。
+   * 失败只在本地 catch，绝不拖垮文章/圈子源。
+   * @param {number} userId 站点数字 id
+   * @returns {Promise<{ok:boolean, rows:Array, coverage:string, error:string, idMissing?:boolean}>}
+   */
+  function fetchNewsflash(userId) {
+    const id = Number(userId) || 0;
+    if (!id) return Promise.resolve({ ok: false, rows: [], coverage: 'none', error: '无法定位当前用户 id', idMissing: true });
+    if (!(TG.api && typeof TG.api.call === 'function')) {
+      return Promise.resolve({ ok: false, rows: [], coverage: 'none', error: '' });
+    }
+    return TG.api.call('getNewsflashesList', { user_id: id, term: 0, post_paged: 1 }).then(function (env) {
+      if (!env || !env.ok) return { ok: false, rows: [], coverage: 'none', error: (env && env.message) || '' };
+      const payload = env.data || {};
+      let list = [];
+      if (Array.isArray(payload)) list = payload;
+      else if (Array.isArray(payload.data)) list = payload.data;
+      else if (Array.isArray(payload.list)) list = payload.list;
+      const rows = [];
+      let skipped = 0;
+      list.forEach(function (raw) {
+        const row = normalizeNewsflashRow(raw);
+        if (row) rows.push(row);
+        else skipped += 1;
+      });
+      return {
+        ok: true,
+        rows: rows,
+        coverage: skipped > 0 ? 'partial' : 'full',
+        error: '',
+        skipped: skipped
+      };
+    }).catch(function () {
+      return { ok: false, rows: [], coverage: 'none', error: '' };
+    });
+  }
+
+  /**
+   * 三源并行拉取：文章（3.3.2）/ 圈子（3.3.3）/ 快讯（本轮）各自 catch，互不影响。
    * @param {string} key /api/author/<key> 的用户标识
    * @param {number} uid 站点数字用户 id（0 = 无法对齐，不拉圈子网络源）
-   * @returns {Promise<{articles:Object, circles:Object}>}
+   * @param {number} [wpIdHint] 文章源回填的 WP 数字 id（可选，快讯优先用）
+   * @returns {Promise<{articles:Object, circles:Object, newsflashes:Object}>}
    */
-  function fetchSources(key, uid) {
+  function fetchSources(key, uid, wpIdHint) {
     const articlePromise = (TG.api && TG.api.myPosts && typeof TG.api.myPosts.list === 'function')
       ? TG.api.myPosts.list(key).then(function (env) {
           if (!env) return { ok: false, rows: [], error: '' };
           if (env.status === 401) return { ok: false, rows: [], error: '', auth: true };
           if (env.ok && env.data && Array.isArray(env.data.rows)) {
-            return { ok: true, rows: env.data.rows, error: '' };
+            return { ok: true, rows: env.data.rows, wpId: String(env.data.wpId || ''), error: '' };
           }
           return { ok: false, rows: [], error: (env.message || '') };
         }).catch(function () {
@@ -1515,19 +1580,23 @@
         return { ok: false, rows: [], error: '' };
       });
     }
-    return Promise.all([articlePromise, circlePromise]).then(function (results) {
-      return { articles: results[0], circles: results[1] };
+    // 快讯与文/圈并行；uid 缺失但文章源回填了 wpId 时，由 openMyPosts 补一次重试。
+    const newsflashPromise = fetchNewsflash(Number(wpIdHint) || Number(uid) || 0);
+    return Promise.all([articlePromise, circlePromise, newsflashPromise]).then(function (results) {
+      return { articles: results[0], circles: results[1], newsflashes: results[2] };
     });
   }
 
   /**
-   * 三源合并：打 source/local/sortTs，去重（网络优先覆盖本机），按 sortTs 倒序。
+   * 多源合并：打 source/local/sortTs，去重（网络优先覆盖本机），按 sortTs 倒序。
+   * 第四参 newsflash 默认 []：老三参调用行为与 3.3.3 完全一致（零回归）。
    * @param {Array} articles 文章源行
    * @param {Array} circles 圈子源行（normalizeTopic 结构）
    * @param {Array} locals 本机留痕行
+   * @param {Array} [newsflash] 快讯源行（归一后结构）
    * @returns {Array<MyPostRow>}
    */
-  function mergeRows(articles, circles, locals) {
+  function mergeRows(articles, circles, locals, newsflash) {
     const map = new Map();
     function put(row) {
       if (!row || !row.key) return;
@@ -1599,6 +1668,25 @@
         image: String(item.cover || ((item.images || [])[0]) || '')
       });
     });
+    (Array.isArray(newsflash) ? newsflash : []).forEach(function (item) {
+      if (!item || typeof item !== 'object') return;
+      const id = String(item.id == null ? '' : item.id).trim();
+      if (!id || id === '0') return;
+      put({
+        source: 'newsflash',
+        key: 'newsflash:' + id,
+        id: id,
+        topicId: '',
+        title: String(item.title || '未命名快讯'),
+        url: String(item.url || ''),
+        date: String(item.date || ''),
+        sortTs: myPostSortTs(item.date),
+        meta: String(item.meta || ''),
+        content: String(item.content || ''),
+        local: false,
+        image: String(item.image || '')
+      });
+    });
     return Array.from(map.values()).sort(function (a, b) {
       return b.sortTs - a.sortTs;
     });
@@ -1612,9 +1700,9 @@
    */
   function myPostRowHTML(item) {
     const row = item && typeof item === 'object' ? item : {};
-    const source = row.source === 'circle' ? 'circle' : 'article';
-    const srcCls = source === 'circle' ? 'tg-myposts__src--circle' : 'tg-myposts__src--article';
-    const srcLabel = source === 'circle' ? '圈子' : '文章';
+    const source = row.source === 'circle' ? 'circle' : (row.source === 'newsflash' ? 'newsflash' : 'article');
+    const srcCls = 'tg-myposts__src--' + source;
+    const srcLabel = source === 'circle' ? '圈子' : (source === 'newsflash' ? '快讯' : '文章');
     const tags = '<span class="tg-myposts__src ' + srcCls + '">' + srcLabel + '</span>' +
       (row.local ? '<span class="tg-myposts__src tg-myposts__src--local">本机记录</span>' : '');
     const meta = [row.meta, String(row.date || '')].filter(Boolean).map(String).join(' · ');
@@ -1640,7 +1728,7 @@
    * @param {HTMLElement} body
    * @param {string} state
    * @param {{rows?:Array, local?:boolean, message?:string, notice?:string,
-   *          coveragePartial?:boolean}} [payload]
+   *          coveragePartial?:boolean, newsflashPartial?:boolean}} [payload]
    */
   function renderMyPostsState(body, state, payload) {
     if (!body) return;
@@ -1674,7 +1762,7 @@
         : '';
       body.innerHTML = emptyNotice + ui.empty({
         icon: 'i-text',
-        title: '你还没有发布过文章或圈子动态',
+        title: '你还没有发布过文章、圈子动态或快讯',
         desc: '发布第一篇故事或第一条圈子动态后，会出现在这里'
       });
       return;
@@ -1691,6 +1779,10 @@
       notices += '<div class="tg-myposts__notice tg-myposts__notice--partial">' +
         '圈子动态仅显示近期内容</div>';
     }
+    if (p.newsflashPartial) {
+      notices += '<div class="tg-myposts__notice tg-myposts__notice--partial">' +
+        '部分快讯数据暂无法完整展示</div>';
+    }
     if (p.notice) {
       notices += '<div class="tg-myposts__notice tg-myposts__notice--warn">' + esc(p.notice) +
         ' <button type="button" data-action="my-posts-retry">重试</button></div>';
@@ -1700,8 +1792,9 @@
   }
 
   /**
-   * 打开「我的发布」列表层（3.3.3：文章源 + 圈子源双源并行，合并按时间倒序）。
-   * 两类独立成功/失败/为空；本机留痕作为兜底并诚实标注。seq 防串沿用 3.3.2。
+   * 打开「我的发布」列表层（文章 + 圈子 + 快讯三源并行，合并按时间倒序）。
+   * 三源独立成功/失败/为空；一源失败只局部提示，不整页报错。本机留痕兜底并诚实标注。
+   * seq 防串沿用 3.3.2。
    */
   function openMyPosts() {
     const el = ui.layer('myposts');
@@ -1737,43 +1830,59 @@
       return;
     }
 
-    fetchSources(key, uid).then(function (sources) {
+    fetchSources(key, uid, Number(session.user.wp_id || session.user.wpId) || 0).then(function (sources) {
       if (seq !== myPostsSeq) return;
       const a = sources.articles || {};
       const c = sources.circles || {};
+      let nf = sources.newsflashes || {};
       // 文章源 401：沿用 3.3.2 语义，列表内显示未登录态（不广播 tg:auth-lost）。
       if (a.auth) {
         renderMyPostsState(body, 'guest');
         return;
       }
-      const aRows = Array.isArray(a.rows) ? a.rows : [];
-      const cRows = Array.isArray(c.rows) ? c.rows : [];
-      const local = localMyPosts();
-      const aOk = !!a.ok;
-      const cOk = !!c.ok;
+      const render = function () {
+        if (seq !== myPostsSeq) return;
+        const aRows = Array.isArray(a.rows) ? a.rows : [];
+        const cRows = Array.isArray(c.rows) ? c.rows : [];
+        const nRows = Array.isArray(nf.rows) ? nf.rows : [];
+        const local = localMyPosts();
+        const aOk = !!a.ok;
+        const cOk = !!c.ok;
+        const nOk = !!nf.ok;
 
-      // 两源都失败：只有本机留痕可展示则标注展示，否则整页 error。
-      if (!aOk && !cOk) {
-        fallback(a.error || c.error || '');
-        return;
+        // 三源全失败：只有本机留痕可展示则标注展示，否则整页 error。
+        if (!aOk && !cOk && !nOk) {
+          fallback(a.error || c.error || nf.error || '');
+          return;
+        }
+        const merged = mergeRows(aRows, cRows, local, nRows);
+        if (!merged.length) {
+          // 全空（本机也无留痕）→ 空态；有一源失败则带局部重试提示。
+          const emptyNotice = (!aOk || !cOk || !nOk) ? '另一类暂时无法获取，点击重试' : '';
+          renderMyPostsState(body, 'empty', { notice: emptyNotice });
+          return;
+        }
+        // 一源失败、其余可用：列表照常渲染可用源，顶部局部提示 + 重试。
+        let notice = '';
+        if (!aOk || !cOk || !nOk) notice = '另一类暂时无法获取，点击重试';
+        renderMyPostsState(body, 'list', {
+          rows: merged,
+          // 顶部「本机记录」提示仅在整列表都是本机留痕时显示；混排时每行已有本机角标。
+          local: local.length > 0 && aRows.length === 0 && cRows.length === 0 && nRows.length === 0,
+          coveragePartial: c.coverage === 'partial' && cRows.length > 0,
+          newsflashPartial: nf.coverage === 'partial' && nRows.length > 0,
+          notice: notice
+        });
+      };
+      // uid 缺失但文章源已回填 wpId：用真实数字 id 补一次快讯（仍独立失败隔离）。
+      if (nf.idMissing && Number(a.wpId) > 0) {
+        return fetchNewsflash(a.wpId).then(function (retry) {
+          nf = retry;
+          render();
+        });
       }
-      const merged = mergeRows(aRows, cRows, local);
-      if (!merged.length) {
-        // 两源都为空（本机也无留痕）→ 两类都没有的空态；一类失败则带局部重试提示。
-        const emptyNotice = (!aOk || !cOk) ? '另一类暂时无法获取，点击重试' : '';
-        renderMyPostsState(body, 'empty', { notice: emptyNotice });
-        return;
-      }
-      // 一类失败、另一类可用：列表照常渲染可用类，顶部局部提示 + 重试。
-      let notice = '';
-      if (!aOk || !cOk) notice = '另一类暂时无法获取，点击重试';
-      renderMyPostsState(body, 'list', {
-        rows: merged,
-        // 顶部「本机记录」提示仅在整列表都是本机留痕时显示；混排时每行已有本机角标。
-        local: local.length > 0 && aRows.length === 0 && cRows.length === 0,
-        coveragePartial: c.coverage === 'partial' && cRows.length > 0,
-        notice: notice
-      });
+      render();
+      return undefined;
     }).catch(function () {
       fallback('');
     });
@@ -1784,7 +1893,23 @@
   });
 
   ui.on('open-my-post', function (el) {
-    const source = el.getAttribute('data-source') === 'circle' ? 'circle' : 'article';
+    const rawSource = String(el.getAttribute('data-source') || '');
+    const source = rawSource === 'circle' ? 'circle' : (rawSource === 'newsflash' ? 'newsflash' : 'article');
+    if (source === 'newsflash') {
+      // 快讯没有本地详情组件：有站点外链就新窗打开（noopener），否则诚实提示。
+      // 绝不交给 article reader / circle 详情，避免「不在本地索引」类报错。
+      const link = String(el.getAttribute('data-url') || '').trim();
+      if (/^https?:\/\//i.test(link)) {
+        try {
+          window.open(link, '_blank', 'noopener');
+        } catch (err) {
+          TG.toast('快讯请前往站点查看', 'warn');
+        }
+      } else {
+        TG.toast('快讯请前往站点查看', 'warn');
+      }
+      return;
+    }
     if (source === 'circle') {
       // 圈子动态走 circle 详情层（z=85 > myposts z=60），不 pop，关闭后自然回到列表。
       const topicId = String(el.getAttribute('data-topic-id') || el.getAttribute('data-id') || '').trim();

@@ -32,7 +32,9 @@
     getPostVote: 1,
     getCommentList: 1,
     getNewComments: 1,
-    getStreamList: 1
+    getStreamList: 1,
+    // 快讯 tab：站点匿名 POST 实测 200（{data:[],pages:0}），401 不代表会话过期
+    getNewsflashesList: 1
   };
 
   /**
@@ -339,7 +341,10 @@
               author_id: String(post.author_id || '')
             });
           });
-          return envelope(true, env.status || 200, { rows: rows }, '');
+          // wpId 供快讯源复用：slug 用户的 /api/author/<user_code> 已回填真实数字 id，
+          // 前端无需再解析一次作者页；老代理没有该字段时为空串，由数字 uid 兜底。
+          const wpId = String((body.author && body.author.wp_id) || '');
+          return envelope(true, env.status || 200, { rows: rows, wpId: wpId }, '');
         });
       }
     },

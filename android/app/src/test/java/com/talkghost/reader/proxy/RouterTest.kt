@@ -1022,6 +1022,59 @@ class RouterTest {
     }
 
     @Test
+    fun authorSlugHtmlMergeBackfillsWpIdAndFetchesPosts() {
+        // 真根因回归：user_code=dBAAxnlrp 不是 WP nicename，REST search 返回 0 条，
+        // SiteSync 的 HTML 合并路径给出非 null 但 wp_id="" 的 author（旧代码走 if(author!=null)
+        // 分支，posts 恒 0）。新版先统一解析 cfg.authorId=4286 → 回填 → 统一拉 9 篇。
+        val page = """
+            <html><head><meta property="og:title" content="黎渝的基本信息 _ 中国灵异网"></head>
+            <body>
+            <div class="post-user-info"><a href="https://www.talkghost.com/users/dBAAxnlrp">黎渝</a></div>
+            <p class="user-bio">写故事的人</p>
+            <script>{"authorId":"4286","authorBadges":{},"authorTags":[]}</script>
+            </body></html>
+        """.trimIndent()
+        val remote = FakeRemote()
+        remote.postHandler = { path, data, _ ->
+            when {
+                path.startsWith("wp/v2/users?search=dBAAxnlrp") -> 200 to JSONArray()
+                path.startsWith("wp/v2/posts?author=4286") -> {
+                    val arr = JSONArray()
+                    for (i in 0 until 9) {
+                        arr.put(
+                            JSONObject()
+                                .put("id", 131699 + i)
+                                .put("link", "https://www.talkghost.com/" + (131699 + i) + ".html")
+                                .put("date", "2026-12-11T12:04:39")
+                                .put("title", JSONObject().put("rendered", "故事" + i))
+                        )
+                    }
+                    200 to arr
+                }
+                path.startsWith("wp/v2/users?per_page=100") -> 200 to JSONArray()
+                path.startsWith("wp/v2/categories") -> 200 to JSONArray()
+                path == "b2/v1/getUserPublicData" -> {
+                    assertEquals("4286", data!!["user_id"])
+                    200 to JSONObject("""{"name":"黎渝","user_title":"","verify":0,"lv":null}""")
+                }
+                else -> 404 to JSONObject()
+            }
+        }
+        remote.getHandler = { url ->
+            if (url.endsWith("/users/dBAAxnlrp")) 200 to page else 404 to ""
+        }
+        val res = router(remote).handle(req("GET", "/api/author/dBAAxnlrp"))
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertTrue(out.getBoolean("ok"))
+        assertEquals("4286", out.getJSONObject("author").optString("wp_id"))
+        val posts = out.getJSONArray("posts")
+        assertEquals(9, posts.length())
+        assertEquals("131699", posts.getJSONObject(0).optString("id"))
+        assertEquals(1, remote.postCalls.count { it.path.startsWith("wp/v2/posts?author=4286") })
+    }
+
+    @Test
     fun authorFallbackUsersPage() {
         val remote = FakeRemote()
         remote.postHandler = { _, _, _ -> 404 to JSONObject() }

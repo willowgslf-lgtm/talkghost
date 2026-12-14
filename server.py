@@ -60,6 +60,8 @@ ANON_ENDPOINTS = frozenset({
     # 匿名 POST 实测 200，返回 {"circles":[]}；进发帖页不该被本地代理拦成 401
     "getCurrentUserCircleData",
     "getCircleTopCats",
+    # 快讯 tab：匿名 POST 实测 200（{data:[],pages:0}），不拦 401、不触发误登出
+    "getNewsflashesList",
 })
 
 # 站点用这些文案表达「未登录」，统一归一成 401 auth
@@ -1656,30 +1658,7 @@ class Handler(BaseHTTPRequestHandler):
             author = fetch_author_rest(key)
             posts: list[dict] = []
             html = ""
-            if author:
-                wp_id = author.get("wp_id", "")
-                if wp_id:
-                    status, data = request_remote(
-                        "wp/v2/posts?author=" + urllib.parse.quote(wp_id)
-                        + "&per_page=20&orderby=date&order=desc"
-                    )
-                    if status == 200 and isinstance(data, list):
-                        users = fetch_wp_users()
-                        cats = fetch_wp_categories()
-                        for raw in data:
-                            if isinstance(raw, dict) and raw.get("id"):
-                                posts.append(normalize_wp_post(raw, users, cats))
-                # WP REST 拿不到 B2 自定义头像：用其最新文章的详情页补真实头像
-                if not author["author_avatar"] and posts:
-                    status, html = http_get(posts[0]["url"])
-                    if status == 200 and html:
-                        ap = _ArticleParser()
-                        ap.feed(html)
-                        if ap.author["author_avatar"]:
-                            author["author_avatar"] = ap.author["author_avatar"]
-                        if not author["author"] and ap.author["author"]:
-                            author["author"] = ap.author["author"]
-            else:
+            if not author:
                 # 回退：抓取 B2 用户页的静态部分（og:title 名称、.user-bio 简介）
                 status, html = http_get(SITE + "/users/" + urllib.parse.quote(key))
                 if status != 200 or not html:
@@ -1701,20 +1680,43 @@ class Handler(BaseHTTPRequestHandler):
                     "author_bio": bio,
                     "wp_id": "",
                 }
-            # B2 用户页后缀（author_id）不是 WP 数字 id，getUserPublicData 必须传数字。
-            # 数字 id 与 authorBadges / authorTags 都在同一份作者页 HTML 里，取一次就够。
-            wp_id = str((author.get("wp_id") or "") if author else "")
-            if not wp_id and html:
+            # 单一线性流程（与 Router.kt.handleAuthor 镜像）：先确定 final_wp_id 再统一拉文章。
+            # slug 用户 REST search 查不到，但用户页 cfg.authorId 是真实数字 id；
+            # 旧实现只用它取 identity，没回填 author["wp_id"]，posts 分支因此恒空。
+            final_wp_id = str((author.get("wp_id") or "") if author else "")
+            if not final_wp_id and key.isdigit():
+                final_wp_id = key
+            # pageHtml 最多抓一次：仅在仍缺 wp id 时补抓（数字 id 路径行为不变）。
+            if not final_wp_id and not html:
+                status, html = http_get(SITE + "/users/" + urllib.parse.quote(key))
+            if not final_wp_id and html:
                 mid = _AUTHOR_ID_RE.search(html)
                 if mid:
-                    wp_id = mid.group(1)
-            if not wp_id:
-                status, html = http_get(SITE + "/users/" + urllib.parse.quote(key))
-                if status == 200 and html:
-                    mid = _AUTHOR_ID_RE.search(html)
-                    if mid:
-                        wp_id = mid.group(1)
-            identity = _author_identity(wp_id, html)
+                    final_wp_id = mid.group(1)
+            author["wp_id"] = final_wp_id
+            if final_wp_id:
+                status, data = request_remote(
+                    "wp/v2/posts?author=" + urllib.parse.quote(final_wp_id)
+                    + "&per_page=20&orderby=date&order=desc"
+                )
+                if status == 200 and isinstance(data, list):
+                    users = fetch_wp_users()
+                    cats = fetch_wp_categories()
+                    for raw in data:
+                        if isinstance(raw, dict) and raw.get("id"):
+                            posts.append(normalize_wp_post(raw, users, cats))
+                # WP REST 拿不到 B2 自定义头像：用其最新文章的详情页补真实头像
+                if not author["author_avatar"] and posts:
+                    status, detail_html = http_get(posts[0]["url"])
+                    if status == 200 and detail_html:
+                        ap = _ArticleParser()
+                        ap.feed(detail_html)
+                        if ap.author["author_avatar"]:
+                            author["author_avatar"] = ap.author["author_avatar"]
+                        if not author["author"] and ap.author["author"]:
+                            author["author"] = ap.author["author"]
+            # identity 复用 final_wp_id，不再二次提取 / 重复抓用户页。
+            identity = _author_identity(final_wp_id, html)
             self.send_json({
                 "ok": True, "author": author, "posts": posts[:50], "identity": identity,
             })

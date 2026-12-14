@@ -3743,6 +3743,7 @@ body.splash-active .tg-main {
 }
 .tg-myposts__src--article { color: var(--text-2); }
 .tg-myposts__src--circle { color: var(--accent-ink); border-color: var(--line-strong); }
+.tg-myposts__src--newsflash { color: var(--text-2); border-color: var(--line-strong); }
 .tg-myposts__src--local { color: var(--text-3); border-style: dashed; }
 /* 局部提示条：一类源失败时就地提示 + 重试，不整页报错（data-action="my-posts-retry"） */
 .tg-myposts__notice--warn {

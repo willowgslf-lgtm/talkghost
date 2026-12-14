@@ -643,44 +643,7 @@ class Router(
         var author = SiteSync.fetchAuthorRest(remote, key)
         var pageHtml = ""
         val posts = mutableListOf<JSONObject>()
-        if (author != null) {
-            // WP REST 拉作者文章（author 含 wp_id 时；当前 server.py 生效版不带 wp_id，此分支保留结构等价）
-            val wpId = author.optString("wp_id")
-            if (wpId.isNotEmpty()) {
-                val (status, data) = remote.requestRemote(
-                    "wp/v2/posts?author=" + urlEncodeComponent(wpId) + "&per_page=20&orderby=date&order=desc",
-                    null, null,
-                )
-                if (status == 200 && data is JSONArray) {
-                    val users = SiteSync.fetchWpUsers(remote)
-                    val cats = SiteSync.fetchWpCategories(remote)
-                    for (i in 0 until data.length()) {
-                        val raw = data.optJSONObject(i) ?: continue
-                        if (raw.isNull("id")) continue
-                        posts.add(SiteSync.normalizeWpPost(raw, users, cats))
-                    }
-                }
-                // WP REST 拿不到 B2 自定义头像：先用 App 首页索引（命中缓存不发请求），
-                // 再退回最新文章详情页解析，避免为了一个头像抓整页。
-                if (author.optString("author_avatar").isEmpty()) {
-                    val indexed = SiteSync.findAppAuthorAvatar(remote, key)
-                    if (indexed.isNotEmpty()) author.put("author_avatar", indexed)
-                }
-                if (author.optString("author_avatar").isEmpty() && posts.isNotEmpty()) {
-                    val (st, html) = remote.httpGet(posts[0].optString("url"))
-                    if (st == 200 && html.isNotEmpty()) {
-                        val ap = ArticleParser()
-                        ap.parse(html)
-                        if (ap.author.optString("author_avatar").isNotEmpty()) {
-                            author.put("author_avatar", ap.author.optString("author_avatar"))
-                        }
-                        if (author.optString("author").isEmpty() && ap.author.optString("author").isNotEmpty()) {
-                            author.put("author", ap.author.optString("author"))
-                        }
-                    }
-                }
-            }
-        } else {
+        if (author == null) {
             // 回退：抓取 B2 用户页的静态部分（og:title 名称、.user-bio 简介）
             val (st, html) = remote.httpGet(SiteConfig.SITE + "/users/" + urlEncodeComponent(key))
             if (st != 200 || html.isEmpty()) {
@@ -707,24 +670,69 @@ class Router(
             author.put("author_avatar", SiteSync.findAppAuthorAvatar(remote, key))
             author.put("author_url", SiteConfig.SITE + "/users/" + urlEncodeComponent(key))
             author.put("author_bio", bio)
-            author.put("wp_id", "")
         }
-        // 作者身份：B2 slug 不是 WP 数字 id，getUserPublicData 必须传数字 id；
-        // 数字 id 与 authorBadges / authorTags 都在同一份作者页 HTML 里。
-        var identityWpId = author?.optString("wp_id") ?: ""
-        if (identityWpId.isEmpty() && key.all { it.isDigit() }) identityWpId = key
-        if (pageHtml.isEmpty()) {
+        val resolvedAuthor = author ?: JSONObject()
+
+        // 单一线性流程（真根因修复）：REST 命中与 HTML 兜底两条路径统一在此确定数字 wp id。
+        // B2 user_code（如 dBAAxnlrp）不是 WP nicename，search 查不到作者，但用户页
+        // cfg.authorId 才是真实 WP id。旧实现只在 identityWpId 里用它（身份/勋章），
+        // 没回填 author.wp_id，导致文章源拿不到 id、恒 0 篇；posts 拉取又在 author!=null
+        // 分支内，只改 else 分支的回填同样无效。这里先定 id → 回填 → 再统一拉文章。
+        var finalWpId = resolvedAuthor.optString("wp_id")
+        if (finalWpId.isEmpty() && key.all { it.isDigit() }) finalWpId = key
+        // pageHtml 全程最多抓一次：仅当仍缺 wp id 时补抓；数字 id 路径沿用旧行为（不多发请求）。
+        if (finalWpId.isEmpty() && pageHtml.isEmpty()) {
             val (hst, h) = remote.httpGet(SiteConfig.SITE + "/users/" + urlEncodeComponent(key))
             if (hst == 200 && h.isNotEmpty()) pageHtml = h
         }
-        if (identityWpId.isEmpty() && pageHtml.isNotEmpty()) {
-            identityWpId = AUTHOR_WP_ID_RE.find(pageHtml)?.groupValues?.get(1) ?: ""
+        if (finalWpId.isEmpty() && pageHtml.isNotEmpty()) {
+            finalWpId = AUTHOR_WP_ID_RE.find(pageHtml)?.groupValues?.get(1) ?: ""
         }
-        val identity = authorIdentity(remote, identityWpId, pageHtml)
+        // ★★ 回填：文章源与 identity 复用同一个 id，杜绝「回填了但不拉文章」。
+        resolvedAuthor.put("wp_id", finalWpId)
+
+        if (finalWpId.isNotEmpty()) {
+            val (status, data) = remote.requestRemote(
+                "wp/v2/posts?author=" + urlEncodeComponent(finalWpId) + "&per_page=20&orderby=date&order=desc",
+                null, null,
+            )
+            if (status == 200 && data is JSONArray) {
+                val users = SiteSync.fetchWpUsers(remote)
+                val cats = SiteSync.fetchWpCategories(remote)
+                for (i in 0 until data.length()) {
+                    val raw = data.optJSONObject(i) ?: continue
+                    if (raw.isNull("id")) continue
+                    posts.add(SiteSync.normalizeWpPost(raw, users, cats))
+                }
+            }
+            // WP REST 拿不到 B2 自定义头像：先用 App 首页索引（命中缓存不发请求），
+            // 再退回最新文章详情页解析，避免为了一个头像抓整页。
+            if (resolvedAuthor.optString("author_avatar").isEmpty()) {
+                val indexed = SiteSync.findAppAuthorAvatar(remote, key)
+                if (indexed.isNotEmpty()) resolvedAuthor.put("author_avatar", indexed)
+            }
+            if (resolvedAuthor.optString("author_avatar").isEmpty() && posts.isNotEmpty()) {
+                val (st, html) = remote.httpGet(posts[0].optString("url"))
+                if (st == 200 && html.isNotEmpty()) {
+                    val ap = ArticleParser()
+                    ap.parse(html)
+                    if (ap.author.optString("author_avatar").isNotEmpty()) {
+                        resolvedAuthor.put("author_avatar", ap.author.optString("author_avatar"))
+                    }
+                    if (resolvedAuthor.optString("author").isEmpty() && ap.author.optString("author").isNotEmpty()) {
+                        resolvedAuthor.put("author", ap.author.optString("author"))
+                    }
+                }
+            }
+        }
+
+        // 作者身份：B2 slug 不是 WP 数字 id，getUserPublicData 必须传数字 id；
+        // identityWpId 复用 finalWpId，不再二次提取 / 重复抓用户页。
+        val identity = authorIdentity(remote, finalWpId, pageHtml)
         val capped = if (posts.size > 50) posts.subList(0, 50) else posts
         return Response.json(obj {
             put("ok", true)
-            put("author", author)
+            put("author", resolvedAuthor)
             put("posts", JSONArray(capped))
             put("identity", identity)
         })
@@ -2264,6 +2272,8 @@ class Router(
             // 否则 compose.js 会把它当会话过期并让用户误登出。
             "getCurrentUserCircleData",
             "getTopicList", "getTopicCommentList",
+            // 快讯 tab：匿名 POST 实测 200（{data:[],pages:0}），不拦 401、不触发误登出。
+            "getNewsflashesList",
         )
         private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
         private val AUTH_PAT = Regex("请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")
