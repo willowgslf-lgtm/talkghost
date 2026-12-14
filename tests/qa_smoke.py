@@ -1162,6 +1162,110 @@ def write_json(suite: Suite, path: Path, meta: dict) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+# ---------------------------------------------------------------- F. 日历签到（增量）
+
+
+def check_calendar(suite: Suite) -> None:
+    """日历签到增量断言（AC-1 / AC-2 / AC-8 / AC-11），原有断言一律不动。"""
+    head("F. 日历签到增量（AC-1 / AC-2 / AC-8 / AC-11）")
+
+    def record(iid: str, name: str, cond: bool, detail: str) -> None:
+        (suite.ok if cond else suite.fail)(iid, name, detail)
+
+    page = read_text(ROOT / "index.html")
+    profile = read_text(ROOT / "js" / "profile.js")
+    calendar = read_text(ROOT / "js" / "calendar.js")
+    social = read_text(ROOT / "js" / "social.js")
+    router = read_text(ROOT / "android" / "app" / "src" / "main" / "java" /
+                       "com" / "talkghost" / "reader" / "proxy" / "Router.kt")
+    site_auth = read_text(ROOT / "android" / "app" / "src" / "main" / "java" /
+                          "com" / "talkghost" / "reader" / "proxy" / "SiteAuth.kt")
+
+    # AC-1：脚本接线 + 挂载点替换（老 7 日格仅在回退分支保留）
+    wired = ("js/calendar.js" in page and
+             page.index("js/calendar.js") < page.index("js/profile.js") and
+             "TG.calendar.monthHTML" in profile and
+             "typeof TG.calendar.monthHTML === 'function'" in profile)
+    record("f1.calendar-wired", "日历脚本先于 profile.js 加载且 dataPanelHTML 挂载月历",
+           wired, str(wired))
+
+    # AC-8：未登录仍走 loginPanelHTML（原有分支不动）
+    login_branch = "if (!session.ok) return loginPanelHTML()" in profile
+    record("f8.login-branch", "未登录仍只显示登录引导，不渲染日历",
+           login_branch, str(login_branch))
+
+    # AC-11：补签闭环（前端 action + Kotlin 权威路由 + action=b2mys_card_sign）
+    sign_ok = ("ui.on('cal-sign'" in calendar and
+               "TG.api.calendar.sign" in calendar and
+               '"/api/calendar-sign"' in router and
+               "b2mys_card_sign" in router)
+    record("f11.sign-loop", "补签链路贯通：cal-sign → api → Kotlin /api/calendar-sign",
+           sign_ok, str(sign_ok))
+
+    # L2 铸造 WP cookie 必须在 Kotlin handleLogin 中调用（权威实现）
+    mint_ok = "SiteAuth.mintWpCookies" in router and "wp-login.php" in site_auth
+    record("f2.wp-cookie-mint", "Kotlin 登录时 best-effort 铸造 WP cookie（L2 唯一真实源）",
+           mint_ok, str(mint_ok))
+
+    # AC-2：真实 fixture 驱动 Python 镜像解析器（与 Kotlin CalendarParser 同契约）
+    fixture_path = FIXTURES / "mysign-card-2026-12.html"
+    if not fixture_path.exists():
+        suite.fail("f2.fixture-parse", "缺少真实日历 fixture", str(fixture_path))
+        return
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        import server as calendar_server  # noqa: PLC0415  仅在需要时导入，main() 有守卫
+        parsed = calendar_server.parse_mysign_card(read_text(fixture_path))
+    except Exception as exc:  # noqa: BLE001
+        suite.fail("f2.fixture-parse", "fixture 解析异常", str(exc))
+        return
+
+    if not parsed:
+        suite.fail("f2.fixture-parse", "fixture 未解析出真实格子")
+        return
+    days = parsed["days"]
+    statuses = {}
+    for d in days:
+        statuses[d["status"]] = statuses.get(d["status"], 0) + 1
+    ac2 = (parsed["sm"] == "2026-12" and
+           statuses.get("sign") == 8 and statuses.get("miss") == 6 and
+           statuses.get("future") == 17 and statuses.get("empty") == 2 and
+           parsed["cards"] == 1 and parsed["streak"] == 8 and
+           parsed["nonce"] == "d904bab445" and
+           parsed["ajax"].endswith("/wp-admin/admin-ajax.php"))
+    detail = (f"sm={parsed['sm']} {statuses} cards={parsed['cards']} "
+              f"streak={parsed['streak']}")
+    record("f2.fixture-parse", "fixture 解析：5 类状态 / 月边界 / nonce / ajax 全部正确",
+           ac2, detail)
+
+    # 不伪造：无真实格子必须返回 None → L3 available:false
+    blank = calendar_server.parse_mysign_card(
+        '<div id="b2-mysign-card" data-sm="2026-12"><div class="b2mys-cell is-empty"></div></div>')
+    record("f2.no-fabrication", "无真实格子时解析器返回 None（前端 available:false，不伪造）",
+           blank is None, str(blank is None))
+
+    # 契约脚本 24 项断言（VM 契约 / 5 类状态 / 缓存键 / 降级分支 / 补签闭环）
+    try:
+        proc = subprocess.run(["node", str(TESTS / "calendar_contract_check.js")],
+                              capture_output=True, text=True, timeout=60)
+        tail = [x for x in proc.stdout.strip().splitlines() if x.startswith("汇总")] or [proc.stdout[-200:]]
+        if proc.returncode == 0:
+            suite.ok("f.contract-check", "calendar_contract_check.js 全部通过", tail[-1])
+        else:
+            suite.fail("f.contract-check", "calendar_contract_check.js 有失败项", tail[-1])
+    except Exception as exc:  # noqa: BLE001
+        suite.fail("f.contract-check", "契约脚本执行失败", str(exc))
+
+    # 数据诚实：卡数/连续天数不本地增减；补签成功重新拉取（不做乐观标记）
+    honest = ("TG.toast('补签成功，正在同步签到记录…')" in calendar and
+              "return load(sm, true)" in calendar and
+              "skipCalendar: true" in calendar and
+              "syncCalendar(force, opts && opts.skipCalendar)" in social)
+    record("f11.no-local-mutation", "补签成功重新拉取日历，App 不本地增减卡数/格子",
+           honest, str(honest))
+
+
 def main(argv=None) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1243,6 +1347,7 @@ def main(argv=None) -> int:
             check_interaction(suite, chrome, BASE_MAIN, BASE_NOTTS)
         if "E" in sections:
             check_build(suite)
+            check_calendar(suite)
 
         s = suite.summary()
         head("汇总")

@@ -867,10 +867,19 @@
 
   function dataPanelHTML(vm) {
     const days = vm.known && vm.known.days ? vm.days : null;
-    // 站点不提供 tk.days → 整块 7 日格隐藏（只保留数字与按钮，禁止用 0 冒充）
-    const grid = days === null
-      ? ''
-      : '<div class="tg-mission__hr"></div>' + daysGridHTML(days);
+    // 日历签到：整月日历替换原 7 日格，独立 VM（TG.state['calendar']），
+    // 不塞进 missionVM，buildVM 一处不改（AC-16）。
+    // 模块缺失（旧 APK 资源混用）时原样回退 daysGridHTML，保证零回归。
+    let grid;
+    if (TG.calendar && typeof TG.calendar.monthHTML === 'function') {
+      grid = '<div class="tg-mission__hr"></div>' +
+        TG.calendar.monthHTML(TG.state.get('calendar'), { stale: vm.stale, expired: vm.expired });
+    } else {
+      // 站点不提供 tk.days → 整块 7 日格隐藏（只保留数字与按钮，禁止用 0 冒充）
+      grid = days === null
+        ? ''
+        : '<div class="tg-mission__hr"></div>' + daysGridHTML(days);
+    }
     return '<div class="tg-mission' + (vm.stale ? ' is-stale' : '') + '">' +
       statsHTML(vm) +
       grid +

@@ -3759,3 +3759,210 @@ body.splash-active .tg-main {
   font-size: inherit;
   cursor: pointer;
 }
+
+/* ==========================================================================
+ * 日历签到（TG.calendar）—— 只追加 .tg-cal__*，不改动任何既有选择器
+ * 5 类状态：is-sign / is-miss(.is-cardable) / is-today / is-future / is-empty
+ * ========================================================================== */
+.tg-cal { padding: 2px 0 4px; }
+.tg-cal__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.tg-cal__title {
+  flex: 1;
+  text-align: center;
+  color: var(--text-1);
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tg-cal__nav,
+.tg-cal__today,
+.tg-cal__rulebtn {
+  flex: 0 0 auto;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1;
+  cursor: pointer;
+}
+.tg-cal__today,
+.tg-cal__rulebtn { font-size: calc(11px * var(--ui-scale, 1)); }
+.tg-cal__nav:disabled,
+.tg-cal__nav[aria-disabled="true"],
+.tg-cal__today:disabled,
+.tg-cal__rulebtn:disabled {
+  color: var(--text-3);
+  opacity: .5;
+  cursor: default;
+}
+.tg-cal__stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--text-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+}
+.tg-cal__stats b {
+  color: var(--text-1);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tg-cal__sep { color: var(--text-3); }
+.tg-cal__stale {
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-size: calc(10px * var(--ui-scale, 1));
+}
+.tg-cal__week {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.tg-cal__weekcell {
+  text-align: center;
+  color: var(--text-3);
+  font-size: calc(10px * var(--ui-scale, 1));
+}
+.tg-cal__grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+}
+.tg-cal__cell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 1 / 1;
+  min-height: 34px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-1, var(--bg));
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.tg-cal__num { line-height: 1; }
+.tg-cal__mark {
+  position: absolute;
+  right: 2px;
+  bottom: 1px;
+  font-size: calc(9px * var(--ui-scale, 1));
+  line-height: 1;
+}
+.tg-cal__todaydot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--accent-ink);
+}
+.tg-cal__cell.is-sign {
+  border-color: var(--line-strong);
+  background: var(--accent-weak);
+  color: var(--accent-ink);
+}
+.tg-cal__cell.is-miss.is-cardable {
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+.tg-cal__cell.is-miss.is-cardable .tg-cal__mark { color: var(--accent-ink); }
+.tg-cal__cell.is-today {
+  border-color: var(--accent-ink);
+  color: var(--text-1);
+}
+.tg-cal__cell.is-future,
+.tg-cal__cell.is-empty {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-3);
+  opacity: .45;
+  cursor: default;
+}
+.tg-cal__cell.is-empty { border-style: dashed; }
+.tg-cal__notice {
+  padding: 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  text-align: center;
+}
+.tg-cal__notice.is-expired { color: var(--text-3); }
+.tg-cal__relink {
+  margin-left: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-ink);
+  font-size: inherit;
+  cursor: pointer;
+}
+.tg-cal__info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-cal__infodate { color: var(--text-1); }
+.tg-cal__sign,
+.tg-cal__yes,
+.tg-cal__no {
+  min-width: 52px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-1);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: calc(11px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-cal__no {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.tg-cal__sign:disabled,
+.tg-cal__yes:disabled,
+.tg-cal__no:disabled {
+  opacity: .5;
+  cursor: default;
+}
+.tg-cal__confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  color: var(--text-1);
+}
+.tg-cal__rules {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--line-strong);
+  color: var(--text-3);
+  font-size: calc(10px * var(--ui-scale, 1));
+  line-height: 1.6;
+}

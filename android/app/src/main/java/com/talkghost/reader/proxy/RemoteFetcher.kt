@@ -45,7 +45,47 @@ interface RemoteFetcher {
      * 返回 (状态码, 流句柄)；非 2xx 时 [RemoteBinaryStream.input] 为 null，路由层据此转 502。
      */
     fun openBinaryStream(path: String, data: Map<String, String>?, token: String?): Pair<Int, RemoteBinaryStream>
+
+    // ---------- 日历签到：带 cookie 的页面抓取 / 表单提交 ----------
+
+    /**
+     * GET 页面文本（带可选 Cookie 头），返回 (status, body)。
+     * 默认实现复用 [httpGet]，让现有测试 fake 不因新增方法而编译失败。
+     */
+    fun fetchText(url: String, cookie: String? = null): Pair<Int, String> {
+        val page = fetchPage(url, cookie)
+        return page.status to page.body
+    }
+
+    /** 带 Set-Cookie 捕获的 GET；SiteAuth 铸造 WP cookie 时用。 */
+    fun fetchPage(url: String, cookie: String? = null): RemotePage {
+        val (status, text) = httpGet(url)
+        return RemotePage(status, text, emptyList())
+    }
+
+    /**
+     * POST 表单（application/x-www-form-urlencoded，带可选 Cookie 头），返回 (status, body)。
+     * 默认实现返回 501，测试 fake 需要补签成功时自行覆盖 [postFormPage]。
+     */
+    fun postForm(url: String, fields: Map<String, String>, cookie: String? = null): Pair<Int, String> {
+        val page = postFormPage(url, fields, cookie)
+        return page.status to page.body
+    }
+
+    /** 带 Set-Cookie 捕获的 POST；SiteAuth 铸造 WP cookie 与 wp-login.php 提交用。 */
+    fun postFormPage(
+        url: String,
+        fields: Map<String, String>,
+        cookie: String? = null,
+    ): RemotePage = RemotePage(501, "form POST not supported by this fetcher", emptyList())
 }
+
+/** 文本响应 + 响应头里的 Set-Cookie 列表（Record 式数据类，JVM 单测可直接构造）。 */
+data class RemotePage(
+    val status: Int,
+    val body: String,
+    val setCookies: List<String> = emptyList(),
+)
 
 /**
  * 远端二进制流句柄：响应体流 + 远端声明的长度。
@@ -226,6 +266,76 @@ class HttpRemoteClient : RemoteFetcher {
             return code to text
         } catch (e: IOException) {
             return 502 to (e.message ?: e.toString())
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 收集所有 Set-Cookie 头（HttpURLConnection 的 headerFields 键大小写已规范化）。 */
+    private fun setCookiesOf(conn: HttpURLConnection): List<String> {
+        val out = ArrayList<String>()
+        for ((key, values) in conn.headerFields) {
+            if (key == null || !key.equals("Set-Cookie", true)) continue
+            values.forEach { out.add(it) }
+        }
+        return out
+    }
+
+    /**
+     * 带 Cookie 的页面 GET（日历页 / wp-login.php 首步）。
+     * 8MB 上限与 [httpGet] 一致；页面约 273KB，安全。
+     */
+    override fun fetchPage(url: String, cookie: String?): RemotePage {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 25000
+            conn.readTimeout = 25000
+            conn.setRequestProperty("User-Agent", SiteConfig.UA)
+            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
+            if (!cookie.isNullOrEmpty()) conn.setRequestProperty("Cookie", cookie)
+            val code = conn.responseCode
+            val raw = readBody(conn, code)
+            return RemotePage(code, raw, setCookiesOf(conn))
+        } catch (e: IOException) {
+            return RemotePage(502, e.message ?: e.toString(), emptyList())
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * 表单 POST（wp-login.php 铸造 cookie / admin-ajax.php 补签）。
+     * Cookie 头必须在写请求体之前设置，否则连接建立后再设置会抛 IllegalStateException。
+     */
+    override fun postFormPage(
+        url: String,
+        fields: Map<String, String>,
+        cookie: String?,
+    ): RemotePage {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 25000
+            conn.readTimeout = 25000
+            // wp-login.php 成功是 302 + Set-Cookie + Location。默认跟随重定向会让
+            // headerFields 只剩最终 200 页的响应头，WP 登录 cookie 全部丢失（QA BUG-3）。
+            // admin-ajax.php 直接回 200，不受影响；SiteAuth 按 cookie 名判成功，不按 2xx。
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", SiteConfig.UA)
+            conn.setRequestProperty("Accept", "application/json, text/html;q=0.9, */*;q=0.8")
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            if (!cookie.isNullOrEmpty()) conn.setRequestProperty("Cookie", cookie)
+            conn.doOutput = true
+            if (fields.isNotEmpty()) {
+                conn.outputStream.use { it.write(formEncode(fields).toByteArray(Charsets.UTF_8)) }
+            }
+            val code = conn.responseCode
+            val raw = readBody(conn, code)
+            return RemotePage(code, raw, setCookiesOf(conn))
+        } catch (e: IOException) {
+            return RemotePage(502, e.message ?: e.toString(), emptyList())
         } finally {
             conn.disconnect()
         }

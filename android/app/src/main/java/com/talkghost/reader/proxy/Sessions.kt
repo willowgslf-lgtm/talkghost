@@ -18,7 +18,16 @@ class Sessions(
     private val prefs: SharedPreferences? = null,
 ) {
 
-    class Entry(val token: String, val user: JSONObject, val ts: Long) {
+    /**
+     * @param wpCookies 登录时由 SiteAuth 铸造的 WordPress 登录 cookie（日历 SSR 唯一可用凭证）。
+     *   默认值保证现有 `Entry(token, user, ts)` 调用与 JVM 单测零改动；QQ 登录无密码时为空串。
+     */
+    class Entry(
+        val token: String,
+        val user: JSONObject,
+        val ts: Long,
+        val wpCookies: String = "",
+    ) {
         val expiresAt: Long get() = ts + TTL
     }
 
@@ -116,7 +125,7 @@ class Sessions(
                     dropped++
                     continue
                 }
-                map[sid] = Entry(token, user, ts)
+                map[sid] = Entry(token, user, ts, o.optString("wpCookies"))
             }
             if (dropped > 0) persistQuiet()
         } catch (_: Exception) {
@@ -133,6 +142,7 @@ class Sessions(
                     put("token", e.token)
                     put("user", e.user)
                     put("ts", e.ts)
+                    put("wpCookies", e.wpCookies)
                 })
             }
             p.edit().putString(PREF_KEY, root.toString()).apply()

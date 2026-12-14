@@ -527,6 +527,63 @@
         return envelope(false, finalStatus, body.data, msg, classify(envelope(false, finalStatus, null, msg)));
       });
     },
+    /**
+     * 日历签到（T01 契约）。
+     * 两条路由都返回 {ok, data, reason, message}；这里归一成统一 Envelope，
+     * 使上层拿到的 env.data 直接是 calendarVM / 补签结果，无需再剥一层。
+     * 401/拿不到站点历史均不广播 tg:auth-lost（对齐 READ_ONLY_ENDPOINTS）。
+     */
+    calendar: {
+      /** @param {string} sm YYYY-MM */
+      month: function (sm) {
+        return request('/api/calendar', {
+          method: 'POST',
+          body: { sm: String(sm || '') },
+          timeout: 20000,
+          noAuthBroadcast: true
+        }).then(function (raw) {
+          if (raw.status === 0) return raw;
+          const body = raw.data || {};
+          // 业务性降级（available:false）仍是 HTTP 200 + ok:true，正常透传 data。
+          if (raw.ok && body.ok !== false && body.data) {
+            return envelope(true, raw.status, body.data, '');
+          }
+          return envelope(
+            false,
+            raw.status,
+            body.data || null,
+            pickMessage(body) || '日历数据加载失败',
+            body.reason || (raw.status === 401 ? 'auth' : classify(raw))
+          );
+        });
+      },
+      /** @param {string} d YYYY-MM-DD @param {string} [sm] YYYY-MM */
+      sign: function (d, sm) {
+        const date = String(d || '');
+        return request('/api/calendar-sign', {
+          method: 'POST',
+          body: { d: date, sm: String(sm || date.slice(0, 7)) },
+          timeout: 20000,
+          noAuthBroadcast: true
+        }).then(function (raw) {
+          if (raw.status === 0) return raw;
+          const body = raw.data || {};
+          if (raw.ok && body.ok === true) {
+            return envelope(true, raw.status, body, '');
+          }
+          // 业务失败（no_card / expired / failed）由代理以 HTTP 200 + ok:false 返回，
+          // 保留 reason 供日历模块给出准确文案，绝不在本地乐观标记已签。
+          const ok = raw.ok && body.ok !== false;
+          return envelope(
+            ok,
+            raw.status,
+            body,
+            pickMessage(body) || '补签失败',
+            body.reason || (ok ? '' : 'failed')
+          );
+        });
+      }
+    },
     classify: classify,
     envelope: envelope,
     pickMessage: pickMessage

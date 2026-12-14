@@ -983,6 +983,18 @@
     TG.bus.emit('tg:mission', vm);
   }
 
+  /**
+   * 日历与积分/连续天数同源刷新：只触发加载，日历 VM 独立存放。
+   * skipCalendar=true 供补签成功后的精确控制（日历由日历模块自己 force 回源一次），
+   * 避免同源刷新与补签回源重复打接口。
+   */
+  function syncCalendar(force, skipCalendar) {
+    if (skipCalendar === true) return;
+    if (!TG.calendar || typeof TG.calendar.load !== 'function') return;
+    const sm = typeof TG.calendar.current === 'function' ? TG.calendar.current() : U.today().slice(0, 7);
+    Promise.resolve(TG.calendar.load(sm, force === true)).catch(function () { /* 日历失败不影响签到主链路 */ });
+  }
+
   function staleFromCache() {
     const cached = TG.store.get('mission', null);
     if (!cached || typeof cached !== 'object') return null;
@@ -1001,7 +1013,7 @@
    * 刷新签到与积分。
    * @param {boolean} [force] 忽略 60 秒节流
    */
-  function refreshMission(force) {
+  function refreshMission(force, opts) {
     // 调试注入态（?demo=mission / mission-unknown / offline）不覆盖，保证截图分支稳定
     if (TG.state.get('demo')) return Promise.resolve(TG.state.get('mission'));
     const session = TG.state.get('session');
@@ -1045,6 +1057,8 @@
       const vm = buildVM(missionEnv.data || {}, userEnv.data || {}, cached);
       vm.fetchedAt = U.nowISO();
       cacheMission(vm);
+      // 日历与积分/连续天数同一刷新时机（AC-6/AC-7）；force 一并透传。
+      syncCalendar(force, opts && opts.skipCalendar);
       return vm;
     }).catch(function () {
       refreshing = null;
@@ -1237,6 +1251,14 @@
     if (TG.views && TG.views.isMounted('discover')) TG.views.update('discover');
   });
 
+  // 日历首次联动：mission 数据已到但日历尚未加载时补拉一次（非 force，优先吃缓存）。
+  // 后续刷新的日历回源由 refreshMission() 内的 syncCalendar 负责，避免重复请求。
+  TG.bus.on('tg:mission', function () {
+    if (!TG.calendar || typeof TG.calendar.load !== 'function') return;
+    if (TG.calendar.vm && TG.calendar.vm()) return;
+    syncCalendar(false, false);
+  });
+
   TG.social = {
     vote: { get: get, tap: tap, peek: peek },
     comments: {
@@ -1253,6 +1275,20 @@
       sign: signMission,
       maybeRefresh: maybeRefresh,
       build: buildVM
+    },
+    /** 日历只读访问器：返回 TG.calendar 模块（渲染与数据由 calendar.js 负责）。 */
+    calendar: {
+      current: function () {
+        return TG.calendar && typeof TG.calendar.current === 'function' ? TG.calendar.current() : '';
+      },
+      load: function (sm, force) {
+        return TG.calendar && typeof TG.calendar.load === 'function'
+          ? TG.calendar.load(sm, force)
+          : Promise.resolve(null);
+      },
+      vm: function () {
+        return TG.calendar && typeof TG.calendar.vm === 'function' ? TG.calendar.vm() : null;
+      }
     },
     feed: { hotComments: hotComments }
   };

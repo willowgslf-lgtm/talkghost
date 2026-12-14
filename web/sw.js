@@ -1,11 +1,11 @@
-/* TalkGhost 离线缓存 v14
+/* TalkGhost 离线缓存 v15
  * 变化点：
- *   1. 缓存桶版本 v14（3.3.4 hotfix：强制失效 v13 缓存桶，确保「我的发布」文章源修复投放生效）
- *   2. ASSETS 补齐 js/circle.js、js/splash.js、js/post.js、js/festival.js
+ *   1. 缓存桶版本 v15（3.3.5 日历签到：强制失效 v14 缓存桶，确保 calendar.js 等新资源生效）
+ *   2. ASSETS 新增 js/calendar.js（3.3.5 日历签到模块）
  *   3. activate 时保留 tg-tts-* 音频桶（播放器三层缓存的第二层）
  *   4. 静态资源网络优先，保证代码更新立即生效；离线回退缓存
  */
-const CACHE = 'talkghost-reader-v14';
+const CACHE = 'talkghost-reader-v15';
 const TTS_PREFIX = 'tg-tts-';
 const ASSETS = [
   './',
@@ -17,6 +17,7 @@ const ASSETS = [
   './js/data.js',
   './js/ui.js',
   './js/views.js',
+  './js/calendar.js',
   './js/profile.js',
   './js/overlays.js',
   './js/reader.js',

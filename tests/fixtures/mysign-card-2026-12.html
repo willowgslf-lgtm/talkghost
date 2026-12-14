@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<!--
+  日历签到解析器真实结构 fixture（2026-12，站主账号实测状态复刻）。
+  用途：驱动 CalendarParser.kt / server.py parse_mysign_card / calendar_contract_check.js。
+  约定：1-6 号 is-miss is-cardable；7-14 号 is-sign（14 号叠加 is-today）；
+        15 号起 is-future；月初 2 个 is-empty 占位（2026-12-01 为周二）。
+  注意：本文件仅含公开可公开的结构样例，不含任何账号凭证、nonce 为脱敏样例串。
+-->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>签到 · TalkGhost（fixture）</title></head>
+<body>
+<div class="b2-page">
+  <div id="b2-mysign-card" data-sm="2026-12" data-nonce="d904bab445"
+       data-ajax="https://www.talkghost.com/wp-admin/admin-ajax.php">
+    <div class="b2mys-head">
+      <span class="b2mys-streak">已连续签到 <b>8</b> 天</span>
+      <span class="b2mys-cards">补签卡 <b>1</b> 张</span>
+    </div>
+
+    <!-- 月初空占位：2026-12-01 周二 → 周日、周一两个空位 -->
+    <div class="b2mys-cell is-empty"><span class="b2mys-day"></span></div>
+    <div class="b2mys-cell is-empty"><span class="b2mys-day"></span></div>
+
+    <div class="b2mys-cell is-miss is-cardable" data-d="2026-12-01"><span class="b2mys-day">1</span><span class="b2mys-badge">补</span></div>
+    <div class="b2mys-cell is-miss is-cardable" data-d="2026-12-02"><span class="b2mys-day">2</span><span class="b2mys-badge">补</span></div>
+    <div class="b2mys-cell is-miss is-cardable" data-d="2026-12-03"><span class="b2mys-day">3</span><span class="b2mys-badge">补</span></div>
+    <div class="b2mys-cell is-miss is-cardable" data-d="2026-12-04"><span class="b2mys-day">4</span><span class="b2mys-badge">补</span></div>
+    <div class="b2mys-cell is-miss is-cardable" data-d="2026-12-05"><span class="b2mys-day">5</span><span class="b2mys-badge">补</span></div>
+    <div class="b2mys-cell is-miss is-cardable" data-d="2026-12-06"><span class="b2mys-day">6</span><span class="b2mys-badge">补</span></div>
+
+    <div class="b2mys-cell is-sign" data-d="2026-12-07"><span class="b2mys-day">7</span><span class="b2mys-check">✓</span></div>
+    <div class="b2mys-cell is-sign" data-d="2026-12-08"><span class="b2mys-day">8</span><span class="b2mys-check">✓</span></div>
+    <div class="b2mys-cell is-sign" data-d="2026-12-09"><span class="b2mys-day">9</span><span class="b2mys-check">✓</span></div>
+    <div class="b2mys-cell is-sign" data-d="2026-12-10"><span class="b2mys-day">10</span><span class="b2mys-check">✓</span></div>
+    <div class="b2mys-cell is-sign" data-d="2026-12-11"><span class="b2mys-day">11</span><span class="b2mys-check">✓</span></div>
+    <div class="b2mys-cell is-sign" data-d="2026-12-12"><span class="b2mys-day">12</span><span class="b2mys-check">✓</span></div>
+    <div class="b2mys-cell is-sign" data-d="2026-12-13"><span class="b2mys-day">13</span><span class="b2mys-check">✓</span></div>
+    <div class="b2mys-cell is-sign is-today" data-d="2026-12-14"><span class="b2mys-day">14</span><span class="b2mys-check">✓</span></div>
+
+    <div class="b2mys-cell is-future" data-d="2026-12-15"><span class="b2mys-day">15</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-16"><span class="b2mys-day">16</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-17"><span class="b2mys-day">17</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-18"><span class="b2mys-day">18</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-19"><span class="b2mys-day">19</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-20"><span class="b2mys-day">20</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-21"><span class="b2mys-day">21</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-22"><span class="b2mys-day">22</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-23"><span class="b2mys-day">23</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-24"><span class="b2mys-day">24</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-25"><span class="b2mys-day">25</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-26"><span class="b2mys-day">26</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-27"><span class="b2mys-day">27</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-28"><span class="b2mys-day">28</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-29"><span class="b2mys-day">29</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-30"><span class="b2mys-day">30</span></div>
+    <div class="b2mys-cell is-future" data-d="2026-12-31"><span class="b2mys-day">31</span></div>
+  </div>
+
+  <p class="b2mys-rules">每月首次签到得 1 张补签卡，有效期 90 天，可补最近 365 天，补签 7 天内日期参与连签奖励。</p>
+</div>
+</body>
+</html>

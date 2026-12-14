@@ -27,7 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -144,7 +144,13 @@ def load_sessions() -> int:
             ts = item.get("ts")
             if not isinstance(ts, (int, float)) or now - ts > SESSION_TTL:
                 continue
-            sessions[sid] = {"token": item.get("token"), "user": item.get("user") or {}, "ts": float(ts)}
+            sessions[sid] = {
+                "token": item.get("token"),
+                "user": item.get("user") or {},
+                "ts": float(ts),
+                # 日历签到：登录时铸造的 WordPress cookie（老会话缺失时为空串，走 L3 降级）
+                "wpCookies": item.get("wpCookies") or "",
+            }
         count = len(sessions)
     if count != len(raw):
         save_sessions()
@@ -402,8 +408,18 @@ def _pick_profile_fields(info: object) -> dict:
     return fields
 
 
-def request_remote(path: str, data: dict | None = None, token: str | None = None, method: str | None = None):
-    """转发到站点 REST API，返回 (status, parsed_body)。无请求体时用 GET，否则 POST。"""
+def request_remote(
+    path: str,
+    data: dict | None = None,
+    token: str | None = None,
+    method: str | None = None,
+    cookie: str | None = None,
+):
+    """转发到站点 REST API，返回 (status, parsed_body)。无请求体时用 GET，否则 POST。
+
+    cookie 仅给日历签到链路用（站点 SSR 认 WordPress cookie，不认 Bearer）。
+    该参数有默认值，所有既有调用零改动。
+    """
     url = path if path.startswith("http") else REST + path.lstrip("/")
     body = None
     headers = {"User-Agent": UA, "Accept": "application/json"}
@@ -413,6 +429,8 @@ def request_remote(path: str, data: dict | None = None, token: str | None = None
         method = method or "POST"
     if token:
         headers["Authorization"] = "Bearer " + token
+    if cookie:
+        headers["Cookie"] = cookie
     req = urllib.request.Request(url, data=body, headers=headers, method=method or "GET")
     try:
         with urllib.request.urlopen(req, timeout=25) as resp:
@@ -607,6 +625,270 @@ def http_get(url: str, timeout: int = 25) -> tuple[int, str]:
         return e.code, e.read().decode("utf-8", errors="replace")
     except Exception as e:  # noqa: BLE001
         return 502, str(e)
+
+
+# ============ 日历签到（镜像 Kotlin：SiteAuth / CalendarParser / Router） ============
+# Python server.py 仅开发镜像，真机跑 Kotlin Router.kt；两侧行为必须一致。
+# 站点 SSR 只认 WordPress cookie（b2_token 实测 0 格子），故登录时铸造 WP cookie。
+
+CAL_DEFAULT_AJAX = SITE + "/wp-admin/admin-ajax.php"
+CAL_SM_RE = re.compile(r"^\d{4}-\d{2}$")
+CAL_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+CAL_CARD_OPEN_RE = re.compile(r"""<div\b[^>]*\bid\s*=\s*["']b2-mysign-card["'][^>]*>""", re.I)
+CAL_DIV_OPEN_RE = re.compile(r"<div\b[^>]*>", re.I)
+CAL_DIV_CLOSE_RE = re.compile(r"</div\s*>", re.I)
+CAL_CLASS_RE = re.compile(r"""(?:^|\s)class\s*=\s*(["'])(.*?)\1""", re.I | re.S)
+CAL_D_RE = re.compile(r"""\bdata-d\s*=\s*["']([^"']*)["']""", re.I)
+CAL_NONCE_RE = re.compile(r"""\bdata-nonce\s*=\s*["']([^"']*)["']""", re.I)
+CAL_AJAX_RE = re.compile(r"""\bdata-ajax\s*=\s*["']([^"']*)["']""", re.I)
+CAL_DATA_SM_RE = re.compile(r"""\bdata-sm\s*=\s*["']([^"']*)["']""", re.I)
+CAL_CARDS_RE = re.compile(r"补签卡\s*(?:<[^>]+>\s*)*(\d+)")
+CAL_STREAK_RE = re.compile(r"(?:已)?连续签到\s*(?:<[^>]+>\s*)*(\d+)")
+CAL_NO_CARD_RE = re.compile(r"卡|不足|次数|没有|not\s*enough", re.I)
+CAL_EXPIRED_RE = re.compile(r"过期|有效期|90\s*天|超过|expired", re.I)
+
+
+def _unescape_attr(raw: str) -> str:
+    return (raw.replace("&amp;", "&").replace("&quot;", '"')
+               .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">"))
+
+
+def _attr(tag: str, name: str) -> str:
+    m = re.search(r"\b" + re.escape(name) + r"""\s*=\s*["']([^"']*)["']""", tag, re.I)
+    return _unescape_attr(m.group(1)) if m else ""
+
+
+def _card_fragment(html: str) -> str:
+    """截取 #b2-mysign-card 开标签 + 内部（按 div 深度配对，避免截到别的区块）。"""
+    m = CAL_CARD_OPEN_RE.search(html or "")
+    if not m:
+        return ""
+    start, pos, depth = m.start(), m.end(), 0
+    limit = min(len(html), start + 500000)
+    while pos < limit:
+        nxt_open = CAL_DIV_OPEN_RE.search(html, pos)
+        nxt_close = CAL_DIV_CLOSE_RE.search(html, pos)
+        if not nxt_open or not nxt_close:
+            break
+        if nxt_open.start() < nxt_close.start():
+            depth += 1
+            pos = nxt_open.end()
+        else:
+            if depth == 0:
+                return html[start:nxt_close.end()]
+            depth -= 1
+            pos = nxt_close.end()
+    return html[start:limit]
+
+
+def _cell_status(class_attr: str) -> str:
+    c = " " + (class_attr or "").lower() + " "
+    if " is-sign " in c:
+        return "sign"
+    if " is-miss " in c:
+        return "miss"
+    if " is-future " in c:
+        return "future"
+    return "empty"
+
+
+def _has_class(class_attr: str, name: str) -> bool:
+    return (" " + name + " ") in (" " + (class_attr or "").lower() + " ")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止 urllib 自动跟随 3xx：wp-login.php 成功是 302 + Set-Cookie。
+
+    HTTPErrorProcessor 会把未处理的 3xx 抛成 HTTPError，调用方从 e.headers 取 Set-Cookie
+    （与 Kotlin postFormPage 关闭 instanceFollowRedirects 行为一致，QA BUG-3）。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: N802
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _http_with_cookie(
+    url: str,
+    cookie: str | None,
+    fields: dict | None = None,
+    follow_redirects: bool = True,
+) -> tuple[int, str, list[str]]:
+    """GET/POST 页面，返回 (status, text, set_cookie_headers)。凭证只走 Cookie 头。"""
+    body = None
+    headers = {
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    if fields is not None:
+        body = urllib.parse.urlencode(fields).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST" if fields is not None else "GET")
+    opener = urllib.request.build_opener() if follow_redirects else _NO_REDIRECT_OPENER
+    try:
+        with opener.open(req, timeout=25) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, raw, list(resp.headers.get_all("Set-Cookie") or [])
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        return e.code, raw, list(e.headers.get_all("Set-Cookie") or [])
+    except Exception as e:  # noqa: BLE001
+        return 502, str(e), []
+
+
+def fetch_text(url: str, cookie: str | None = None) -> tuple[int, str, list[str]]:
+    return _http_with_cookie(url, cookie, None)
+
+
+def post_form(url: str, fields: dict, cookie: str | None = None) -> tuple[int, str, list[str]]:
+    # 关闭重定向：wp-login.php 成功的 302 + Set-Cookie 必须原样拿到（QA BUG-3）。
+    return _http_with_cookie(url, cookie, fields, follow_redirects=False)
+
+
+def mint_wp_cookies(username: str, password: str) -> str:
+    """镜像 SiteAuth.mintWpCookies()：wp-login.php 两步铸造，失败返回空串（不影响登录）。"""
+    if not username or not password:
+        return ""
+    try:
+        login_url = SITE + "/wp-login.php"
+        _, _, first_cookies = fetch_text(login_url)
+        jar = []
+        for header in first_cookies:
+            pair = header.split(";", 1)[0].strip()
+            if pair and "=" in pair:
+                jar.append(pair)
+        jar_header = "; ".join(jar) if jar else "wordpress_test_cookie=WP Cookie check"
+        _, _, second_cookies = post_form(login_url, {
+            "log": username,
+            "pwd": password,
+            "wp-submit": "Log In",
+            "redirect_to": SITE + "/wp-admin/",
+            "testcookie": "1",
+        }, jar_header)
+        result = []
+        for header in second_cookies:
+            pair = header.split(";", 1)[0].strip()
+            name = pair.split("=", 1)[0].strip() if "=" in pair else ""
+            if not name:
+                continue
+            if name == "wordpress_test_cookie":
+                continue
+            if not (name.startswith("wordpress_logged_in_") or name.startswith("wordpress_")):
+                continue
+            result = [x for x in result if x.split("=", 1)[0].strip() != name]
+            result.append(pair)
+        # 成功判据按 cookie 名（必须有 wordpress_logged_in_*），不按 HTTP 状态码（302 是成功）。
+        if not any(x.split("=", 1)[0].strip().startswith("wordpress_logged_in_") for x in result):
+            return ""
+        return "; ".join(result)
+    except Exception:  # noqa: BLE001  best-effort：任何异常都不影响登录
+        return ""
+
+
+def parse_mysign_card(html: str) -> dict | None:
+    """镜像 CalendarParser.parseCard()：解析 #b2-mysign-card；无真实格子返回 None。"""
+    frag = _card_fragment(html or "")
+    if not frag:
+        return None
+    cells = []
+    for tag in CAL_DIV_OPEN_RE.findall(frag):
+        cm = CAL_CLASS_RE.search(tag)
+        if not cm or not _has_class(cm.group(2), "b2mys-cell"):
+            continue
+        class_attr = cm.group(2)
+        d = _attr(tag, "data-d")
+        status = _cell_status(class_attr)
+        if not d:
+            cells.append({"date": "", "status": "empty", "cardable": False, "today": False})
+        else:
+            cells.append({
+                "date": d,
+                "status": status,
+                "cardable": _has_class(class_attr, "is-cardable"),
+                "today": _has_class(class_attr, "is-today"),
+            })
+    real = [c for c in cells if c["date"] and c["status"] in ("sign", "miss")]
+    if not real:
+        return None
+
+    sm_m = CAL_DATA_SM_RE.search(frag)
+    sm_raw = _unescape_attr(sm_m.group(1)) if sm_m else ""
+    if not CAL_SM_RE.match(sm_raw):
+        first_m = CAL_DATE_RE.match(real[0]["date"])
+        sm = first_m.group(1) + "-" + first_m.group(2) if first_m else ""
+    else:
+        sm = sm_raw
+    if not sm:
+        return None
+
+    year, month = int(sm[:4]), int(sm[5:7])
+    lead = (datetime(year, month, 1).weekday() + 1) % 7  # 周日=0
+    # 站点本身已渲染月初 is-empty 占位（fixture 已验证），只补差额，避免重复占位。
+    existing_lead = 0
+    for c in cells:
+        if c["status"] == "empty" and not c["date"]:
+            existing_lead += 1
+        else:
+            break
+    days = [{"date": "", "status": "empty", "cardable": False, "today": False}
+            for _ in range(max(0, lead - existing_lead))]
+    days.extend(sorted(cells, key=lambda c: c["date"]))
+
+    cards_m = CAL_CARDS_RE.search(frag)
+    streak_m = CAL_STREAK_RE.search(frag)
+    nonce_m = CAL_NONCE_RE.search(frag)
+    ajax_m = CAL_AJAX_RE.search(frag)
+    return {
+        "sm": sm,
+        "days": days,
+        "cards": int(cards_m.group(1)) if cards_m else 0,
+        "streak": int(streak_m.group(1)) if streak_m else 0,
+        "nonce": _unescape_attr(nonce_m.group(1)) if nonce_m else "",
+        "ajax": _unescape_attr(ajax_m.group(1)) if ajax_m else CAL_DEFAULT_AJAX,
+    }
+
+
+def calendar_vm(entry: dict, sm: str) -> dict:
+    """镜像 Router.calendarWithCookies()：L2 WP cookie → L1 兜底 → L3 诚实降级。"""
+    blank = {
+        "sm": sm, "available": False, "reason": "no_site_cookie", "days": [],
+        "cards": 0, "streak": 0, "nonce": "", "ajax": "",
+        "fetchedAt": "", "stale": False, "expired": False,
+    }
+    candidates = []
+    wp = str(entry.get("wpCookies") or "")
+    token = str(entry.get("token") or "")
+    if wp:
+        candidates.append(wp)
+    if token:
+        candidates.append("b2_token=" + token)  # L1 已实测 0 格子，仅作防御兜底
+    page_url = SITE + "/mission/today?sm=" + urllib.parse.quote(sm, safe="")
+    for cookie in candidates:
+        status, html, _ = fetch_text(page_url, cookie)
+        if not (200 <= status < 300) or not html:
+            continue
+        data = parse_mysign_card(html)
+        if not data:
+            continue
+        return {
+            "sm": sm,
+            "available": True,
+            "reason": "",
+            "days": data["days"],
+            "cards": data["cards"],
+            "streak": data["streak"],
+            "nonce": data["nonce"],
+            "ajax": data["ajax"],
+            "fetchedAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "stale": False,
+            "expired": False,
+        }
+    return blank
 
 
 def _classes(attrs) -> set:
@@ -1559,8 +1841,13 @@ class Handler(BaseHTTPRequestHandler):
                         user["email"] = ud.get("user_email") or user["email"]
                     # 同步背景图/简介/头衔/认证状态/徽章/等级（空值兼容）
                     user.update(_pick_profile_fields(info))
+                # 日历签到（Q1-L2）：best-effort 铸造 WP cookie，失败不影响登录
+                try:
+                    wp_cookies = mint_wp_cookies(username, password)
+                except Exception:  # noqa: BLE001
+                    wp_cookies = ""
                 ts = time.time()
-                sessions[sid] = {"token": token, "user": user, "ts": ts}
+                sessions[sid] = {"token": token, "user": user, "ts": ts, "wpCookies": wp_cookies}
                 save_sessions()
                 expires = time.strftime("%a, %d-%b-%Y %H:%M:%S GMT", time.gmtime(ts + SESSION_TTL))
                 self.send_json(
@@ -1598,6 +1885,75 @@ class Handler(BaseHTTPRequestHandler):
                 sessions.pop(sid, None)
                 save_sessions()
             self.send_json({"ok": True}, 200, {"Set-Cookie": "tg_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
+            return
+
+        if path in ("/api/calendar", "/api/calendar-sign"):
+            # 日历签到：未登录回 401，但前端 noAuthBroadcast=true 不广播 tg:auth-lost
+            sid = self.session_id()
+            entry = sessions.get(sid) if sid else None
+            if not entry:
+                self.send_json({"ok": False, "reason": "auth", "message": "请先登录"}, 401)
+                return
+
+            if path == "/api/calendar":
+                sm = str(body.get("sm", "")).strip()
+                if not CAL_SM_RE.match(sm):
+                    self.send_json({"ok": False, "reason": "param", "message": "月份格式不正确"}, 400)
+                    return
+                self.send_json({"ok": True, "data": calendar_vm(entry, sm)}, 200)
+                return
+
+            # /api/calendar-sign：action=b2mys_card_sign，nonce 现取
+            d = str(body.get("d", "")).strip()
+            sm = str(body.get("sm", "")).strip() or d[:7]
+            if not CAL_DATE_RE.match(d) or not CAL_SM_RE.match(sm):
+                self.send_json({"ok": False, "reason": "param", "message": "日期格式不正确"}, 400)
+                return
+            wp = str(entry.get("wpCookies") or "")
+            token = str(entry.get("token") or "")
+            cookie = wp or (("b2_token=" + token) if token else "")
+            if not cookie:
+                self.send_json({"ok": False, "reason": "auth", "message": "无法连接站点，请重新登录"}, 200)
+                return
+            page_url = SITE + "/mission/today?sm=" + urllib.parse.quote(sm, safe="")
+            page_status, html, _ = fetch_text(page_url, cookie)
+            if not (200 <= page_status < 300):
+                self.send_json({"ok": False, "reason": "network", "message": "网络异常，请重试"}, 200)
+                return
+            nonce_m = CAL_NONCE_RE.search(html)
+            nonce = _unescape_attr(nonce_m.group(1)) if nonce_m else ""
+            ajax_m = CAL_AJAX_RE.search(html)
+            ajax = _unescape_attr(ajax_m.group(1)) if ajax_m else CAL_DEFAULT_AJAX
+            if not nonce:
+                self.send_json({"ok": False, "reason": "failed", "message": "补签凭证获取失败，请重试"}, 200)
+                return
+            current = parse_mysign_card(html)
+            if current and current["cards"] <= 0:
+                self.send_json({"ok": False, "reason": "no_card", "message": "补签卡不足，请到网站兑换"}, 200)
+                return
+            post_status, raw, _ = post_form(ajax, {
+                "action": "b2mys_card_sign", "nonce": nonce, "d": d,
+            }, cookie)
+            if not (200 <= post_status < 300):
+                self.send_json({"ok": False, "reason": "network", "message": "网络异常，请重试"}, 200)
+                return
+            result = parse_json(raw)
+            success = bool(isinstance(result, dict) and (
+                result.get("success") is True or result.get("ok") is True))
+            if not success:
+                msg = ""
+                if isinstance(result, dict):
+                    inner = result.get("data")
+                    if isinstance(inner, dict):
+                        msg = str(inner.get("msg") or "")
+                    msg = msg or str(result.get("message") or "")
+                reason = "no_card" if CAL_NO_CARD_RE.search(msg) else (
+                    "expired" if CAL_EXPIRED_RE.search(msg) else "failed")
+                self.send_json({"ok": False, "reason": reason, "message": msg or "补签失败"}, 200)
+                return
+            # 成功以站点最新值回包，不本地减卡
+            fresh = calendar_vm(entry, sm)
+            self.send_json({"ok": True, "message": "补签成功", "cards": fresh.get("cards", 0)}, 200)
             return
 
         if path == "/api/call":

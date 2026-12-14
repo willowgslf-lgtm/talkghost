@@ -200,6 +200,8 @@ class Router(
                 "/api/logout" -> handleLogout(sid)
                 "/api/call" -> handleCall(req, sid)
                 "/api/wp" -> handleWp(req, sid)
+                "/api/calendar" -> handleCalendar(req, sid)
+                "/api/calendar-sign" -> handleCalendarSign(req, sid)
                 "/api/diag" -> handleDiag(req)
                 else -> Response.errorJson("不支持的接口", 404)
             }
@@ -878,8 +880,16 @@ class Router(
             }
             // 登录成功后拉取用户资料以同步头像与资料字段（失败不影响登录）
             enrichUserFromToken(token, user)
+            // 日历签到（Q1-L2）：趁手里还有密码，best-effort 铸造 WP 登录 cookie。
+            // 站点 SSR 只认 WordPress cookie（b2_token 实测返回 0 格子），这是唯一真实数据源。
+            // 任何异常都吞掉：铸造失败时登录照常成功，日历走 L3 诚实降级。
+            val wpCookies = try {
+                SiteAuth.mintWpCookies(username, password, remote)
+            } catch (_: Throwable) {
+                ""
+            }
             val now = System.currentTimeMillis() / 1000
-            sessions.put(sid, Sessions.Entry(token, user, now))
+            sessions.put(sid, Sessions.Entry(token, user, now, wpCookies))
             val expiresAt = isoOf(now + Sessions.TTL)
             return Response.json(
                 obj {
@@ -1017,6 +1027,181 @@ class Router(
                 "Set-Cookie" to "tg_session=$sid; Path=/; Max-Age=${Sessions.COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax",
             ),
         )
+    }
+
+    /* ---------- 日历签到（Q1/Q2/Q3） ---------- */
+
+    private val calSmRe = Regex("""^\d{4}-\d{2}$""")
+    private val calDateRe = Regex("""^\d{4}-\d{2}-\d{2}$""")
+    private val calNoCardRe = Regex("""卡|不足|次数|没有|not\s*enough""", RegexOption.IGNORE_CASE)
+    private val calExpiredRe = Regex("""过期|有效期|90\s*天|超过|expired""", RegexOption.IGNORE_CASE)
+
+    /** 业务失败：HTTP 200 + ok:false + reason，不触发前端 tg:auth-lost。 */
+    private fun calendarFail(reason: String, message: String, httpStatus: Int = 200): Response =
+        Response.json(obj {
+            put("ok", false)
+            put("reason", reason)
+            put("message", message)
+        }, httpStatus)
+
+    /** 当前时刻 UTC ISO8601（毫秒），对齐前端 U.nowISO()。 */
+    private fun calendarNowISO(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+        fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
+        return fmt.format(Date())
+    }
+
+    /**
+     * 拿日历：L2 WP cookie 为准；L1（b2_token）已实测返回 0 格子，仅作防御性兜底；
+     * 都拿不到真实格子返回 L3 available:false，不伪造任何格子。
+     */
+    private fun calendarWithCookies(entry: Sessions.Entry, sm: String): JSONObject {
+        val pageUrl = SiteConfig.SITE + "/mission/today?sm=" + urlEncodeComponent(sm)
+        val candidates = ArrayList<String>()
+        if (entry.wpCookies.isNotEmpty()) candidates.add(entry.wpCookies)
+        if (entry.token.isNotEmpty()) candidates.add("b2_token=" + entry.token)
+
+        var best: CalendarData? = null
+        for (cookie in candidates) {
+            val (status, html) = remote.fetchText(pageUrl, cookie)
+            if (status !in 200..299 || html.isEmpty()) continue
+            val parsed = try {
+                CalendarParser.parseCard(html)
+            } catch (_: Throwable) {
+                null
+            }
+            if (parsed != null && parsed.hasRealCells) {
+                best = parsed
+                break
+            }
+        }
+
+        if (best == null) {
+            return obj {
+                put("sm", sm)
+                put("available", false)
+                put("reason", "no_site_cookie")
+                put("days", JSONArray())
+                put("cards", 0)
+                put("streak", 0)
+                put("nonce", "")
+                put("ajax", "")
+                put("fetchedAt", "")
+                put("stale", false)
+                put("expired", false)
+            }
+        }
+
+        val data = best!!
+        return obj {
+            put("sm", sm)
+            put("available", true)
+            put("reason", "")
+            put("days", CalendarParser.daysToJson(data.days))
+            put("cards", data.cards)
+            put("streak", data.streak)
+            put("nonce", data.nonce)
+            put("ajax", data.ajax)
+            put("fetchedAt", calendarNowISO())
+            put("stale", false)
+            put("expired", false)
+        }
+    }
+
+    /** POST /api/calendar {sm} —— 返回 §3.1 calendarVM（失败也 HTTP 200 + available:false）。 */
+    private fun handleCalendar(req: Request, sid: String?): Response {
+        val entry = sessions.get(sid) ?: return calendarFail("auth", "请先登录", 401)
+        val sm = parseBody(req).optString("sm").trim()
+        if (!calSmRe.matches(sm)) return calendarFail("param", "月份格式不正确", 400)
+        return Response.json(obj {
+            put("ok", true)
+            put("data", calendarWithCookies(entry, sm))
+        })
+    }
+
+    /** 站点补签响应取文案：`{success:false, data:{msg}}`。 */
+    private fun signMessage(payload: Any?): String {
+        val root = payload as? JSONObject ?: return ""
+        val inner = root.optJSONObject("data")
+        return (inner?.optString("msg")?.takeIf { it.isNotEmpty() }
+            ?: root.optString("message").takeIf { it.isNotEmpty() }
+            ?: "").trim()
+    }
+
+    /**
+     * POST /api/calendar-sign {d, sm} —— action=b2mys_card_sign，nonce 现取。
+     * 成功以站点最新日历值回包（不本地减卡）；失败分类 no_card / expired / failed / network。
+     */
+    private fun handleCalendarSign(req: Request, sid: String?): Response {
+        val entry = sessions.get(sid) ?: return calendarFail("auth", "请先登录", 401)
+        val body = parseBody(req)
+        val d = body.optString("d").trim()
+        val sm = body.optString("sm").trim().ifEmpty { d.take(7) }
+        if (!calDateRe.matches(d) || !calSmRe.matches(sm)) {
+            return calendarFail("param", "日期格式不正确", 400)
+        }
+
+        val cookie = if (entry.wpCookies.isNotEmpty()) {
+            entry.wpCookies
+        } else if (entry.token.isNotEmpty()) {
+            // L1 已实测拿不到格子，这里仅作为「请求能发出去」的兜底；大概率在补签时被站点拒。
+            "b2_token=" + entry.token
+        } else {
+            ""
+        }
+        if (cookie.isEmpty()) return calendarFail("auth", "无法连接站点，请重新登录")
+
+        // nonce 每次现取（设计 §5.3）：不用日历接口缓存的旧 nonce。
+        val pageUrl = SiteConfig.SITE + "/mission/today?sm=" + urlEncodeComponent(sm)
+        val (pageStatus, html) = remote.fetchText(pageUrl, cookie)
+        if (pageStatus !in 200..299) return calendarFail("network", "网络异常，请重试")
+        val nonce = CalendarParser.findNonce(html)
+        val ajax = CalendarParser.findAjax(html)
+        if (nonce.isEmpty()) return calendarFail("failed", "补签凭证获取失败，请重试")
+
+        // 卡数以站点为准：页面显示 0 张直接判 no_card，不发无效 POST。
+        val current = try {
+            CalendarParser.parseCard(html)
+        } catch (_: Throwable) {
+            null
+        }
+        if (current != null && current.cards <= 0) {
+            return calendarFail("no_card", "补签卡不足，请到网站兑换")
+        }
+
+        val fields = linkedMapOf(
+            "action" to "b2mys_card_sign",
+            "nonce" to nonce,
+            "d" to d,
+        )
+        val (postStatus, raw) = remote.postForm(ajax, fields, cookie)
+        if (postStatus !in 200..299) return calendarFail("network", "网络异常，请重试")
+
+        val result = try {
+            JsonUtil.parseJson(raw)
+        } catch (_: Throwable) {
+            JSONObject()
+        }
+        val root = result as? JSONObject
+        val success = root?.optBoolean("success", false) == true || root?.optBoolean("ok", false) == true
+        if (!success) {
+            val msg = signMessage(result)
+            val reason = when {
+                calNoCardRe.containsMatchIn(msg) -> "no_card"
+                calExpiredRe.containsMatchIn(msg) -> "expired"
+                else -> "failed"
+            }
+            return calendarFail(reason, msg.ifEmpty { "补签失败" })
+        }
+
+        // 补签成功：站点为准重新拉日历取最新 cards / 格子，App 不本地增减。
+        val fresh = calendarWithCookies(entry, sm)
+        val cards = fresh.optInt("cards", 0)
+        return Response.json(obj {
+            put("ok", true)
+            put("message", "补签成功")
+            put("cards", cards)
+        })
     }
 
     /**
