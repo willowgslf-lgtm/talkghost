@@ -38,7 +38,13 @@
     if (key === null || key === undefined || !preset || typeof preset !== 'object') return;
     authorPresets.set(String(key), {
       name: String(preset.name || ''),
-      avatar: String(preset.avatar || '')
+      avatar: String(preset.avatar || ''),
+      // 3.3.3：站点数字用户 id + 主页 link/lv/vip，供圈子作者身份双源核验（无 siteId 者为 name-hash preset）。
+      siteId: U.num(preset.siteId) || 0,
+      link: String(preset.link || ''),
+      lv: String(preset.lv || ''),
+      vip: String(preset.vip || ''),
+      source: preset.source === 'circle' ? 'circle' : ''
     });
   }
 
@@ -86,19 +92,156 @@
       lvRaw = m ? { level: Number(m[1]), name: '' } : null;
     }
     if (lvRaw && (!Number.isFinite(Number(lvRaw.level)) || Number(lvRaw.level) < 0)) lvRaw = null;
+    // 3.3.3：站点 authorTags 可以是带 {name,color,desc} 的对象（个人标签，颜色是真值），
+    // 也可以是纯字符串（旧 b2zy 徽章）。两条通道互斥，避免同名标签渲染两次。
     const tags = Array.isArray(identity.tags) ? identity.tags : [];
+    const b2zyBadges = [];
+    const specialTags = [];
+    const specialNames = Object.create(null);
+    tags.forEach(function (tag) {
+      if (typeof tag === 'string') {
+        if (tag) b2zyBadges.push(tag);
+        return;
+      }
+      if (!tag || typeof tag !== 'object') return;
+      const name = String(tag.name || tag.title || '');
+      if (!name) return;
+      specialNames[name] = true;
+      specialTags.push({
+        name: name,
+        color: String(tag.color || ''),
+        desc: String(tag.desc || '')
+      });
+    });
     const p = {
       user_title: String(identity.user_title || ''),
       verify: verifyLabel(identity),
-      b2zy_badges: tags.map(function (tag) {
-        if (typeof tag === 'string') return tag;
-        return (tag && (tag.name || tag.title)) ? String(tag.name || tag.title) : '';
-      }).filter(Boolean),
+      b2zy_badges: b2zyBadges.filter(function (name) {
+        return !specialNames[name];
+      }),
+      specialTags: specialTags,
       lv: lvRaw || null
     };
     const hasBadge = !!(p.lv && p.lv.level !== null && p.lv.level !== undefined) ||
-      !!p.verify || !!p.user_title || p.b2zy_badges.length > 0;
+      !!p.verify || !!p.user_title || p.b2zy_badges.length > 0 || specialTags.length > 0;
     return hasBadge ? p : null;
+  }
+
+  /* ---- 3.3.3 作者主页：背景 / 简介 / 身份核验公共工具 ---- */
+
+  /** 姓名归一化：trim + toLowerCase + 全角空格/全角数字归一（不做模糊/包含匹配）。 */
+  function normalizeIdentityName(value) {
+    return String(value == null ? '' : value)
+      .replace(/\u3000/g, ' ')          // 全角空格
+      .replace(/[\uFF10-\uFF19]/g, function (ch) {
+        return String.fromCharCode(ch.charCodeAt(0) - 0xFEE0); // 全角数字 → 半角
+      })
+      .trim()
+      .toLowerCase();
+  }
+
+  /**
+   * 姓名硬闸：归一化后必须完全相等才放行；空值 / 包含匹配一律 false。
+   * @param {*} candidate 站点返回的姓名
+   * @param {*} expected preset 绑定的姓名
+   * @returns {boolean}
+   */
+  function verifyIdentityMatch(candidate, expected) {
+    const a = normalizeIdentityName(candidate);
+    const b = normalizeIdentityName(expected);
+    return !!(a && b && a === b);
+  }
+
+  /** 作者背景 HTML：同源头像模糊铺底 + 渐变淡出；无合法头像 → 纯渐变兜底。 */
+  function authorCoverHTML(avatarUrl) {
+    const url = String(avatarUrl || '').trim();
+    const usable = /^https?:\/\//i.test(url);
+    return '<div class="tg-authorhead__cover' + (usable ? '' : ' is-fallback') + '">' +
+      (usable
+        ? '<img class="tg-authorhead__cover__img" src="' + esc(url) + '" alt="" ' +
+          'decoding="async" referrerpolicy="no-referrer">'
+        : '') +
+      '<div class="tg-authorhead__cover__fade"></div>' +
+      '</div>';
+  }
+
+  /** 绑定背景 img 的加载/失败态（含已被缓存立即完成的情况）。 */
+  function bindAuthorCover(el) {
+    if (!el) return;
+    const cover = el.querySelector('.tg-authorhead__cover');
+    if (!cover) return;
+    const img = cover.querySelector('.tg-authorhead__cover__img');
+    if (!img) return;
+    img.addEventListener('load', function () { img.classList.add('is-loaded'); });
+    img.addEventListener('error', function () { cover.classList.add('is-fallback'); });
+    if (img.complete && img.naturalWidth > 0) img.classList.add('is-loaded');
+  }
+
+  /**
+   * 身份接口顺带回源头像时补背景：仅当本地没有任何同源头像 src 才替换，绝不碰 session.user.cover。
+   */
+  function ensureAuthorCoverFromAvatar(el, avatarUrl) {
+    const url = String(avatarUrl || '').trim();
+    if (!el || !/^https?:\/\//i.test(url)) return;
+    const cover = el.querySelector('.tg-authorhead__cover');
+    if (!cover) return;
+    let img = cover.querySelector('.tg-authorhead__cover__img');
+    if (img && img.getAttribute('src')) return;
+    if (!img) {
+      img = document.createElement('img');
+      img.className = 'tg-authorhead__cover__img';
+      img.alt = '';
+      img.setAttribute('decoding', 'async');
+      img.setAttribute('referrerpolicy', 'no-referrer');
+      cover.insertBefore(img, cover.firstChild);
+    }
+    cover.classList.remove('is-fallback');
+    bindAuthorCover(el);
+    img.src = url;
+  }
+
+  /** 插入降级提示（同一页只保留一条），固定文案由调用方给出。 */
+  function insertAuthorNotice(el, text) {
+    if (!el || !text) return;
+    if (el.querySelector('.tg-authorhead__notice')) return;
+    const head = el.querySelector('.tg-authorhead');
+    const node = document.createElement('div');
+    node.className = 'tg-authorhead__notice';
+    node.textContent = String(text);
+    if (head && head.parentNode) head.parentNode.insertBefore(node, head.nextSibling);
+  }
+
+  /** 简介兜底：不存在时用 identity.desc 生成（含展开按钮），存在但为空则回填。 */
+  function applyAuthorBio(el, desc) {
+    if (!el || !desc) return;
+    const text = String(desc).trim();
+    if (!text) return;
+    const box = el.querySelector('[data-ref="bio"]');
+    if (box) {
+      if (!String(box.textContent || '').trim()) {
+        box.textContent = text;
+        box.classList.add('is-clamp');
+        let more = el.querySelector('[data-action="bio-more"]');
+        if (!more) {
+          more = document.createElement('button');
+          more.className = 'tg-authorbio__more';
+          more.type = 'button';
+          more.setAttribute('data-action', 'bio-more');
+          more.textContent = '展开';
+          box.parentNode.insertBefore(more, box.nextSibling);
+        } else {
+          more.hidden = false;
+        }
+      }
+      return;
+    }
+    const hr = el.querySelector('.tg-authorhead__hr');
+    const wrap = document.createElement('div');
+    wrap.innerHTML = '<div class="tg-authorbio is-clamp" data-ref="bio">' + esc(text) + '</div>' +
+      '<button class="tg-authorbio__more" type="button" data-action="bio-more">展开</button>';
+    const frag = document.createDocumentFragment();
+    while (wrap.firstChild) frag.appendChild(wrap.firstChild);
+    if (hr && hr.parentNode) hr.parentNode.insertBefore(frag, hr);
   }
 
   /**
@@ -106,8 +249,9 @@
    * @param {HTMLElement} el 作者层节点
    * @param {string} key 作者 slug
    * @param {Object} identity 站点身份资料
+   * @param {string} [coverAvatar] 同源头像候选，仅本地无头像时用于背景
    */
-  function applyAuthorIdentity(el, key, identity) {
+  function applyAuthorIdentity(el, key, identity, coverAvatar) {
     if (!el || el.dataset.authorKey !== key || !identity || typeof identity !== 'object') return;
     if (TG.profile && typeof TG.profile.ensureBadgeStyle === 'function') {
       TG.profile.ensureBadgeStyle();
@@ -117,6 +261,10 @@
       const box = el.querySelector('[data-ref="authorBadges"]');
       if (box) box.innerHTML = TG.profile.badgesHTML(p);
     }
+    // 站点 desc 作 bio 兜底（本地 bio 优先，缺失/空时回填）。
+    applyAuthorBio(el, identity.desc);
+    // 同源头像候选补背景（不改 session.user.cover）。
+    ensureAuthorCoverFromAvatar(el, coverAvatar);
     const name = String(identity.name || '').trim();
     if (!name) return;
     const nameEl = el.querySelector('[data-ref="authorName"]');
@@ -135,19 +283,162 @@
   function fetchAuthorIdentity(key, el) {
     if (!key || !el || !TG.api || typeof TG.api.get !== 'function') return;
     if (authorIdentityCache.has(key)) {
-      applyAuthorIdentity(el, key, authorIdentityCache.get(key));
+      const cached = authorIdentityCache.get(key);
+      applyAuthorIdentity(el, key, cached.identity, cached.avatar);
       return;
     }
     const seq = ++authorFetchSeq;
     TG.api.get('/api/author/' + encodeURIComponent(key), { timeout: 12000 })
       .then(function (env) {
-        if (seq !== authorFetchSeq || !env || !env.ok || !env.data) return;
+        if (seq !== authorFetchSeq || el.dataset.authorKey !== key || !env || !env.ok || !env.data) return;
         const identity = (env.data && env.data.identity) ? env.data.identity : null;
-        authorIdentityCache.set(key, identity);
-        applyAuthorIdentity(el, key, identity);
+        const avatar = (env.data.author && env.data.author.author_avatar) || '';
+        authorIdentityCache.set(key, { identity: identity, avatar: avatar });
+        applyAuthorIdentity(el, key, identity, avatar);
       })
       .catch(function () {
         // 离线或代理不支持新增字段：保留本地索引的昵称与文章数
+      });
+  }
+
+  /**
+   * 圈子作者身份缓存：仅存通过「id + 姓名」双闸的结果，按 siteId 键。
+   * 失败结果不缓存（下次进入可重验），避免把未核验资料顶到别人主页上。
+   */
+  const circleIdentityCache = new Map();
+
+  /**
+   * 把身份资料写进圈子作者页（复用文章页同一套 identityProfile + badgesHTML）。
+   * @param {HTMLElement} el 作者层节点
+   * @param {Object} preset 圈子作者 preset（name/avatar/siteId）
+   * @param {Object} identity 已通过闸门核验的身份资料
+   * @param {boolean} partial 增强源（带色 authorTags）失败
+   * @param {string} key 本次 key（异步防串）
+   * @param {number} seq 本次请求序号（异步防串）
+   */
+  function applyCircleIdentity(el, preset, identity, partial, key, seq) {
+    if (!el || el.dataset.authorKey !== key || seq !== authorFetchSeq) return;
+    if (!identity || typeof identity !== 'object') return;
+    if (TG.profile && typeof TG.profile.ensureBadgeStyle === 'function') {
+      TG.profile.ensureBadgeStyle();
+    }
+    const p = identityProfile(identity);
+    if (p && TG.profile && typeof TG.profile.badgesHTML === 'function') {
+      const box = el.querySelector('[data-ref="authorBadges"]');
+      if (box) box.innerHTML = TG.profile.badgesHTML(p);
+    }
+    // 简介取站点 desc（preset 无本地 bio），保持零伪造。
+    applyAuthorBio(el, identity.desc);
+    // 背景用 preset.avatar（已与 preset.name 同源绑定），openAuthor 已渲染，这里兜底补齐。
+    ensureAuthorCoverFromAvatar(el, preset && preset.avatar);
+    // 副标题固定昵称，不写「共 0 篇」（textContent 直接写原文，勿 esc）。
+    const subEl = el.querySelector('[data-ref="authorSub"]');
+    if (subEl) subEl.textContent = String((preset && preset.name) || '');
+    if (partial) insertAuthorNotice(el, '部分勋章暂不可用');
+  }
+
+  /**
+   * 圈子作者身份双源核验（按 siteId 直查，绝不拿 preset key 走 /api/author 猜）。
+   * 主源 getUserPublicData 按 user_id 直查 + 姓名硬闸；增强源 /api/author/<siteId>
+   * 双闸（author_id===siteId 且姓名匹配）。任一闸失败整包丢弃，只留诚实降级态。
+   * @param {{siteId:number, name:string, avatar:string}} preset
+   * @param {HTMLElement} el 作者层节点
+   * @returns {Promise<void>} 永不 reject
+   */
+  function fetchCircleAuthorIdentity(preset, el) {
+    const siteId = preset && U.num(preset.siteId);
+    const expectedName = String((preset && preset.name) || '');
+    // name-hash preset 无站点 id：零请求，直接降级（由 openAuthor 渲染 notice）。
+    if (!el || !siteId || siteId <= 0 || !expectedName) return Promise.resolve();
+    const key = String(el.dataset.authorKey || '');
+    const seq = ++authorFetchSeq;
+    if (circleIdentityCache.has(siteId)) {
+      const cached = circleIdentityCache.get(siteId);
+      applyCircleIdentity(el, preset, cached.identity, cached.partial, key, seq);
+      return Promise.resolve();
+    }
+    if (!TG.api || typeof TG.api.call !== 'function' || typeof TG.api.get !== 'function') {
+      insertAuthorNotice(el, '该作者身份信息有限');
+      return Promise.resolve();
+    }
+
+    // 主源：按数字 user_id 直查站点 b2 接口，从根上避开 preset key 的 slug 歧义。
+    // noAuthBroadcast：身份探测的 401 只表示「该接口需登录/取不到」，不是会话过期，
+    // 避免进作者页就把用户静默登出（与 /api/author 既有口径一致；不改 api.js）。
+    return TG.api.call('getUserPublicData', { user_id: siteId }, { timeout: 12000, noAuthBroadcast: true })
+      .then(function (env) {
+        if (seq !== authorFetchSeq || el.dataset.authorKey !== key) return null;
+        if (!env || !env.ok || !env.data) return null;
+        const data = env.data;
+        // getName 兼容 {name} / {user_name}，代理可能再包一层 data。
+        const root = (data.data && typeof data.data === 'object') ? data.data : data;
+        const siteName = String(root.name || root.user_name || data.name || data.user_name || '');
+        if (!verifyIdentityMatch(siteName, expectedName)) return null; // 姓名硬闸：整包丢弃
+        return {
+          name: siteName,
+          user_title: String(root.user_title || data.user_title || ''),
+          verify: root.verify !== undefined ? root.verify : data.verify,
+          lv: root.lv !== undefined ? root.lv : data.lv,
+          badgeName: String(root.badgeName || data.badgeName || ''),
+          desc: String(root.desc || data.desc || ''),
+          tags: []
+        };
+      })
+      .then(function (identity) {
+        if (!identity) {
+          if (seq === authorFetchSeq && el.dataset.authorKey === key) {
+            insertAuthorNotice(el, '该作者身份信息有限');
+          }
+          return null;
+        }
+        // 增强源：同源（同一数字 id）取带颜色的 authorTags。
+        return TG.api.get('/api/author/' + encodeURIComponent(String(siteId)), { timeout: 12000, noAuthBroadcast: true })
+          .then(function (extra) {
+            if (seq !== authorFetchSeq || el.dataset.authorKey !== key) return null;
+            const okShape = extra && extra.ok && extra.data && extra.data.author && extra.data.identity;
+            if (okShape) {
+              const authorId = String(extra.data.author.author_id || '');
+              const extraName = String(extra.data.identity.name || extra.data.author.author || '');
+              // 双闸：author_id === siteId 且姓名匹配。任一闸门不符 = 整包丢弃
+              // （连主源已核验的 user_title/verify/lv/desc 也不渲染），只留诚实降级。
+              if (authorId !== String(siteId) || !verifyIdentityMatch(extraName, expectedName)) {
+                if (seq === authorFetchSeq && el.dataset.authorKey === key) {
+                  insertAuthorNotice(el, '该作者身份信息有限');
+                }
+                return null;
+              }
+              identity.badgeName = String(extra.data.identity.badgeName || '');
+              identity.tags = extra.data.identity.tags;
+              if (extra.data.identity.desc) identity.desc = String(extra.data.identity.desc);
+              if (extra.data.identity.user_title) identity.user_title = String(extra.data.identity.user_title);
+              if (extra.data.identity.verify !== undefined) identity.verify = extra.data.identity.verify;
+              if (extra.data.identity.lv !== undefined) identity.lv = extra.data.identity.lv;
+              circleIdentityCache.set(siteId, { identity: identity, partial: false });
+              applyCircleIdentity(el, preset, identity, false, key, seq);
+              return identity;
+            }
+            // 增强源无数据/404/业务失败（非闸门不符）：保留已核验主源，标注部分勋章暂不可用。
+            if (seq === authorFetchSeq && el.dataset.authorKey === key) {
+              circleIdentityCache.set(siteId, { identity: identity, partial: true });
+              applyCircleIdentity(el, preset, identity, true, key, seq);
+            }
+            return identity;
+          })
+          .catch(function () {
+            // 增强源网络失败：保留主源已核验资料，标注部分勋章暂不可用。
+            if (seq === authorFetchSeq && el.dataset.authorKey === key) {
+              circleIdentityCache.set(siteId, { identity: identity, partial: true });
+              applyCircleIdentity(el, preset, identity, true, key, seq);
+            }
+            return null;
+          });
+      })
+      .catch(function () {
+        // 主源网络失败：不渲染任何未核验身份，显示诚实降级。
+        if (seq === authorFetchSeq && el.dataset.authorKey === key) {
+          insertAuthorNotice(el, '该作者身份信息有限');
+        }
+        return null;
       });
   }
 
@@ -506,16 +797,18 @@
   /**
    * 打开作者主页。
    * @param {string} key 作者标识（文章体系 slug，或圈子作者数字 id）
-   * @param {?{name:string, avatar?:string, id?:number}} [preset]
-   *   可选：圈子作者的本地资料。传入时走「preset 直渲染」——头部用 preset 的
-   *   name/avatar 保证一定有头像+昵称，且刻意跳过 fetchAuthorIdentity()，
-   *   因为圈子作者 id 属本地体系、与文章 slug 不同源，回源身份接口会串号。
-   *   非 preset 模式（文章页现有调用）行为完全不变。
+   * @param {?{name:string, avatar?:string, siteId?:number, link?:string, lv?:string,
+   *          vip?:string, source?:string}} [preset]
+   *   可选：圈子作者的本地资料。有 siteId 走双源核验；无 siteId（name-hash）零请求降级。
+   *   非 preset（文章页 slug）沿用既有 /api/author/<slug> 路径，零新增请求。
    */
   function openAuthor(key, preset) {
     const el = ui.layer('author');
     if (!el) return;
     const usePreset = !!(preset && typeof preset === 'object' && preset.name);
+    // 只有 source:'circle' 且带数字 siteId 的 preset 才允许网络核验；
+    // 其余（name-hash / 非 circle 来源）一律零请求降级，绝不按昵称猜。
+    const circleVerified = usePreset && U.num(preset.siteId) > 0 && preset.source === 'circle';
     // preset 模式：用 preset 构造 author 基线，posts 恒空，绝不落到 !author 空壳分支。
     const author = usePreset
       ? { name: String(preset.name), avatar: String(preset.avatar || ''), url: '', bio: '', posts: [] }
@@ -565,6 +858,7 @@
       }
       el.innerHTML = bar +
         '<div class="tg-layer__body">' +
+          authorCoverHTML(author.avatar) +
           '<div class="tg-authorhead">' +
             ui.avatar(displayName, author.avatar, 'tg-avatar--72') +
             '<div class="tg-authorhead__main">' +
@@ -579,11 +873,19 @@
           '<div class="tg-authorhead__hr"></div>' +
           postsSection +
         '</div>';
+      bindAuthorCover(el);
     }
     ui.stack.push('author');
-    // preset 模式跳过身份回源：圈子作者 id 与文章 slug 不同源，回源会串到别人的
-    // 勋章/身份；宁可只显示昵称头像，也不能张冠李戴。非 preset 模式行为不变。
-    if (!usePreset) fetchAuthorIdentity(String(key || ''), el);
+    if (!usePreset) {
+      // 文章作者（slug）：既有 /api/author/<key> 路径，零新增请求。
+      fetchAuthorIdentity(String(key || ''), el);
+    } else if (circleVerified) {
+      // 圈子作者且带数字 siteId：按 user_id 双源核验，任何闸门不过都诚实降级。
+      fetchCircleAuthorIdentity(preset, el);
+    } else {
+      // 无 siteId 的 name-hash preset：零请求直接降级，绝按昵称猜身份。
+      insertAuthorNotice(el, '该作者身份信息有限');
+    }
   }
 
   /* ==========================================================================
@@ -1092,32 +1394,220 @@
   }
 
   /**
-   * 列表行：复用 ui.row.c 视觉，但 action 指向 open-my-post，
-   * 并带上渲染 stub 所需的 data-id / data-title / data-url / data-date。
-   * @param {Object} item
+   * 从 session.user 解析站点数字用户 id（与圈子作者 id 对齐）。
+   * 只认 id > user_id > 数字型 user_code；非数字一律返回 0（不拉圈子网络源、不按昵称猜）。
+   * @param {Object} user
+   * @returns {number}
+   */
+  function myPostUid(user) {
+    const u = user && typeof user === 'object' ? user : {};
+    const keys = ['id', 'user_id', 'user_code'];
+    for (let i = 0; i < keys.length; i += 1) {
+      const value = String(u[keys[i]] == null ? '' : u[keys[i]]).trim();
+      if (/^\d+$/.test(value)) {
+        const n = Number(value);
+        if (n > 0 && isFinite(n)) return n;
+      }
+    }
+    return 0;
+  }
+
+  /**
+   * 时间戳归一为毫秒：兼容 10 位秒 / 13 位毫秒 / WP 日期串。
+   * @param {*} raw
+   * @returns {number}
+   */
+  function myPostSortTs(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return 0;
+    if (/^\d+$/.test(s)) {
+      const n = Number(s);
+      return s.length >= 12 ? n : n * 1000;
+    }
+    const d = U.parseDate(s);
+    return d && !isNaN(d.getTime()) ? d.getTime() : 0;
+  }
+
+  /**
+   * 圈子动态的相对时间文案（unix 秒）。
+   * @param {number} ts
+   * @returns {string}
+   */
+  function myPostAgo(ts) {
+    const n = Number(ts) || 0;
+    if (!n) return '';
+    const diff = Math.max(0, Date.now() / 1000 - n);
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+    if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
+    if (diff < 86400 * 30) return Math.floor(diff / 86400) + ' 天前';
+    const d = new Date(n * 1000);
+    return (d.getMonth() + 1) + '月' + d.getDate() + '日';
+  }
+
+  /**
+   * 双源并行拉取：文章源（3.3.2 原路径）与圈子源（本轮新增）各自 catch，互不影响。
+   * @param {string} key /api/author/<key> 的用户标识
+   * @param {number} uid 站点数字用户 id（0 = 无法对齐，不拉圈子网络源）
+   * @returns {Promise<{articles:Object, circles:Object}>}
+   */
+  function fetchSources(key, uid) {
+    const articlePromise = (TG.api && TG.api.myPosts && typeof TG.api.myPosts.list === 'function')
+      ? TG.api.myPosts.list(key).then(function (env) {
+          if (!env) return { ok: false, rows: [], error: '' };
+          if (env.status === 401) return { ok: false, rows: [], error: '', auth: true };
+          if (env.ok && env.data && Array.isArray(env.data.rows)) {
+            return { ok: true, rows: env.data.rows, error: '' };
+          }
+          return { ok: false, rows: [], error: (env.message || '') };
+        }).catch(function () {
+          return { ok: false, rows: [], error: '' };
+        })
+      : Promise.resolve({ ok: false, rows: [], error: '' });
+
+    let circlePromise;
+    if (!uid || !(TG.circle && typeof TG.circle.listMyTopics === 'function')) {
+      circlePromise = Promise.resolve({ ok: false, rows: [], error: '无法定位当前用户 id' });
+    } else {
+      circlePromise = TG.circle.listMyTopics(uid, { paged: 1, maxPages: 3 }).then(function (res) {
+        const r = res || {};
+        const rows = Array.isArray(r.rows) ? r.rows : [];
+        return {
+          ok: rows.length > 0 || !r.error,
+          rows: rows,
+          coverage: r.coverage || 'partial',
+          error: r.error || ''
+        };
+      }).catch(function () {
+        return { ok: false, rows: [], error: '' };
+      });
+    }
+    return Promise.all([articlePromise, circlePromise]).then(function (results) {
+      return { articles: results[0], circles: results[1] };
+    });
+  }
+
+  /**
+   * 三源合并：打 source/local/sortTs，去重（网络优先覆盖本机），按 sortTs 倒序。
+   * @param {Array} articles 文章源行
+   * @param {Array} circles 圈子源行（normalizeTopic 结构）
+   * @param {Array} locals 本机留痕行
+   * @returns {Array<MyPostRow>}
+   */
+  function mergeRows(articles, circles, locals) {
+    const map = new Map();
+    function put(row) {
+      if (!row || !row.key) return;
+      map.set(row.key, row); // 后写覆盖先写：本机先放，网络后放 → 网络优先
+    }
+    (Array.isArray(locals) ? locals : []).forEach(function (item) {
+      if (!item || typeof item !== 'object') return;
+      const source = item.source === 'circle' ? 'circle' : 'article';
+      const topicId = String(item.topicId || '').trim();
+      const id = String(item.id || '').trim();
+      const key = source === 'circle'
+        ? 'circle:' + (topicId || id)
+        : 'article:' + id;
+      if (source === 'circle' && !key.slice(7)) return;
+      if (source === 'article' && !id) return;
+      const ts = source === 'circle'
+        ? (myPostSortTs(item.time) || myPostSortTs(item.date))
+        : myPostSortTs(item.date);
+      put({
+        source: source,
+        key: key,
+        id: id,
+        topicId: source === 'circle' ? (topicId || id) : '',
+        title: String(item.title || '未命名帖子'),
+        url: String(item.url || ''),
+        date: source === 'circle' ? myPostAgo(item.time || item.date) : String(item.date || ''),
+        sortTs: ts,
+        meta: source === 'circle' ? String(item.circleName || '') : String((item.categories || [])[0] || ''),
+        content: String(item.content || ''),
+        local: true,
+        image: String(item.image || '')
+      });
+    });
+    (Array.isArray(articles) ? articles : []).forEach(function (item) {
+      if (!item || typeof item !== 'object') return;
+      const id = String(item.id || '').trim();
+      if (!id) return;
+      put({
+        source: 'article',
+        key: 'article:' + id,
+        id: id,
+        topicId: '',
+        title: String(item.title || '未命名帖子'),
+        url: String(item.url || ''),
+        date: String(item.date || ''),
+        sortTs: myPostSortTs(item.date),
+        meta: String((item.categories || [])[0] || ''),
+        content: String(item.excerpt || ''),
+        local: false,
+        image: String(item.image || '')
+      });
+    });
+    (Array.isArray(circles) ? circles : []).forEach(function (item) {
+      if (!item || typeof item !== 'object') return;
+      const topicId = String(item.topic_id == null ? '' : item.topic_id).trim();
+      if (!topicId || topicId === '0') return;
+      put({
+        source: 'circle',
+        key: 'circle:' + topicId,
+        id: topicId,
+        topicId: topicId,
+        title: String(item.title || '未命名动态'),
+        url: '',
+        date: myPostAgo(item.time),
+        sortTs: myPostSortTs(item.time) || myPostSortTs(item.date),
+        meta: String(item.circle_name || ''),
+        content: String(item.content || ''),
+        local: false,
+        image: String(item.cover || ((item.images || [])[0]) || '')
+      });
+    });
+    return Array.from(map.values()).sort(function (a, b) {
+      return b.sortTs - a.sortTs;
+    });
+  }
+
+  /**
+   * 列表行：复用 ui.row.c 视觉，action 指向 open-my-post，
+   * 带来源标签与分流所需的 data-source / data-id / data-topic-id / data-content。
+   * @param {Object} item MyPostRow
    * @returns {string}
    */
   function myPostRowHTML(item) {
-    const article = item && typeof item === 'object' ? item : {};
-    const meta = [ui.catName(article), String(article.date || '')].filter(Boolean).map(String).join(' · ');
+    const row = item && typeof item === 'object' ? item : {};
+    const source = row.source === 'circle' ? 'circle' : 'article';
+    const srcCls = source === 'circle' ? 'tg-myposts__src--circle' : 'tg-myposts__src--article';
+    const srcLabel = source === 'circle' ? '圈子' : '文章';
+    const tags = '<span class="tg-myposts__src ' + srcCls + '">' + srcLabel + '</span>' +
+      (row.local ? '<span class="tg-myposts__src tg-myposts__src--local">本机记录</span>' : '');
+    const meta = [row.meta, String(row.date || '')].filter(Boolean).map(String).join(' · ');
     return '<button class="tg-row tg-row--c tg-myposts__row" type="button" data-action="open-my-post"' +
-      ' data-id="' + esc(article.id || '') + '"' +
-      ' data-title="' + esc(article.title || '帖子') + '"' +
-      ' data-url="' + esc(article.url || '') + '"' +
-      ' data-date="' + esc(article.date || '') + '">' +
+      ' data-source="' + source + '"' +
+      ' data-id="' + esc(row.id || '') + '"' +
+      ' data-topic-id="' + esc(row.topicId || '') + '"' +
+      ' data-content="' + esc(row.content || '') + '"' +
+      ' data-title="' + esc(row.title || '帖子') + '"' +
+      ' data-url="' + esc(row.url || '') + '"' +
+      ' data-date="' + esc(row.date || '') + '">' +
       '<span class="tg-row__main">' +
-        '<span class="tg-row__title">' + esc(article.title || '未命名帖子') + '</span>' +
-        (meta ? '<span class="tg-row__meta">' + esc(meta) + '</span>' : '') +
+        '<span class="tg-row__title">' + esc(row.title || '未命名帖子') + '</span>' +
+        '<span class="tg-row__meta">' + tags + (meta ? ' ' + esc(meta) : '') + '</span>' +
       '</span>' +
-      ui.cover(article, 'tg-cover--c') +
+      ui.cover(row, 'tg-cover--c') +
       '</button>';
   }
 
   /**
    * 四态渲染：loading / guest / empty / error / list（本地兜底带诚实标注）。
+   * list 态支持局部提示条：p.notice（源失败）/ p.coveragePartial（仅近期）/ p.local（本机记录）。
    * @param {HTMLElement} body
    * @param {string} state
-   * @param {{rows?:Array, local?:boolean, message?:string}} [payload]
+   * @param {{rows?:Array, local?:boolean, message?:string, notice?:string,
+   *          coveragePartial?:boolean}} [payload]
    */
   function renderMyPostsState(body, state, payload) {
     if (!body) return;
@@ -1145,10 +1635,14 @@
       return;
     }
     if (state === 'empty') {
-      body.innerHTML = ui.empty({
+      const emptyNotice = p.notice
+        ? '<div class="tg-myposts__notice tg-myposts__notice--warn">' + esc(p.notice) +
+          ' <button type="button" data-action="my-posts-retry">重试</button></div>'
+        : '';
+      body.innerHTML = emptyNotice + ui.empty({
         icon: 'i-text',
-        title: '你还没有发布过帖子',
-        desc: '发布的第一篇故事会出现在这里'
+        title: '你还没有发布过文章或圈子动态',
+        desc: '发布第一篇故事或第一条圈子动态后，会出现在这里'
       });
       return;
     }
@@ -1157,14 +1651,24 @@
       renderMyPostsState(body, 'empty');
       return;
     }
-    body.innerHTML = (p.local ? '<div class="tg-myposts__notice">本机记录，仅含本 App 发布</div>' : '') +
+    // 局部提示条：本机记录 / 一类源失败（带重试）/ 圈子仅近期（coverage:partial）
+    let notices = '';
+    if (p.local) notices += '<div class="tg-myposts__notice">本机记录，仅含本 App 发布</div>';
+    if (p.coveragePartial) {
+      notices += '<div class="tg-myposts__notice tg-myposts__notice--partial">' +
+        '圈子动态仅显示近期内容</div>';
+    }
+    if (p.notice) {
+      notices += '<div class="tg-myposts__notice tg-myposts__notice--warn">' + esc(p.notice) +
+        ' <button type="button" data-action="my-posts-retry">重试</button></div>';
+    }
+    body.innerHTML = notices +
       '<div class="tg-list tg-myposts__list">' + rows.map(myPostRowHTML).join('') + '</div>';
   }
 
   /**
-   * 打开「我的发布」列表层。
-   * 首选 TG.api.myPosts.list(key)（GET /api/author/<key>）；
-   * 404 / 空 posts / 请求失败时降级为 TG.data.myPostsLocal() 并诚实标注为「本机记录」。
+   * 打开「我的发布」列表层（3.3.3：文章源 + 圈子源双源并行，合并按时间倒序）。
+   * 两类独立成功/失败/为空；本机留痕作为兜底并诚实标注。seq 防串沿用 3.3.2。
    */
   function openMyPosts() {
     const el = ui.layer('myposts');
@@ -1186,36 +1690,57 @@
     }
     renderMyPostsState(body, 'loading');
     const key = myPostsUserKey(session.user);
+    const uid = myPostUid(session.user);
+
     /** 网络拿不到有效数据：有本机留痕就展示并标注，否则给失败态。 */
     const fallback = function (message) {
       if (seq !== myPostsSeq) return;
       const local = localMyPosts();
-      if (local.length) renderMyPostsState(body, 'list', { rows: local, local: true });
+      if (local.length) renderMyPostsState(body, 'list', { rows: mergeRows([], [], local), local: true });
       else renderMyPostsState(body, 'error', { message: message || '' });
     };
-    if (!key || !TG.api || !TG.api.myPosts || typeof TG.api.myPosts.list !== 'function') {
+    if (!key) {
       fallback('');
       return;
     }
-    TG.api.myPosts.list(key).then(function (env) {
+
+    fetchSources(key, uid).then(function (sources) {
       if (seq !== myPostsSeq) return;
-      if (env && env.status === 401) {
-        // 未登录 401 只在列表内显示未登录态，不广播 tg:auth-lost。
+      const a = sources.articles || {};
+      const c = sources.circles || {};
+      // 文章源 401：沿用 3.3.2 语义，列表内显示未登录态（不广播 tg:auth-lost）。
+      if (a.auth) {
         renderMyPostsState(body, 'guest');
         return;
       }
-      if (env && env.ok && env.data && Array.isArray(env.data.rows) && env.data.rows.length) {
-        renderMyPostsState(body, 'list', { rows: env.data.rows });
+      const aRows = Array.isArray(a.rows) ? a.rows : [];
+      const cRows = Array.isArray(c.rows) ? c.rows : [];
+      const local = localMyPosts();
+      const aOk = !!a.ok;
+      const cOk = !!c.ok;
+
+      // 两源都失败：只有本机留痕可展示则标注展示，否则整页 error。
+      if (!aOk && !cOk) {
+        fallback(a.error || c.error || '');
         return;
       }
-      if (env && env.ok) {
-        // 站点确认没有帖子：有本机留痕则展示（标注），否则空态。
-        const local = localMyPosts();
-        if (local.length) renderMyPostsState(body, 'list', { rows: local, local: true });
-        else renderMyPostsState(body, 'empty');
+      const merged = mergeRows(aRows, cRows, local);
+      if (!merged.length) {
+        // 两源都为空（本机也无留痕）→ 两类都没有的空态；一类失败则带局部重试提示。
+        const emptyNotice = (!aOk || !cOk) ? '另一类暂时无法获取，点击重试' : '';
+        renderMyPostsState(body, 'empty', { notice: emptyNotice });
         return;
       }
-      fallback((env && env.message) || '');
+      // 一类失败、另一类可用：列表照常渲染可用类，顶部局部提示 + 重试。
+      let notice = '';
+      if (!aOk || !cOk) notice = '另一类暂时无法获取，点击重试';
+      renderMyPostsState(body, 'list', {
+        rows: merged,
+        // 顶部「本机记录」提示仅在整列表都是本机留痕时显示；混排时每行已有本机角标。
+        local: local.length > 0 && aRows.length === 0 && cRows.length === 0,
+        coveragePartial: c.coverage === 'partial' && cRows.length > 0,
+        notice: notice
+      });
     }).catch(function () {
       fallback('');
     });
@@ -1226,6 +1751,26 @@
   });
 
   ui.on('open-my-post', function (el) {
+    const source = el.getAttribute('data-source') === 'circle' ? 'circle' : 'article';
+    if (source === 'circle') {
+      // 圈子动态走 circle 详情层（z=85 > myposts z=60），不 pop，关闭后自然回到列表。
+      const topicId = String(el.getAttribute('data-topic-id') || el.getAttribute('data-id') || '').trim();
+      if (!topicId || topicId === '0') {
+        TG.toast('这条动态还没同步到站点，暂时打不开详情', 'warn');
+        return;
+      }
+      try {
+        if (TG.circle && typeof TG.circle.openTopic === 'function') {
+          TG.circle.openTopic(topicId);
+        } else {
+          TG.toast('打开帖子失败，请稍后重试', 'warn');
+        }
+      } catch (err) {
+        TG.toast('打开帖子失败，请稍后重试', 'warn');
+      }
+      return;
+    }
+    // 文章：3.3.2 原路径，零改动（registerEphemeral → pop → reader.open）。
     const id = String(el.getAttribute('data-id') || '').trim();
     if (!/^\d+$/.test(id)) {
       TG.toast('打开帖子失败，请稍后重试', 'warn');

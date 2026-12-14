@@ -1033,6 +1033,13 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 /* 消息通知层：与搜索同级，必须 flex 才能让 .tg-msg 撑满并提供返回按钮 */
 .tg-layer--message { z-index: var(--z-search); }
 .tg-layer--message.is-open { display: flex; flex-direction: column; }
+/* 3.3.3 消息层专属顶部安全区：默认完全沿用全局 --safe-top（Android 注入 --sat 的路径不变）；
+   仅 iOS WKWebView（@supports -webkit-touch-callout）解除全局 48px 截断并给 44px 下限，
+   避免灵动岛机型被截顶。作用域仅限 .tg-layer--message，不外溢到其它层。 */
+.tg-layer--message { padding-top: var(--msg-safe-top, var(--safe-top)); }
+@supports (-webkit-touch-callout: none) {
+  .tg-layer--message { padding-top: max(44px, env(safe-area-inset-top, 0px), var(--sat, 0px)); }
+}
 .tg-layer--comments.is-open,
 .tg-layer--player.is-open { display: block; }
 .tg-bar {
@@ -1480,6 +1487,52 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   height: 1px;
   margin: var(--sp-3) calc(var(--gutter) * -1) var(--sp-4);
   background: var(--line);
+}
+/* ---------- 3.3.3 作者主页背景：同源头像模糊铺底 + 渐变淡出，无头像纯渐变 ----------
+   只追加作者页选择器，不触碰消息顶栏 / myposts 选择器。头像已与页面昵称同源绑定，
+   绝不使用 session.user.cover（那是「我的」背景，贴他人主页就是张冠李戴）。 */
+.tg-authorhead__cover {
+  position: relative;
+  overflow: hidden;
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  max-height: 180px;
+  margin: 0 calc(var(--gutter) * -1) var(--sp-3);
+  background: var(--surface-3);
+}
+.tg-authorhead__cover__img {
+  display: block;
+  width: 100%;
+  height: 180px;
+  object-fit: cover;
+  filter: blur(18px);
+  transform: scale(1.12);
+  opacity: .42;
+  transition: opacity .2s ease;
+}
+.tg-authorhead__cover__fade {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 72px;
+  background: linear-gradient(transparent, var(--bg));
+  pointer-events: none;
+}
+.tg-authorhead__cover.is-fallback {
+  min-height: 96px;
+  background: linear-gradient(135deg, var(--surface-2), var(--surface-3), var(--bg));
+}
+.tg-authorhead__cover.is-fallback .tg-authorhead__cover__img { display: none; }
+/* 降级提示：身份信息有限 / 部分勋章暂不可用 */
+.tg-authorhead__notice {
+  margin: var(--sp-2) 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-1);
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.5;
 }
 /* ---------- 19. 登录（层 80） ---------- */
 .tg-layer--auth.is-open { display: flex; align-items: center; justify-content: center; background: var(--scrim); }
@@ -3546,12 +3599,21 @@ body.splash-active .tg-main {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  height: 52px;
+  height: 44px; /* 3.3.3：52→44，缩短消息顶栏，灵动岛机型不局促 */
   padding: 0 var(--sp-2);
   border-bottom: 1px solid var(--line);
   flex: 0 0 auto;
 }
-.tg-msg__title { font-size: calc(16px * var(--ui-scale, 1)); font-weight: 600; }
+.tg-msg__title {
+  font-size: calc(16px * var(--ui-scale, 1));
+  font-weight: 600;
+  /* 3.3.3：标题弹性占位 + 省略号，大字号下不挤压按钮、不被截断 */
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .tg-msg__body { flex: 1 1 auto; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 .tg-msg__item {
   display: flex;
@@ -3617,7 +3679,7 @@ body.splash-active .tg-main {
 
 /* ---------- 3.3.2 消息：一键已读按钮（常驻标题右侧，无未读时置灰禁用） ---------- */
 .tg-msg__readall {
-  margin-left: auto;
+  margin-left: 0; /* 3.3.3：标题已 flex:1 撑开，按钮固定右侧，无需 auto 外边距 */
   flex: 0 0 auto;
   height: 30px;
   padding: 0 10px;
@@ -3665,3 +3727,35 @@ body.splash-active .tg-main {
 .tg-myposts__icon .icon { width: 40px; height: 40px; }
 .tg-myposts__title { color: var(--text-2); font-size: calc(15px * var(--ui-scale, 1)); }
 .tg-myposts__desc { color: var(--text-3); font-size: calc(12px * var(--ui-scale, 1)); line-height: 1.5; }
+/* 3.3.3 我的发布：来源标签（文章 / 圈子 / 本机记录），轻量角标，不抢占标题 */
+.tg-myposts__src {
+  display: inline-block;
+  flex: 0 0 auto;
+  margin-right: var(--sp-1);
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: calc(10px * var(--ui-scale, 1));
+  line-height: 16px;
+  vertical-align: middle;
+}
+.tg-myposts__src--article { color: var(--text-2); }
+.tg-myposts__src--circle { color: var(--accent-ink); border-color: var(--line-strong); }
+.tg-myposts__src--local { color: var(--text-3); border-style: dashed; }
+/* 局部提示条：一类源失败时就地提示 + 重试，不整页报错（data-action="my-posts-retry"） */
+.tg-myposts__notice--warn {
+  border-color: var(--line-strong);
+  color: var(--text-2);
+}
+.tg-myposts__notice--partial { color: var(--text-3); }
+.tg-myposts__notice--warn button {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-ink);
+  font-size: inherit;
+  cursor: pointer;
+}

@@ -98,29 +98,70 @@
     });
   }
 
+  /**
+   * 留痕去重键：文章按数字 id，圈子按 topicKey(topicId||id)。
+   * 老记录无 source 一律按 article 解释（向后兼容）。
+   * @param {Object} item
+   * @returns {string}
+   */
+  function myPostRecordKey(item) {
+    const rec = item && typeof item === 'object' ? item : {};
+    const source = rec.source === 'circle' ? 'circle' : 'article';
+    const raw = source === 'circle' ? (rec.topicId || rec.id) : rec.id;
+    const key = String(raw == null ? '' : raw).trim();
+    return source + ':' + key;
+  }
+
   /** @returns {Array<Object>} 本机发帖留痕（仅含本 App 发布的帖子）。 */
   function myPostsLocal() {
     const list = store.get('my_posts', []);
-    return Array.isArray(list) ? list : [];
+    if (!Array.isArray(list)) return [];
+    // 读时给老记录补默认 source，避免把历史文章误标成圈子帖。
+    return list.map(function (item) {
+      if (item && typeof item === 'object' && !item.source) {
+        const copy = {};
+        Object.keys(item).forEach(function (k) { copy[k] = item[k]; });
+        copy.source = 'article';
+        return copy;
+      }
+      return item;
+    });
   }
 
   /**
    * 发帖成功后本地留痕：去重、unshift、上限 50 条。
-   * @param {{id:string, title?:string, url?:string, date?:string}} post
+   * source==='circle' 时可用 topicId/circleName/content 记录圈子动态兜底。
+   * @param {{source?:string, id:string, topicId?:string, title?:string, url?:string,
+   *          date?:string, circleName?:string, content?:string}} post
    */
   function recordMyPost(post) {
     if (!post || typeof post !== 'object') return;
+    const source = post.source === 'circle' ? 'circle' : 'article';
+    const topicId = String(post.topicId == null ? '' : post.topicId).trim();
     const id = String(post.id == null ? '' : post.id).trim();
-    if (!id) return;
-    const list = myPostsLocal().filter(function (item) {
-      return String((item && item.id) || '') !== id;
+    const keyRaw = source === 'circle' ? (topicId || id) : id;
+    if (!keyRaw) return;
+    const key = myPostRecordKey({
+      source: source,
+      id: source === 'circle' ? keyRaw : id,
+      topicId: source === 'circle' ? keyRaw : ''
     });
-    list.unshift({
-      id: id,
+    const list = myPostsLocal().filter(function (item) {
+      return myPostRecordKey(item) !== key;
+    });
+    const record = {
+      source: source,
+      id: source === 'circle' ? keyRaw : id,
       title: String(post.title || ''),
       url: String(post.url || ''),
       date: String(post.date || '')
-    });
+    };
+    if (source === 'circle') {
+      record.topicId = keyRaw;
+      record.circleName = String(post.circleName || '');
+      record.content = String(post.content || '');
+    }
+    list.unshift(record);
     store.set('my_posts', list.slice(0, 50));
   }
 

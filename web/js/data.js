@@ -16,6 +16,12 @@
   /** 合并后的活列表缓存（按日期倒序）。 */
   let cache = null;
 
+  /**
+   * 会话内临时文章 stub（消息跳帖 / 我的发布跳阅读页用）。
+   * 只写内存：不写 localStorage，也不进 all() 派生的发现/书库/搜索列表。
+   */
+  const ephemeral = new Map();
+
   /** 任何数据写入后调用，纠正缓存。 */
   function invalidate() {
     cache = null;
@@ -68,7 +74,95 @@
     for (let i = 0; i < list.length; i += 1) {
       if (String(list[i].id) === key) return list[i];
     }
+    // 本地索引未命中：查会话内临时注册的 stub，供 reader.open(id) 通过校验。
+    if (ephemeral.has(key)) return ephemeral.get(key);
     return null;
+  }
+
+  /**
+   * 注册一个临时文章 stub，让 reader.open(id) 的本地索引校验通过。
+   * reader 随后会走 hydrateBody() → /api/article/<id> 拉真实正文；本函数不写盘。
+   * @param {{id:string, title?:string, url?:string, date?:string, excerpt?:string, categories?:Array}} article
+   */
+  function registerEphemeral(article) {
+    if (!article || typeof article !== 'object') return;
+    const id = String(article.id == null ? '' : article.id).trim();
+    if (!id) return;
+    ephemeral.set(id, {
+      id: id,
+      title: String(article.title || '帖子'),
+      url: String(article.url || ''),
+      date: String(article.date || ''),
+      excerpt: String(article.excerpt || ''),
+      categories: Array.isArray(article.categories) ? article.categories.slice() : []
+    });
+  }
+
+  /**
+   * 留痕去重键：文章按数字 id，圈子按 topicKey(topicId||id)。
+   * 老记录无 source 一律按 article 解释（向后兼容）。
+   * @param {Object} item
+   * @returns {string}
+   */
+  function myPostRecordKey(item) {
+    const rec = item && typeof item === 'object' ? item : {};
+    const source = rec.source === 'circle' ? 'circle' : 'article';
+    const raw = source === 'circle' ? (rec.topicId || rec.id) : rec.id;
+    const key = String(raw == null ? '' : raw).trim();
+    return source + ':' + key;
+  }
+
+  /** @returns {Array<Object>} 本机发帖留痕（仅含本 App 发布的帖子）。 */
+  function myPostsLocal() {
+    const list = store.get('my_posts', []);
+    if (!Array.isArray(list)) return [];
+    // 读时给老记录补默认 source，避免把历史文章误标成圈子帖。
+    return list.map(function (item) {
+      if (item && typeof item === 'object' && !item.source) {
+        const copy = {};
+        Object.keys(item).forEach(function (k) { copy[k] = item[k]; });
+        copy.source = 'article';
+        return copy;
+      }
+      return item;
+    });
+  }
+
+  /**
+   * 发帖成功后本地留痕：去重、unshift、上限 50 条。
+   * source==='circle' 时可用 topicId/circleName/content 记录圈子动态兜底。
+   * @param {{source?:string, id:string, topicId?:string, title?:string, url?:string,
+   *          date?:string, circleName?:string, content?:string}} post
+   */
+  function recordMyPost(post) {
+    if (!post || typeof post !== 'object') return;
+    const source = post.source === 'circle' ? 'circle' : 'article';
+    const topicId = String(post.topicId == null ? '' : post.topicId).trim();
+    const id = String(post.id == null ? '' : post.id).trim();
+    const keyRaw = source === 'circle' ? (topicId || id) : id;
+    if (!keyRaw) return;
+    const key = myPostRecordKey({
+      source: source,
+      id: source === 'circle' ? keyRaw : id,
+      topicId: source === 'circle' ? keyRaw : ''
+    });
+    const list = myPostsLocal().filter(function (item) {
+      return myPostRecordKey(item) !== key;
+    });
+    const record = {
+      source: source,
+      id: source === 'circle' ? keyRaw : id,
+      title: String(post.title || ''),
+      url: String(post.url || ''),
+      date: String(post.date || '')
+    };
+    if (source === 'circle') {
+      record.topicId = keyRaw;
+      record.circleName = String(post.circleName || '');
+      record.content = String(post.content || '');
+    }
+    list.unshift(record);
+    store.set('my_posts', list.slice(0, 50));
   }
 
   /**
@@ -325,6 +419,9 @@
   TG.data = {
     all: all,
     byId: byId,
+    registerEphemeral: registerEphemeral,
+    myPostsLocal: myPostsLocal,
+    recordMyPost: recordMyPost,
     categories: categories,
     months: months,
     search: search,

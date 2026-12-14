@@ -431,13 +431,27 @@
       }).then(function (res) {
         if (!res || !res.ok) return fail(res && res.message);
         const payload = res.data || {};
+        const topicId = String(payload.topic_id || payload.id || '').trim();
         TG.circle.prependTopic({
-          topic_id: payload.topic_id || payload.id || '',
+          topic_id: topicId,
           title: title, content: body, type: 'say',
           author: { name: '我' },
           date: Math.floor(Date.now() / 1000),
           circle_id: cat.id, circle_name: cat.name, images: []
         });
+        // 3.3.3：圈子发帖成功写本机留痕（my_posts），供「我的发布」离线兜底。
+        // 无站点 id 时不写留痕（宁缺勿造），也不影响发布成功提示。
+        if (topicId && TG.data && typeof TG.data.recordMyPost === 'function') {
+          TG.data.recordMyPost({
+            source: 'circle',
+            id: topicId,
+            topicId: topicId,
+            title: title,
+            content: body,
+            date: Math.floor(Date.now() / 1000),
+            circleName: cat.name
+          });
+        }
         clearForm();
         toast('已发布到灵异圈');
         TG.app.go('circle');
