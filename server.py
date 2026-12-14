@@ -1030,6 +1030,11 @@ def fetch_author_rest(key: str) -> dict | None:
         "author_avatar": avatar,
         "author_url": SITE + "/author/" + str(nice),
         "author_bio": data.get("description") or "",
+        # BUGFIX 2026-12-14：本函数是模块内生效的 fetch_author_rest（后定义覆盖前者），
+        # /api/author/<key> 路由用 author.get("wp_id") 拉 wp/v2/posts?author=<wp_id>。
+        # 缺失 wp_id 会让"我的发布"文章源恒定为空（即使站点有文章）。
+        # WP REST 的 data.id 即数字作者 id，与 author 查询参数同构，数字/搜索两分支均可用。
+        "wp_id": str(data.get("id", "")),
     }
 
 

@@ -312,6 +312,9 @@ object SiteSync {
             put("author_bio", a.optString("author_bio").ifEmpty {
                 rest?.optString("author_bio") ?: ""
             })
+            // BUGFIX 3.3.4：HTML 合并路径必须带上 REST 的数字作者 id，
+            // 否则 Router.handleAuthor 的 wpId 分支拿不到 id，"我的发布"文章恒空。
+            put("wp_id", rest?.optString("wp_id") ?: "")
         }
     }
 
@@ -337,6 +340,10 @@ object SiteSync {
             put("author_avatar", avatar)
             put("author_url", SiteConfig.SITE + "/author/" + nice)
             put("author_bio", data.optString("description"))
+            // BUGFIX 3.3.4：与 server.py 生效版 fetch_author_rest 对齐：
+            // wp/v2/users/<id> 与 search 两分支的 data.id 即 WP 数字作者 id，
+            // 供 Router.handleAuthor 拉 wp/v2/posts?author=<wp_id>（"我的发布"文章源）。
+            put("wp_id", data.opt("id")?.toString() ?: "")
         }
     }
 

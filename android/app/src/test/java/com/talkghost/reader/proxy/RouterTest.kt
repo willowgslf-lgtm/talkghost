@@ -984,17 +984,27 @@ class RouterTest {
 
     @Test
     fun authorRestFound() {
+        // 3.3.4 BUGFIX：REST 命中作者后必须带 wp_id 并拉到文章列表（"我的发布"文章源）。
         val remote = FakeRemote()
         remote.postHandler = { path, _, _ ->
-            if (path.startsWith("wp/v2/users/5")) {
-                200 to JSONObject()
+            when {
+                path.startsWith("wp/v2/users/5") -> 200 to JSONObject()
                     .put("id", 5)
                     .put("name", "作者A")
                     .put("nicename", "authora")
                     .put("avatar_urls", JSONObject().put("24", "https://cdn/a24.png"))
                     .put("description", "简介")
-            } else {
-                404 to JSONObject()
+                path.startsWith("wp/v2/posts?author=5") -> 200 to JSONArray().put(
+                    JSONObject()
+                        .put("id", 131699)
+                        .put("link", "https://www.talkghost.com/131699.html")
+                        .put("date", "2026-12-11T12:04:39")
+                        .put("title", JSONObject().put("rendered", "它枕着我，睡到了后半夜"))
+                        .put("excerpt", JSONObject().put("rendered", "摘要"))
+                )
+                path.startsWith("wp/v2/users?per_page=100") -> 200 to JSONArray()
+                path.startsWith("wp/v2/categories") -> 200 to JSONArray()
+                else -> 404 to JSONObject()
             }
         }
         val r = router(remote)
@@ -1004,8 +1014,11 @@ class RouterTest {
         assertTrue(out.getBoolean("ok"))
         assertEquals("作者A", out.getJSONObject("author").optString("author"))
         assertEquals("https://www.talkghost.com/author/authora", out.getJSONObject("author").optString("author_url"))
-        // 当前 server.py 生效版（548 行 fetch_author_rest 覆盖 447 行定义）不带 wp_id、不拉文章列表
-        assertEquals(0, out.getJSONArray("posts").length())
+        // 3.3.4：wp_id 必须是 WP REST 的数字 id；posts 必须非空（修复前恒空）。
+        assertEquals("5", out.getJSONObject("author").optString("wp_id"))
+        val posts = out.getJSONArray("posts")
+        assertEquals(1, posts.length())
+        assertEquals("131699", posts.getJSONObject(0).optString("id"))
     }
 
     @Test
