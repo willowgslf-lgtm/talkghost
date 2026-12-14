@@ -694,8 +694,8 @@
     msgRows = [];
     ui.stack.push('message');
 
-    // 点击条目：点击即已读（Q5）→ 解析数字 id → App 内 reader.open；
-    // 解析不到 id 但有合法 link → 系统浏览器兜底；都没有 → toast。
+    // 点击条目：点击即已读（Q5）→ 按 post.post_type 分流：
+    // circle → 圈子详情层（不 pop message 层）；post → reader.open；无 link 通知 → toast。
     if (body) {
       body.addEventListener('click', function (ev) {
         let node = ev.target;
@@ -720,6 +720,41 @@
         }
         const post = row.post && typeof row.post === 'object' ? row.post : {};
         const d = row.date && typeof row.date === 'object' ? row.date : {};
+        const rawLink = typeof post.link === 'string' ? post.link.trim() : '';
+        const link = /^https?:\/\//i.test(rawLink) ? rawLink : '';
+        const postType = String(post.post_type == null ? '' : post.post_type).trim().toLowerCase();
+        const rawPid = String(row.post_id == null ? '' : row.post_id).trim();
+
+        if (postType === 'circle') {
+          // 圈子帖 id 只信 link（"认同/不认同评论"的 post_id 是评论 id，与帖子 id 不同源）；
+          // 仅当 link 里没有 circle/<id>.html 时才用数字 post_id 兜底。
+          const circleMatch = /\/circle\/(\d+)\.html(?:[?#]|$)/i.exec(link);
+          const circleId = (circleMatch && circleMatch[1]) ||
+            (/^\d+$/.test(rawPid) && rawPid !== '0' ? rawPid : '');
+          if (!circleId) {
+            TG.toast('这条动态暂时无法打开', 'warn');
+            return;
+          }
+          // circle 层 z-index 高于 message：不 pop，关闭详情后自然回到消息列表。
+          try {
+            if (TG.circle && typeof TG.circle.openTopic === 'function') {
+              TG.circle.openTopic(circleId);
+            } else {
+              TG.toast('打开圈子动态失败，请稍后重试', 'warn');
+            }
+          } catch (err) {
+            TG.toast('打开圈子动态失败，请稍后重试', 'warn');
+          }
+          return;
+        }
+
+        // 签到奖励 / 被关注 / 举报处理等：无 link、无 post_type，明确提示不跳转。
+        if (!link && !postType) {
+          TG.toast('这条通知无需跳转');
+          return;
+        }
+
+        // 文章（post）及非 circle 链接：沿用原 registerEphemeral → reader.open 路径。
         const id = resolveArticleId(row);
         if (id) {
           try {
@@ -739,8 +774,6 @@
           }
           return;
         }
-        const link = typeof post.link === 'string' && /^https?:\/\//i.test(post.link.trim())
-          ? post.link.trim() : '';
         if (link) {
           try {
             window.open(link, '_blank', 'noopener');
@@ -748,7 +781,7 @@
             /* 老 WebView 可能拒绝 window.open：保留 <a> 的默认行为 */
           }
         } else {
-          TG.toast('暂时无法打开该帖子', 'warn');
+          TG.toast('这条通知无需跳转');
         }
       });
     }
