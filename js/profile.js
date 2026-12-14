@@ -914,7 +914,7 @@
       let badge = '';
       if (cell.name === 'message') {
         const n = U.num(TG.state.get('messageUnread')) || 0;
-        if (n > 0) badge = '<span class="tg-grid4__badge">' + (n > 99 ? '99+' : n) + '</span>';
+        if (n > 0) badge = '<span class="tg-grid4__badge" data-ref="msgBadge">' + (n > 99 ? '99+' : n) + '</span>';
       }
       return '<button class="tg-grid4__cell" type="button" data-action="feature" data-name="' + cell.name + '">' +
         icon(cell.icon) + badge + '<span>' + cell.label + '</span></button>';
@@ -967,8 +967,14 @@
         typeof TG.api.message.list === 'function') {
       TG.api.message.list().then(function (env) {
         if (!env || !env.ok || !env.data) return;
+        const rows = Array.isArray(env.data.rows) ? env.data.rows : [];
         const n = U.num(env.data.unread) || 0;
-        if (n !== (U.num(TG.state.get('messageUnread')) || 0)) TG.state.set({ messageUnread: n });
+        if (TG.msgread && typeof TG.msgread.adopt === 'function') {
+          // 已读态唯一入口：由 msgread 统一重算并写 messageUnread（幂等，不重复扣减）。
+          TG.msgread.adopt(rows, n);
+        } else if (n !== (U.num(TG.state.get('messageUnread')) || 0)) {
+          TG.state.set({ messageUnread: n });
+        }
       }).catch(function () {
         /* 离线 / 未登录静默降级：不打扰用户，角标保持上次的值 */
       });
@@ -985,6 +991,9 @@
     root.innerHTML = coverHostHTML() +
       accountHTML() +
       '<section class="tg-sec tg-sec--mission">' + missionHTML() + '</section>' +
+      '<section class="tg-sec">' +
+        ui.row.t('我已发布过的帖子', '', { action: 'my-posts', chevron: true }) +
+      '</section>' +
       '<section class="tg-sec">' + gridHTML() + '</section>' +
       '<section class="tg-sec">' + settingsHTML() + '</section>' +
       '<div class="tg-foot">内容来自 talkghost.com，仅供个人阅读。版权归原作者及原网站所有。</div>';
@@ -1003,6 +1012,30 @@
   /* ==========================================================================
    * 交互
    * ========================================================================== */
+
+  /**
+   * 消息角标即时刷新：只读 state.messageUnread，就地更新单个徽标节点，
+   * 不整页重绘（避免打断 cover 加载与转生码异步）。
+   * 0 → 移除节点；>99 → 显示 99+；正数 → 直接写文本。
+   */
+  TG.state.sub('messageUnread', function (value) {
+    if (!root) return;
+    const cell = root.querySelector('[data-name="message"]');
+    if (!cell) return;
+    let badge = cell.querySelector('[data-ref="msgBadge"]');
+    const n = U.num(value) || 0;
+    if (n <= 0) {
+      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+      return;
+    }
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'tg-grid4__badge';
+      badge.setAttribute('data-ref', 'msgBadge');
+      cell.appendChild(badge);
+    }
+    badge.textContent = n > 99 ? '99+' : String(n);
+  });
 
   ui.on('rebirth', function () {
     if (!TG.state.get('session').ok) return;
@@ -1060,6 +1093,15 @@
     // 私信 / 我的评论列表不在这次范围内，保持原「即将开放」文案不动。
     const labels = { comments: '我的评论', 'new-comments': '最新评论' };
     TG.toast((labels[name] || '该功能') + '即将开放');
+  });
+
+  /** 我的发布：入口行分发到 myPosts 覆盖层（模块缺失时给固定提示，不崩）。 */
+  ui.on('my-posts', function () {
+    if (TG.overlays && TG.overlays.myPosts && typeof TG.overlays.myPosts.open === 'function') {
+      TG.overlays.myPosts.open();
+    } else {
+      TG.toast('当前版本不支持我的发布', 'warn');
+    }
   });
 
   ui.on('sheet', function (el) {
@@ -1123,6 +1165,8 @@
       // 用户主动退出：走 session.forget 清本地痕迹并发 tg:session，
       // 刻意不广播 tg:auth-lost，避免误弹「登录已过期」。
       TG.session.forget();
+      // 清会话内已读集合（msgread 内部也会写 messageUnread=0，此处保留原 state 写入兜底）。
+      if (TG.msgread && typeof TG.msgread.clear === 'function') TG.msgread.clear();
       TG.state.set({ messageUnread: 0 });
       update();
       TG.toast('已退出登录');

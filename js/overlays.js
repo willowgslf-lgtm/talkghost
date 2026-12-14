@@ -256,6 +256,66 @@
    * ========================================================================== */
 
   let msgSeq = 0;
+  /** 当前消息批次（applyToRows 后的行，带 _readKey / _localRead）。 */
+  let msgRows = [];
+
+  /**
+   * 从消息行解析可交给 TG.reader.open 的数字文章 id（设计 §5 Q2，顺序固定）：
+   *   1. post.link 必须是 http(s)；
+   *   2. 依次尝试 /<digits>.html → ?p/id/post_id=<digits> → /archives/<digits>；
+   *   3. 未命中时仅当 post_id 是 ≥3 位纯数字才作为兜底 id；
+   *   4. 全失败返回 ''，由调用方走系统浏览器兜底或 toast。
+   * @param {Object} row
+   * @returns {string} 数字 id 字符串或空串
+   */
+  function resolveArticleId(row) {
+    const m = row && typeof row === 'object' ? row : {};
+    const post = m.post && typeof m.post === 'object' ? m.post : {};
+    const link = typeof post.link === 'string' ? post.link.trim() : '';
+    if (/^https?:\/\//i.test(link)) {
+      const patterns = [
+        /\/(\d+)\.html(?:[?#]|$)/,
+        /[?&](?:p|id|post_id)=(\d+)/,
+        /\/archives\/(\d+)/
+      ];
+      for (let i = 0; i < patterns.length; i += 1) {
+        const match = patterns[i].exec(link);
+        if (match && match[1]) return match[1];
+      }
+    }
+    const pid = String(m.post_id == null ? '' : m.post_id);
+    return /^\d{3,}$/.test(pid) ? pid : '';
+  }
+
+  /**
+   * 按 remaining() 刷新「一键已读」按钮可用态（Q4：无未读时置灰禁用，按钮常驻）。
+   * @param {HTMLElement} btn
+   */
+  function syncMsgReadAllBtn(btn) {
+    if (!btn) return;
+    const left = (TG.msgread && typeof TG.msgread.remaining === 'function')
+      ? TG.msgread.remaining() : 0;
+    const off = !(left > 0);
+    btn.disabled = off;
+    btn.setAttribute('aria-disabled', off ? 'true' : 'false');
+    btn.classList.toggle('is-disabled', off);
+  }
+
+  /** 无有效 rows（加载失败 / 未登录 / 模块缺失）时强制置灰「一键已读」。 */
+  function disableMsgReadAllBtn(btn) {
+    if (!btn) return;
+    btn.disabled = true;
+    btn.setAttribute('aria-disabled', 'true');
+    btn.classList.add('is-disabled');
+  }
+
+  /** 移除某条卡片上的单条红点（class + dot 节点）。 */
+  function clearMsgItemDot(node) {
+    if (!node || !node.classList) return;
+    node.classList.remove('is-unread');
+    const dot = node.querySelector('.tg-msg__dot');
+    if (dot && dot.parentNode) dot.parentNode.removeChild(dot);
+  }
 
   /**
    * 站点消息正文模板渲染。
@@ -285,7 +345,7 @@
   }
 
   /** 单条通知卡片。链接只认站点 post.link，绝不自己拼 URL。 */
-  function msgItemHTML(item) {
+  function msgItemHTML(item, index) {
     const m = item && typeof item === 'object' ? item : {};
     const fromList = Array.isArray(m.from) ? m.from : [];
     const from = fromList.length && fromList[0] ? fromList[0] : {};
@@ -295,14 +355,20 @@
     const link = /^https?:\/\//i.test(rawLink) ? rawLink : '';
     const date = m.date && typeof m.date === 'object' ? m.date : {};
     const when = [date.day, date.time].filter(Boolean).map(String).join(' ');
-    const unread = String(m.read) === '0' ? ' is-unread' : '';
+    // 稳定键由 msgread 统一生成；本地已读时不输出红点（单条 / 一键 / 重开共用同一口径）。
+    const key = (TG.msgread && typeof TG.msgread.keyOf === 'function')
+      ? TG.msgread.keyOf(m, index) : '';
+    const localRead = m._localRead === true || (!!key && TG.msgread && TG.msgread.isRead(key));
+    const unread = (String(m.read) === '0' && !localRead) ? ' is-unread' : '';
+    const keyAttr = ' data-msg-key="' + esc(key) + '"';
     // 站点 from[0] 同时给 avatar 与 avatar_webp，webp 优先（与项目其它头像口径一致）。
     const avatarUrl = from.avatar_webp || from.avatar || '';
     const avatarHTML = avatarUrl
       ? '<img class="tg-msg__ava" src="' + esc(avatarUrl) + '" alt="" loading="lazy">'
       : '<span class="tg-msg__ava tg-msg__ava--ph">' + esc(String(from.name || '站').slice(0, 1)) + '</span>';
-    return '<' + (link ? 'a class="tg-msg__item' + unread + '" data-msg-link="' + esc(link) + '" href="' + esc(link) + '" target="_blank" rel="noopener noreferrer"'
-      : 'div class="tg-msg__item' + unread + '"') + '>' +
+    return '<' + (link
+      ? 'a class="tg-msg__item' + unread + '"' + keyAttr + ' data-msg-link="' + esc(link) + '" href="' + esc(link) + '" target="_blank" rel="noopener noreferrer"'
+      : 'div class="tg-msg__item' + unread + '"' + keyAttr) + '>' +
       avatarHTML +
       '<span class="tg-msg__main">' +
         '<span class="tg-msg__head">' +
@@ -318,7 +384,7 @@
 
   /**
    * 打开消息通知层。数据走 TG.api.message.list() → /api/call(getUserMessage)。
-   * 站点没有「标记已读」端点，故只在本地把未读角标清零，不向站点写任何状态。
+   * 站点没有「标记已读」端点，已读态全部由 TG.msgread 在本会话内维护，不发任何写请求。
    */
   function openMessage() {
     const el = ui.layer('message');
@@ -328,32 +394,77 @@
       '<div class="tg-msg__bar">' +
         '<button class="tg-iconbtn" type="button" aria-label="返回" data-action="close" data-layer="message">' + icon('i-back') + '</button>' +
         '<span class="tg-msg__title">消息通知</span>' +
+        '<button class="tg-msg__readall is-disabled" type="button" data-action="msg-read-all" disabled aria-disabled="true">一键已读</button>' +
       '</div>' +
       '<div class="tg-msg__body" data-ref="msgBody">' + ui.skeleton('topic') + '</div>' +
       '</div>';
     const body = el.querySelector('[data-ref="msgBody"]');
+    const readAllBtn = el.querySelector('[data-action="msg-read-all"]');
+    msgRows = [];
     ui.stack.push('message');
 
-    // 点击条目：只走站点自带的 post.link，交给系统浏览器，不离开本地代理页面栈。
+    // 点击条目：点击即已读（Q5）→ 解析数字 id → App 内 reader.open；
+    // 解析不到 id 但有合法 link → 系统浏览器兜底；都没有 → toast。
     if (body) {
       body.addEventListener('click', function (ev) {
         let node = ev.target;
-        while (node && node !== body && !(node.getAttribute && node.getAttribute('data-msg-link'))) {
+        while (node && node !== body && !(node.getAttribute && node.getAttribute('data-msg-key'))) {
           node = node.parentNode;
         }
-        const link = node && node.getAttribute ? node.getAttribute('data-msg-link') : '';
-        if (!link) return;
+        const key = node && node.getAttribute ? node.getAttribute('data-msg-key') : '';
+        if (!key) return;
         ev.preventDefault();
-        try {
-          window.open(link, '_blank', 'noopener');
-        } catch (err) {
-          /* 老 WebView 可能拒绝 window.open：保留 <a> 的默认行为 */
+        // Q5：无论最终是 reader、系统浏览器还是 toast 失败，点击都算已读。
+        if (TG.msgread && typeof TG.msgread.markRead === 'function') TG.msgread.markRead(key);
+        clearMsgItemDot(node);
+        syncMsgReadAllBtn(readAllBtn);
+
+        let row = null;
+        for (let i = 0; i < msgRows.length; i += 1) {
+          if (TG.msgread.keyOf(msgRows[i], i) === key) { row = msgRows[i]; break; }
+        }
+        if (!row) {
+          TG.toast('暂时无法打开该帖子', 'warn');
+          return;
+        }
+        const post = row.post && typeof row.post === 'object' ? row.post : {};
+        const d = row.date && typeof row.date === 'object' ? row.date : {};
+        const id = resolveArticleId(row);
+        if (id) {
+          try {
+            if (TG.data && typeof TG.data.byId === 'function' && !TG.data.byId(id) &&
+                typeof TG.data.registerEphemeral === 'function') {
+              TG.data.registerEphemeral({
+                id: id,
+                title: String(post.title || row.type_text || '帖子'),
+                url: String(post.link || ''),
+                date: [d.day, d.time].filter(Boolean).map(String).join(' ')
+              });
+            }
+            if (TG.reader && typeof TG.reader.open === 'function') TG.reader.open(id);
+            else TG.toast('打开帖子失败，请稍后重试', 'warn');
+          } catch (err) {
+            TG.toast('打开帖子失败，请稍后重试', 'warn');
+          }
+          return;
+        }
+        const link = typeof post.link === 'string' && /^https?:\/\//i.test(post.link.trim())
+          ? post.link.trim() : '';
+        if (link) {
+          try {
+            window.open(link, '_blank', 'noopener');
+          } catch (err) {
+            /* 老 WebView 可能拒绝 window.open：保留 <a> 的默认行为 */
+          }
+        } else {
+          TG.toast('暂时无法打开该帖子', 'warn');
         }
       });
     }
 
     if (!TG.api || !TG.api.message || typeof TG.api.message.list !== 'function') {
       if (body) body.innerHTML = ui.empty({ icon: 'i-chat', title: '当前版本不支持消息通知', desc: '请升级到最新版' });
+      disableMsgReadAllBtn(readAllBtn);
       return;
     }
     TG.api.message.list().then(function (env) {
@@ -365,18 +476,26 @@
           title: /登录|请先/.test(msg) ? '登录后查看消息' : '消息暂时加载不出来',
           desc: msg
         });
+        disableMsgReadAllBtn(readAllBtn);
         return;
       }
       const data = env.data || {};
       const rows = Array.isArray(data.rows) ? data.rows : [];
-      body.innerHTML = rows.length
-        ? rows.map(msgItemHTML).join('')
+      // 先 adopt 重算角标，再 applyToRows 生成带本地已读态的展示行。
+      if (TG.msgread && typeof TG.msgread.adopt === 'function') {
+        TG.msgread.adopt(rows, data.unread);
+        msgRows = TG.msgread.applyToRows(rows);
+      } else {
+        msgRows = rows;
+      }
+      body.innerHTML = msgRows.length
+        ? msgRows.map(msgItemHTML).join('')
         : ui.empty({ icon: 'i-chat', title: '暂无消息', desc: '有新通知时会显示在这里' });
-      // 站点无标记已读端点：这里只清本地角标，绝不伪造已读请求。
-      TG.state.set({ messageUnread: 0 });
+      syncMsgReadAllBtn(readAllBtn);
     }).catch(function () {
       if (seq !== msgSeq || !body) return;
       body.innerHTML = ui.empty({ icon: 'i-chat', title: '消息暂时加载不出来', desc: '请稍后再试' });
+      disableMsgReadAllBtn(readAllBtn);
     });
   }
 
@@ -942,11 +1061,216 @@
   };
 
   /* ==========================================================================
+   * 我的发布（层 myposts）
+   * ========================================================================== */
+
+  let myPostsSeq = 0;
+
+  /**
+   * 从 session.user 解析 /api/author/<key> 的 key：
+   * user_code > user_nicename > nicename > slug > code > id；优先非数字 slug，
+   * 避免 B2 数字 id 与 WP 作者 id 混淆。
+   * @param {Object} user
+   * @returns {string}
+   */
+  function myPostsUserKey(user) {
+    const u = user && typeof user === 'object' ? user : {};
+    const keys = ['user_code', 'user_nicename', 'nicename', 'slug', 'code', 'id'];
+    let numeric = '';
+    for (let i = 0; i < keys.length; i += 1) {
+      const value = String(u[keys[i]] == null ? '' : u[keys[i]]).trim();
+      if (!value) continue;
+      if (!/^\d+$/.test(value)) return value;
+      if (!numeric) numeric = value;
+    }
+    return numeric;
+  }
+
+  /** 本机发帖留痕（模块缺失时返回空数组，不打扰用户）。 */
+  function localMyPosts() {
+    return (TG.data && typeof TG.data.myPostsLocal === 'function') ? TG.data.myPostsLocal() : [];
+  }
+
+  /**
+   * 列表行：复用 ui.row.c 视觉，但 action 指向 open-my-post，
+   * 并带上渲染 stub 所需的 data-id / data-title / data-url / data-date。
+   * @param {Object} item
+   * @returns {string}
+   */
+  function myPostRowHTML(item) {
+    const article = item && typeof item === 'object' ? item : {};
+    const meta = [ui.catName(article), String(article.date || '')].filter(Boolean).map(String).join(' · ');
+    return '<button class="tg-row tg-row--c tg-myposts__row" type="button" data-action="open-my-post"' +
+      ' data-id="' + esc(article.id || '') + '"' +
+      ' data-title="' + esc(article.title || '帖子') + '"' +
+      ' data-url="' + esc(article.url || '') + '"' +
+      ' data-date="' + esc(article.date || '') + '">' +
+      '<span class="tg-row__main">' +
+        '<span class="tg-row__title">' + esc(article.title || '未命名帖子') + '</span>' +
+        (meta ? '<span class="tg-row__meta">' + esc(meta) + '</span>' : '') +
+      '</span>' +
+      ui.cover(article, 'tg-cover--c') +
+      '</button>';
+  }
+
+  /**
+   * 四态渲染：loading / guest / empty / error / list（本地兜底带诚实标注）。
+   * @param {HTMLElement} body
+   * @param {string} state
+   * @param {{rows?:Array, local?:boolean, message?:string}} [payload]
+   */
+  function renderMyPostsState(body, state, payload) {
+    if (!body) return;
+    const p = payload || {};
+    if (state === 'loading') {
+      body.innerHTML = ui.skeleton('topic');
+      return;
+    }
+    if (state === 'guest') {
+      body.innerHTML = ui.empty({
+        icon: 'i-login',
+        title: '登录后查看我的发布',
+        desc: '登录后即可在这里回看自己发布过的帖子',
+        action: { label: '登录', action: 'login' }
+      });
+      return;
+    }
+    if (state === 'error') {
+      body.innerHTML = '<div class="tg-myposts__state">' +
+        '<span class="tg-myposts__icon">' + icon('i-refresh') + '</span>' +
+        '<div class="tg-myposts__title">我的发布加载失败，请重试</div>' +
+        (p.message ? '<div class="tg-myposts__desc">' + esc(p.message) + '</div>' : '') +
+        '<button class="tg-btn tg-btn--primary" type="button" data-action="my-posts-retry">重试</button>' +
+        '</div>';
+      return;
+    }
+    if (state === 'empty') {
+      body.innerHTML = ui.empty({
+        icon: 'i-text',
+        title: '你还没有发布过帖子',
+        desc: '发布的第一篇故事会出现在这里'
+      });
+      return;
+    }
+    const rows = Array.isArray(p.rows) ? p.rows : [];
+    if (!rows.length) {
+      renderMyPostsState(body, 'empty');
+      return;
+    }
+    body.innerHTML = (p.local ? '<div class="tg-myposts__notice">本机记录，仅含本 App 发布</div>' : '') +
+      '<div class="tg-list tg-myposts__list">' + rows.map(myPostRowHTML).join('') + '</div>';
+  }
+
+  /**
+   * 打开「我的发布」列表层。
+   * 首选 TG.api.myPosts.list(key)（GET /api/author/<key>）；
+   * 404 / 空 posts / 请求失败时降级为 TG.data.myPostsLocal() 并诚实标注为「本机记录」。
+   */
+  function openMyPosts() {
+    const el = ui.layer('myposts');
+    if (!el) return;
+    const seq = ++myPostsSeq;
+    el.innerHTML = '<div class="tg-bar">' +
+      '<button class="tg-iconbtn" type="button" aria-label="返回" data-action="close" data-layer="myposts">' + icon('i-back') + '</button>' +
+      '<div class="tg-bar__title">我已发布过的帖子</div>' +
+      '<span class="tg-iconbtn is-placeholder" aria-hidden="true"></span>' +
+      '</div>' +
+      '<div class="tg-layer__body tg-myposts" data-ref="mypostsBody"></div>';
+    const body = el.querySelector('[data-ref="mypostsBody"]');
+    ui.stack.push('myposts');
+
+    const session = TG.state.get('session') || {};
+    if (!session.ok || !session.user) {
+      renderMyPostsState(body, 'guest');
+      return;
+    }
+    renderMyPostsState(body, 'loading');
+    const key = myPostsUserKey(session.user);
+    /** 网络拿不到有效数据：有本机留痕就展示并标注，否则给失败态。 */
+    const fallback = function (message) {
+      if (seq !== myPostsSeq) return;
+      const local = localMyPosts();
+      if (local.length) renderMyPostsState(body, 'list', { rows: local, local: true });
+      else renderMyPostsState(body, 'error', { message: message || '' });
+    };
+    if (!key || !TG.api || !TG.api.myPosts || typeof TG.api.myPosts.list !== 'function') {
+      fallback('');
+      return;
+    }
+    TG.api.myPosts.list(key).then(function (env) {
+      if (seq !== myPostsSeq) return;
+      if (env && env.status === 401) {
+        // 未登录 401 只在列表内显示未登录态，不广播 tg:auth-lost。
+        renderMyPostsState(body, 'guest');
+        return;
+      }
+      if (env && env.ok && env.data && Array.isArray(env.data.rows) && env.data.rows.length) {
+        renderMyPostsState(body, 'list', { rows: env.data.rows });
+        return;
+      }
+      if (env && env.ok) {
+        // 站点确认没有帖子：有本机留痕则展示（标注），否则空态。
+        const local = localMyPosts();
+        if (local.length) renderMyPostsState(body, 'list', { rows: local, local: true });
+        else renderMyPostsState(body, 'empty');
+        return;
+      }
+      fallback((env && env.message) || '');
+    }).catch(function () {
+      fallback('');
+    });
+  }
+
+  ui.on('my-posts-retry', function () {
+    openMyPosts();
+  });
+
+  ui.on('open-my-post', function (el) {
+    const id = String(el.getAttribute('data-id') || '').trim();
+    if (!/^\d+$/.test(id)) {
+      TG.toast('打开帖子失败，请稍后重试', 'warn');
+      return;
+    }
+    // 本地索引未命中先注册 stub，reader.open 才会走到 hydrateBody 拉真实正文。
+    if (TG.data && typeof TG.data.byId === 'function' && !TG.data.byId(id) &&
+        typeof TG.data.registerEphemeral === 'function') {
+      TG.data.registerEphemeral({
+        id: id,
+        title: el.getAttribute('data-title') || '帖子',
+        url: el.getAttribute('data-url') || '',
+        date: el.getAttribute('data-date') || ''
+      });
+    }
+    // 层级与 search 相同：不先 pop 会被 myposts 盖住 reader（设计 D5）。
+    if (ui.stack.top() && ui.stack.top().name === 'myposts') ui.stack.pop();
+    try {
+      if (TG.reader && typeof TG.reader.open === 'function') TG.reader.open(id);
+      else TG.toast('打开帖子失败，请稍后重试', 'warn');
+    } catch (err) {
+      TG.toast('打开帖子失败，请稍后重试', 'warn');
+    }
+  });
+
+  /* ==========================================================================
    * 交互注册
    * ========================================================================== */
 
   ui.on('open-search', function () {
     openSearch();
+  });
+
+  /** 一键已读：纯本地操作，不发任何站点请求（站点无标记已读端点）。 */
+  ui.on('msg-read-all', function (el) {
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return;
+    if (!TG.msgread || typeof TG.msgread.markAllRead !== 'function') return;
+    TG.msgread.markAllRead(); // 内部写 messageUnread=0，宫格角标由 profile.js 的 sub 即时刷新
+    const layerEl = ui.layer('message');
+    if (layerEl) {
+      const items = layerEl.querySelectorAll('.tg-msg__item.is-unread');
+      for (let i = 0; i < items.length; i += 1) clearMsgItemDot(items[i]);
+    }
+    syncMsgReadAllBtn(el);
+    TG.toast('已全部标记为已读');
   });
 
   ui.on('open-author', function (el) {
@@ -1070,6 +1394,7 @@
       registerPreset: registerAuthorPreset
     },
     message: { open: openMessage },
+    myPosts: { open: openMyPosts },
     auth: {
       open: openAuth,
       /** QQ 登录成功后消费 openAuth({replay}) 的待重放动作（与密码登录收尾一致）。 */

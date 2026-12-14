@@ -520,7 +520,7 @@
    * 6. 覆盖层压栈（History API）
    * ========================================================================== */
 
-  const LAYER_NAMES = ['reader', 'comments', 'author', 'player', 'search', 'sheet', 'auth', 'circle', 'message'];
+  const LAYER_NAMES = ['reader', 'comments', 'author', 'player', 'search', 'sheet', 'auth', 'circle', 'message', 'myposts'];
   let seq = 0;
   let pendingCloses = 0;
   let lockedScroll = 0;

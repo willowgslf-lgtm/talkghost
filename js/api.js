@@ -298,6 +298,51 @@
         });
       }
     },
+    /**
+     * 我的发布：复用既有 GET /api/author/<key>（server.py 已实现，返回 posts，
+     * 来源 wp/v2/posts?author=<wp_id>），不新增代理路由、不改 server.py。
+     * 归一为 {rows}，只保留纯数字 id（与 reader.open / /api/article/<id> 同构）。
+     * 401（未登录 / 壳不支持）只在列表内展示未登录态，不广播 tg:auth-lost。
+     * @param {string} userKey session.user 的 slug（优先非数字）或 id
+     * @returns {Promise<Object>} Envelope.data = {rows: Array}
+     */
+    myPosts: {
+      list: function (userKey) {
+        const key = String(userKey == null ? '' : userKey).trim();
+        if (!key) return Promise.resolve(envelope(false, 400, null, '缺少用户标识', 'param'));
+        return api.get('/api/author/' + encodeURIComponent(key), {
+          timeout: 20000,
+          noAuthBroadcast: true
+        }).then(function (env) {
+          if (!env || !env.ok) return env || envelope(false, 0, null, '我的发布加载失败', 'network');
+          const body = env.data || {};
+          // /api/author 在 HTTP 200 下也可能用 ok:false 表达业务失败，不能当成功。
+          if (body.ok === false) {
+            return envelope(false, env.status || 502, null,
+              pickMessage(body) || '我的发布加载失败', classify(envelope(false, env.status || 502, body, '')));
+          }
+          const raw = Array.isArray(body.posts) ? body.posts : [];
+          const rows = [];
+          raw.forEach(function (post) {
+            if (!post || typeof post !== 'object') return;
+            const id = String(post.id == null ? '' : post.id);
+            if (!/^\d+$/.test(id)) return;
+            rows.push({
+              id: id,
+              title: String(post.title || ''),
+              url: String(post.url || post.link || ''),
+              date: String(post.date || post.date_gmt || ''),
+              excerpt: String(post.excerpt || ''),
+              image: String(post.image || ''),
+              categories: Array.isArray(post.categories) ? post.categories : [],
+              author: String(post.author || ''),
+              author_id: String(post.author_id || '')
+            });
+          });
+          return envelope(true, env.status || 200, { rows: rows }, '');
+        });
+      }
+    },
     /** 会话探活：proxy 存活即 ok，是否登录看 data.ok；带上 30 天有效期的 expiresAt。 */
     status: function () {
       return request('/api/status', { timeout: 6000 }).then(function (raw) {

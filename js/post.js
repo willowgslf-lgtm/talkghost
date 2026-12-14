@@ -235,17 +235,57 @@
    ========================================================================== */
 
   /**
+   * 从发帖成功信封里宽容提取新帖 {id,title,url,date}。
+   * 返回体的新帖 id 字段名未在代码中确证：先试 id / post_id / ID / data.id，
+   * 再退回从 url / link 的 /<digits>.html 正则提取；全失败返回 null（宁缺勿造）。
+   * @param {Object} env Envelope
+   * @param {Object} payload 本次提交参数
+   * @returns {Object|null}
+   */
+  function extractPosted(env, payload) {
+    const data = (env && env.data) || {};
+    const root = (data.data && typeof data.data === 'object') ? data.data : data;
+    const candidates = [root.id, root.post_id, root.ID, root.postId, data.id, data.post_id, data.ID];
+    let id = '';
+    for (let i = 0; i < candidates.length; i += 1) {
+      const value = String(candidates[i] == null ? '' : candidates[i]).trim();
+      if (/^\d+$/.test(value)) { id = value; break; }
+    }
+    const link = String(root.url || root.link || data.url || data.link || '');
+    if (!id) {
+      const match = /\/(\d+)\.html(?:[?#]|$)/.exec(link);
+      if (match) id = match[1];
+    }
+    if (!id) return null;
+    return {
+      id: id,
+      title: String(root.title || data.title || (payload && payload.title) || ''),
+      url: link,
+      date: String(root.date || root.date_gmt || data.date || '')
+    };
+  }
+
+  /** 发帖成功后本地留痕（Q1 兜底数据源）；提取失败不写、不影响发帖成功提示。 */
+  function notePosted(env, payload) {
+    if (!env || !env.ok) return;
+    if (!TG.data || typeof TG.data.recordMyPost !== 'function') return;
+    const post = extractPosted(env, payload);
+    if (post) TG.data.recordMyPost(post);
+  }
+
+  /**
    * 联网提交帖子。
    * A 步：/api/call → b2/v1/createPost（站点业务接口）；
    * W 步：A 步失败时兜底 /api/wp → wp/v2/posts（WP REST，需服务端放行）。
+   * 任一步成功都会尝试本地留痕（TG.data.recordMyPost）。
    * @param {Object} payload { title, content, status, date? }
    * @returns {Promise<Object>} Envelope
    */
   function submitRemote(payload) {
     return TG.api.call('createPost', payload).then(function (env) {
-      if (env && env.ok) return env;
+      if (env && env.ok) { notePosted(env, payload); return env; }
       return TG.api.wp({ path: 'wp/v2/posts', method: 'POST', body: payload }).then(function (env2) {
-        if (env2 && env2.ok) return env2;
+        if (env2 && env2.ok) { notePosted(env2, payload); return env2; }
         return env2 || { ok: false, status: 0, message: '发帖失败，请稍后重试', reason: 'network' };
       });
     });

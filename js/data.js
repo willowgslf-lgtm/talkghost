@@ -16,6 +16,12 @@
   /** 合并后的活列表缓存（按日期倒序）。 */
   let cache = null;
 
+  /**
+   * 会话内临时文章 stub（消息跳帖 / 我的发布跳阅读页用）。
+   * 只写内存：不写 localStorage，也不进 all() 派生的发现/书库/搜索列表。
+   */
+  const ephemeral = new Map();
+
   /** 任何数据写入后调用，纠正缓存。 */
   function invalidate() {
     cache = null;
@@ -68,7 +74,54 @@
     for (let i = 0; i < list.length; i += 1) {
       if (String(list[i].id) === key) return list[i];
     }
+    // 本地索引未命中：查会话内临时注册的 stub，供 reader.open(id) 通过校验。
+    if (ephemeral.has(key)) return ephemeral.get(key);
     return null;
+  }
+
+  /**
+   * 注册一个临时文章 stub，让 reader.open(id) 的本地索引校验通过。
+   * reader 随后会走 hydrateBody() → /api/article/<id> 拉真实正文；本函数不写盘。
+   * @param {{id:string, title?:string, url?:string, date?:string, excerpt?:string, categories?:Array}} article
+   */
+  function registerEphemeral(article) {
+    if (!article || typeof article !== 'object') return;
+    const id = String(article.id == null ? '' : article.id).trim();
+    if (!id) return;
+    ephemeral.set(id, {
+      id: id,
+      title: String(article.title || '帖子'),
+      url: String(article.url || ''),
+      date: String(article.date || ''),
+      excerpt: String(article.excerpt || ''),
+      categories: Array.isArray(article.categories) ? article.categories.slice() : []
+    });
+  }
+
+  /** @returns {Array<Object>} 本机发帖留痕（仅含本 App 发布的帖子）。 */
+  function myPostsLocal() {
+    const list = store.get('my_posts', []);
+    return Array.isArray(list) ? list : [];
+  }
+
+  /**
+   * 发帖成功后本地留痕：去重、unshift、上限 50 条。
+   * @param {{id:string, title?:string, url?:string, date?:string}} post
+   */
+  function recordMyPost(post) {
+    if (!post || typeof post !== 'object') return;
+    const id = String(post.id == null ? '' : post.id).trim();
+    if (!id) return;
+    const list = myPostsLocal().filter(function (item) {
+      return String((item && item.id) || '') !== id;
+    });
+    list.unshift({
+      id: id,
+      title: String(post.title || ''),
+      url: String(post.url || ''),
+      date: String(post.date || '')
+    });
+    store.set('my_posts', list.slice(0, 50));
   }
 
   /**
@@ -325,6 +378,9 @@
   TG.data = {
     all: all,
     byId: byId,
+    registerEphemeral: registerEphemeral,
+    myPostsLocal: myPostsLocal,
+    recordMyPost: recordMyPost,
     categories: categories,
     months: months,
     search: search,
