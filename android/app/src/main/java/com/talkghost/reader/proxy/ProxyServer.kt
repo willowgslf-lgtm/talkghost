@@ -93,9 +93,9 @@ class ProxyServer(
             appVersionName = appVersion.first,
             appVersionCode = appVersion.second,
             context = context,
-            // 后台下载驱动权交给系统 DownloadManager；无 context（JVM 单测）时不注入，
+            // 后台下载驱动权交给自研前台 Service + 分块线程池；无 context（JVM 单测）时不注入，
             // 两条新路由返回 unsupported 让前端回退旧流式下载。
-            bgDownloader = context?.let { AndroidBgDownloader(it.applicationContext) },
+            bgDownloader = context?.let { ChunkedBgDownloader(it.applicationContext) },
         )
     }
 

@@ -311,6 +311,45 @@ async function main() {
     });
   }
 
+  // 9. 分块实现可选诊断字段 threads/mode 被前端忽略，终态照常停表
+  {
+    const h = harness();
+    h.openPanel();
+    h.state.bgStart.data.threads = 4;
+    h.state.bgStart.data.mode = 'chunked';
+    h.state.bgStatus.data.threads = 4;
+    h.state.bgStatus.data.mode = 'chunked';
+    await h.TG.update.check(false);
+    await Promise.resolve();
+    check('可选 threads/mode 诊断字段不改变既有契约', function () {
+      assert.strictEqual(h.TG.update.state(), 'downloading');
+      assert(h.barText.textContent.indexOf('42%') >= 0, '诊断字段不得干扰进度显示');
+      assert(h.calls.indexOf('/api/app/save-apk') < 0);
+    });
+    h.state.bgStatus = { ok: true, status: 200, data: {
+      ok: true, state: 'success', progress: 100, bytes: 1000, total: 1000,
+      verified: true, threads: 1, mode: 'single',
+    } };
+    await h.TG.update.refresh();
+    check('诊断字段下终态仍停表且进入可安装', function () {
+      assert.strictEqual(h.TG.update.state(), 'downloaded');
+      assert.strictEqual(h.intervals.size, 0);
+    });
+  }
+
+  // 10. enqueue 抛异常（Router 502 / {ok:false}）→ 前端走 L3 旧 save-apk 流式
+  {
+    const h = harness();
+    h.state.bgStart = { ok: false, status: 502, data: { ok: false, message: '后台下载启动失败：Service 启动失败' } };
+    await h.TG.update.check(false);
+    await flush();
+    check('502 / !ok 回退旧流式（L3 兜底）', function () {
+      assert(h.calls.indexOf('/api/app/download-bg') >= 0);
+      assert(h.calls.indexOf('/api/app/save-apk') >= 0, 'Router 502 必须回退 save-apk');
+      assert.strictEqual(h.TG.update.state(), 'downloaded');
+    });
+  }
+
   console.log('\nIS_PASS: ' + (process.exitCode ? 'NO' : 'YES') +
     '（' + results.filter(function (r) { return r.indexOf('PASS') === 0; }).length + '/' + results.length + '）');
 }

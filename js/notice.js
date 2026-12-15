@@ -191,10 +191,12 @@
   /** 渲染站点公告隐藏屏。 */
   function renderNotices(root) {
     if (!TG.addon || !TG.addon.on() || !root) return;
-    root.innerHTML = '<div class="tg-notice"><div class="tg-notice__hint">正在加载站点公告…</div></div>';
+    // 2026-12-15 排版修复：容器改用 tg-noticelist，避开 ui.js 降级细条 .tg-notice
+    // （后者是 flex 横排定高细条，会把多条公告挤成多列）。子元素 __item/__title/__desc 无冲突保留。
+    root.innerHTML = '<div class="tg-noticelist"><div class="tg-notice__hint">正在加载站点公告…</div></div>';
     announcements().then(function (res) {
       if (!TG.addon.on() || !root) return;
-      root.innerHTML = '<div class="tg-notice">' + noticesHTML(res) + '</div>';
+      root.innerHTML = '<div class="tg-noticelist">' + noticesHTML(res) + '</div>';
     });
   }
 

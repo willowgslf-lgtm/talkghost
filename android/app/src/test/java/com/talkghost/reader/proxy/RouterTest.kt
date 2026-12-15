@@ -1556,4 +1556,73 @@ class RouterTest {
         val out = JSONObject(String(res.body, Charsets.UTF_8))
         assertFalse(out.getBoolean("ok"))
     }
+
+    // ---------- 分块适配器注入后的 Router 契约回归（T05） ----------
+
+    @Test
+    fun chunkedBgAdapterKeepsRouterContract() {
+        // 模拟 ChunkedBgDownloader 的九方法行为（Router 一行不改）
+        class FakeChunked : BgDownloader {
+            val target = File.createTempFile("tg-chunked-fake", ".apk").also { it.deleteOnExit() }
+            val rows = mutableMapOf<Long, BgStatus>()
+            var enqueued = 0
+            var activeId: Long? = null
+            var activeSource: String? = null
+
+            override fun targetFile(version: String): File = target
+            override fun findActive(sourceUrl: String): Long? =
+                if (activeSource == sourceUrl) 1000L else null
+            override fun enqueue(sourceUrl: String, version: String, title: String, desc: String): Long {
+                enqueued += 1
+                activeSource = sourceUrl
+                activeId = 1000L
+                rows[1000L] = BgStatus(BgStates.RUNNING, -1, 0L, 100L, name = "talkghost-3.4.3.apk")
+                return 1000L
+            }
+            override fun status(id: Long, version: String): BgStatus =
+                rows[id] ?: BgStatus(BgStates.MISSING)
+            override fun statusForVersion(version: String): BgStatus =
+                rows[1000L] ?: BgStatus(BgStates.MISSING)
+            override fun activeIdForVersion(version: String): Long? = activeId
+            override fun cancel(id: Long) { rows.remove(id); activeId = null }
+            override fun clearTarget(version: String) { target.delete() }
+            override fun remember(version: String, id: Long) { activeId = id }
+        }
+
+        val metaJson = """{"version":"3.4.3","versionCode":30403,"apkUrl":"https://example.com/talkghost-3.4.3.apk","size":100,"sha256":""}"""
+        val static = MapStatic(mapOf("update/version.json" to ("application/json" to metaJson)))
+        val fake = FakeChunked()
+        val r = Router(FakeRemote(), Sessions(), static, bgDownloader = fake)
+
+        val start = JSONObject(String(r.handle(req("GET", "/api/app/download-bg")).body, Charsets.UTF_8))
+        assertTrue(start.getBoolean("ok"))
+        assertFalse(start.getBoolean("cached"))
+        assertFalse(start.getBoolean("reused"))
+        assertEquals(1000L, start.getLong("downloadId"))
+        assertEquals(1, fake.enqueued)
+
+        // 三重去重 ②：activeIdForVersion 命中即复用，不重复 enqueue
+        val second = JSONObject(String(r.handle(req("GET", "/api/app/download-bg")).body, Charsets.UTF_8))
+        assertTrue(second.getBoolean("reused"))
+        assertEquals(1000L, second.getLong("downloadId"))
+        assertEquals(1, fake.enqueued)
+
+        // running 进度恒 [0,99]；total 未知为 -1
+        fake.rows[1000L] = BgStatus(BgStates.RUNNING, 180, 180L, 100L, name = "talkghost-3.4.3.apk")
+        val clamped = JSONObject(String(r.handle(req("GET", "/api/app/download-status", query = "id=1000")).body, Charsets.UTF_8))
+        assertEquals(99, clamped.getInt("progress"))
+        fake.rows[1000L] = BgStatus(BgStates.RUNNING, -1, 10L, -1L, name = "talkghost-3.4.3.apk")
+        val unknown = JSONObject(String(r.handle(req("GET", "/api/app/download-status", query = "id=1000")).body, Charsets.UTF_8))
+        assertEquals(-1, unknown.getInt("progress"))
+        assertEquals(-1L, unknown.getLong("total"))
+
+        // success 必须经 apkFileValid 才 verified；同一把尺子（size 容差 + sha）
+        fake.target.writeBytes(ByteArray(100) { 1 })
+        fake.rows[1000L] = BgStatus(
+            BgStates.SUCCESS, 100, 100L, 100L, name = "talkghost-3.4.3.apk",
+        )
+        val success = JSONObject(String(r.handle(req("GET", "/api/app/download-status", query = "id=1000")).body, Charsets.UTF_8))
+        assertEquals(100, success.getInt("progress"))
+        assertTrue(success.getBoolean("verified"))
+    }
 }

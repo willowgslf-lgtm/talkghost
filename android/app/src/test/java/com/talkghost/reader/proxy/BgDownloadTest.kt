@@ -242,4 +242,83 @@ class BgDownloadTest {
         assertFalse(demo.getBoolean("ok"))
         assertTrue(demo.getBoolean("unsupported"))
     }
+
+    // ---------- 分块实现的状态映射 / 重启记忆 / 异常降级（T05 扩展） ----------
+
+    @Test
+    fun chunkStatusMapperKeepsBgContract() {
+        val name = "talkghost-3.4.3.apk"
+        val running = ChunkJobState(
+            version = "3.4.3", sourceUrl = "https://gh-proxy.com/x.apk",
+            total = 1000L, jobId = 77L, status = ChunkStates.DOWNLOADING,
+            pieces = mapOf(0 to PieceState(0, 0L, 999L, bytesDone = 120L)),
+        )
+        val st = ChunkStatusMapper.map(running, name)
+        assertEquals(BgStates.RUNNING, st.state)
+        assertEquals(12, st.progress)
+        assertTrue(st.progress in 0..99)
+        assertEquals(120L, st.bytes)
+        assertEquals(1000L, st.total)
+        assertEquals(name, st.name)
+        assertFalse(st.verified) // verified 一律由 Router 用 apkFileValid 再算
+
+        val unknown = ChunkStatusMapper.map(running.copy(total = -1L), name)
+        assertEquals(-1, unknown.progress)
+        assertEquals(-1L, unknown.total)
+
+        val success = ChunkStatusMapper.map(running.copy(status = ChunkStates.SUCCESS), name)
+        assertEquals(BgStates.SUCCESS, success.state)
+        assertEquals(100, success.progress)
+
+        val failed = ChunkStatusMapper.map(
+            running.copy(status = ChunkStates.FAILED, reason = "HTTP 502"), name,
+        )
+        assertEquals(BgStates.FAILED, failed.state)
+        assertEquals("HTTP 502", failed.reason)
+    }
+
+    @Test
+    fun chunkStoreRestartKeepsActiveIdForVersion() {
+        // 两个 Store 实例共享 backing → 模拟 WebView 重建 / 进程重启后的记忆恢复。
+        class MemoryStore(private val backing: MutableMap<String, ChunkJobState>) : ChunkStateStore {
+            override fun load(version: String): ChunkJobState? = backing[version]
+            override fun save(state: ChunkJobState) { backing[state.version] = state }
+            override fun updatePiece(version: String, piece: PieceState) {
+                val job = backing[version] ?: return
+                backing[version] = job.copy(pieces = job.pieces + (piece.index to piece))
+            }
+            override fun clear(version: String) { backing.remove(version) }
+            override fun activeVersion(): String? =
+                backing.values.firstOrNull { it.isActive() }?.version
+        }
+
+        val backing = mutableMapOf<String, ChunkJobState>()
+        val before = MemoryStore(backing)
+        before.save(ChunkJobState(
+            version = "3.4.3", sourceUrl = "https://gh-proxy.com/x.apk",
+            jobId = 424242L, status = ChunkStates.DOWNLOADING,
+        ))
+        val after = MemoryStore(backing)
+        assertEquals("3.4.3", after.activeVersion())
+        assertEquals(424242L, after.load("3.4.3")?.jobId)
+        assertTrue(after.load("3.4.3")!!.isActive())
+
+        // 完成后 activeIdForVersion 语义必须回到 null（Router 不再误判 reused）
+        after.save(after.load("3.4.3")!!.copy(status = ChunkStates.SUCCESS))
+        assertEquals(null, after.activeVersion())
+    }
+
+    @Test
+    fun enqueueExceptionReturns502SoFrontendFallsBackToStream() {
+        val fake = FakeBgDownloader()
+        val throwing = object : BgDownloader by fake {
+            override fun enqueue(sourceUrl: String, version: String, title: String, desc: String): Long =
+                throw IllegalStateException("Service 启动失败")
+        }
+        val res = router(throwing).handle(req("/api/app/download-bg"))
+        assertEquals(502, res.status)
+        val out = getBody(res)
+        assertFalse(out.getBoolean("ok"))
+        assertTrue(out.getString("message").contains("启动失败"))
+    }
 }

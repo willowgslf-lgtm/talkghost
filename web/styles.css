@@ -4033,6 +4033,10 @@ body.splash-active .tg-main {
 
 /* ---- T02 积分明细 / 榜、公告 ---- */
 .tg-gold, .tg-notice { padding-bottom: var(--sp-4); }
+/* 2026-12-15 站点公告列表容器：独立类名，避免撞上前面降级细条 .tg-notice
+   （那个是 flex 横排定高条，会把多条公告挤成多列竖排）。这里强制块级纵向列表。 */
+.tg-noticelist { display: block; padding-bottom: var(--sp-4); }
+.tg-noticelist > .tg-notice__item { display: block; width: 100%; }
 .tg-gold__total {
   display: flex;
   justify-content: space-between;
