@@ -3967,3 +3967,272 @@ body.splash-active .tg-main {
   font-size: calc(10px * var(--ui-scale, 1));
   line-height: 1.6;
 }
+
+/* =============================================================================
+ * 拓展功能包（T00–T05）——只新增选择器，不改任何 3.3.9 基线选择器。
+ * 全部沿用现有 token；关闭态这些节点根本不渲染，对布局零影响。
+ * ========================================================================== */
+
+/* ---- T00 检查更新面板内的开关 ---- */
+.tg-addon {
+  margin-bottom: var(--sp-4);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.tg-addon__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 32px;
+  color: var(--text-1);
+  font-size: calc(14px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-addon__check {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  flex: none;
+}
+.tg-addon__label { font-weight: 600; }
+.tg-addon__desc {
+  margin-top: var(--sp-2);
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.6;
+}
+
+/* ---- T02 积分明细 / 榜、公告 ---- */
+.tg-gold, .tg-notice { padding-bottom: var(--sp-4); }
+.tg-gold__total {
+  display: flex;
+  justify-content: space-between;
+  padding: var(--sp-3) 0;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+}
+.tg-gold__total b { color: var(--text-1); font-size: calc(18px * var(--ui-scale, 1)); }
+.tg-gold__tabs, .tg-notice__tabs {
+  display: flex;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+.tg-gold__tab, .tg-notice__tab {
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-gold__tab.is-active, .tg-notice__tab.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.tg-gold__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 46px;
+  padding: var(--sp-2) 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-1);
+  font-size: calc(12px * var(--ui-scale, 1));
+}
+.tg-gold__row-main { flex: 1; min-width: 0; }
+.tg-gold__row-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tg-gold__row-sub { color: var(--text-3); font-size: calc(10px * var(--ui-scale, 1)); }
+.tg-gold__delta { color: var(--accent); font-variant-numeric: tabular-nums; }
+.tg-gold__rank { width: 28px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-gold__more, .tg-notice__more {
+  display: block;
+  width: 100%;
+  margin-top: var(--sp-3);
+  padding: var(--sp-2);
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-gold__hint, .tg-notice__hint {
+  padding: var(--sp-3) 0;
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+}
+.tg-notice__item {
+  display: block;
+  padding: var(--sp-3) 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-1);
+}
+.tg-notice__title { font-size: calc(14px * var(--ui-scale, 1)); }
+.tg-notice__desc {
+  margin-top: 4px;
+  color: var(--text-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.6;
+}
+.tg-notice__date { color: var(--text-3); font-size: calc(10px * var(--ui-scale, 1)); }
+.tg-about-site {
+  padding: var(--sp-3) 0;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  line-height: 1.8;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tg-about-site__title {
+  margin-bottom: var(--sp-2);
+  color: var(--text-1);
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 600;
+}
+
+/* ---- T03 站点收藏（仅门控开启时渲染） ---- */
+.tg-sitefav__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--sp-2) 0;
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+}
+.tg-sitefav__sync {
+  padding: 4px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+
+/* ---- T04 鬼市（只读内容，不含任何售卖字段样式/入口） ---- */
+.tg-guishi__cats {
+  display: flex;
+  gap: var(--sp-2);
+  overflow-x: auto;
+  padding: var(--sp-2) 0 var(--sp-3);
+}
+.tg-guishi__cat {
+  flex: none;
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-guishi__cat.is-active { border-color: var(--accent); color: var(--accent); }
+.tg-guishi__item {
+  display: block;
+  width: 100%;
+  padding: var(--sp-3) 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+}
+.tg-guishi__title { font-size: calc(14px * var(--ui-scale, 1)); }
+.tg-guishi__meta {
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: calc(10px * var(--ui-scale, 1));
+}
+.tg-guishi__back {
+  padding: var(--sp-2) 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-guishi__detail h1 {
+  margin: var(--sp-3) 0;
+  font-size: calc(20px * var(--ui-scale, 1));
+}
+.tg-guishi__content {
+  color: var(--text-1);
+  font-size: calc(14px * var(--ui-scale, 1));
+  line-height: 1.9;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tg-guishi__img {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: var(--sp-3);
+}
+
+/* ---- T04 关注 / 粉丝 ---- */
+.tg-follow {
+  flex: none;
+  min-width: 64px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--accent);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--accent);
+  font-size: calc(11px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-follow.is-active { background: var(--accent); color: var(--accent-text); }
+.tg-authorcard__actions { display: flex; gap: var(--sp-2); align-items: center; }
+.tg-follow__list { padding: var(--sp-2) 0; }
+.tg-follow__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 52px;
+  border-bottom: 1px solid var(--line);
+}
+.tg-follow__name { color: var(--text-1); font-size: calc(13px * var(--ui-scale, 1)); }
+
+/* ---- T05 搜索升级：多类型结果分组 ---- */
+.tg-searchhit__grouphead {
+  padding: var(--sp-3) 0 var(--sp-1);
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+}
+.tg-searchhit {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: 52px;
+  padding: var(--sp-2) 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+}
+.tg-searchhit__main { flex: 1; min-width: 0; }
+.tg-searchhit__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: calc(13px * var(--ui-scale, 1));
+}
+.tg-searchhit__meta { color: var(--text-3); font-size: calc(10px * var(--ui-scale, 1)); }
+.tg-searchhit__thumb {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  background: var(--surface-2);
+}
+.tg-searchhit__empty { padding: var(--sp-3) 0; color: var(--text-3); }

@@ -129,17 +129,32 @@
     if (label) label.textContent = up !== null && up > 0 ? String(up) : '赞';
   }
 
+  /** T04：拓展包关闭 / 非数字 id 时逐字保持 3.3.9 作者卡（只有作者名 + 查看作者）。 */
+  function followEnabledFor(article) {
+    return !!(TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()) &&
+      !!TG.follow && /^\d+$/.test(String((article && article.author_id) || ''));
+  }
+
   function authorCardHTML(article) {
     if (!article.author_id && !article.author) return '';
-    return '<div class="tg-authorcard">' +
+    const go = '<button class="tg-authorcard__go" type="button" data-action="open-author" data-key="' +
+      esc(article.author_id || '') + '">' + '查看作者' + icon('i-chevron') + '</button>';
+    const head = '<div class="tg-authorcard">' +
       ui.avatar(article.author || '灵', article.author_avatar, 'tg-avatar--44') +
       '<div class="tg-authorcard__main">' +
         '<div class="tg-authorcard__name">' + esc(article.author || '佚名') + '</div>' +
         '<div class="tg-authorcard__sub">' + esc(article.author_id || '') + '</div>' +
-      '</div>' +
-      '<button class="tg-authorcard__go" type="button" data-action="open-author" data-key="' + esc(article.author_id || '') + '">' +
-        '查看作者' + icon('i-chevron') + '</button>' +
       '</div>';
+    if (!followEnabledFor(article)) return head + go + '</div>';
+    // 开启态：只加一个状态按钮，不碰正文渲染与原有「查看作者」入口。
+    return head + '<div class="tg-authorcard__actions">' + go +
+      TG.follow.buttonHTML(article.author_id) + '</div></div>';
+  }
+
+  /** 关注按钮状态回查（仅开启态 + 数字 id），失败静默保留「关注」默认态。 */
+  function maybeLoadFollowState(article) {
+    if (!followEnabledFor(article) || !TG.follow || typeof TG.follow.patchFromAuthor !== 'function') return;
+    TG.follow.patchFromAuthor(article.author_id);
   }
 
   function relatedHTML(article) {
@@ -210,6 +225,7 @@
     loadPhoto();
     bindScroll();
     hydrateSocial(article);
+    maybeLoadFollowState(article);
   }
 
   /* ==========================================================================
@@ -339,6 +355,7 @@
       const anchor = el.querySelector('.tg-sec--related');
       if (anchor) anchor.insertAdjacentHTML('beforebegin', cardHTML);
     }
+    maybeLoadFollowState(article);
     const oldRelated = el.querySelector('.tg-sec--related');
     const nextRelated = relatedHTML(article);
     if (oldRelated) {

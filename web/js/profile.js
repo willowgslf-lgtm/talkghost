@@ -919,6 +919,11 @@
       { name: 'site-saved', icon: 'i-bookmark', label: '站点收藏' },
       { name: 'new-comments', icon: 'i-spark', label: '最新评论' }
     ];
+    // T00/T02/T04：拓展包开启才出现鬼市 / 积分格；关闭态宫格严格 4 项。
+    if (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()) {
+      cells.push({ name: 'guishi', icon: 'i-spark', label: '鬼市' });
+      cells.push({ name: 'gold', icon: 'i-trophy', label: '积分明细' });
+    }
     return '<div class="tg-grid4">' + cells.map(function (cell) {
       let badge = '';
       if (cell.name === 'message') {
@@ -937,6 +942,10 @@
     return '<div class="tg-settings">' +
       ui.row.t('阅读偏好', '字号 ' + fontPct + '%', { action: 'sheet', id: 'prefs', chevron: true }) +
       ui.row.t('检查更新', TG.state.get('syncLabel') || '已最新', { action: 'check-update' }) +
+      (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()
+        ? ui.row.t('站点公告', '', { action: 'notices', chevron: true }) +
+          ui.row.t('关注 / 粉丝', '', { action: 'follow-list', chevron: true })
+        : '') +
       ui.row.t('离线缓存', bytes === null || bytes < 1024 ? '—' : U.fmtSize(bytes)) +
       ui.row.t('诊断日志', TG.diag && TG.diag.pending() ? TG.diag.pending() + ' 份待上报' : '查看 / 一键上报', { action: 'diag-open', chevron: true }) +
       ui.row.t('清空收藏', '清除', { action: 'clear-bookmarks', danger: true }) +
@@ -999,7 +1008,11 @@
     injectCoverStyle();
     root.innerHTML = coverHostHTML() +
       accountHTML() +
-      '<section class="tg-sec tg-sec--mission">' + missionHTML() + '</section>' +
+      '<section class="tg-sec tg-sec--mission">' + missionHTML() +
+        (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()
+          ? ui.row.t('积分明细 / 积分榜', '', { action: 'gold', chevron: true })
+          : '') +
+      '</section>' +
       '<section class="tg-sec">' +
         ui.row.t('我已发布过的帖子', '', { action: 'my-posts', chevron: true }) +
       '</section>' +
@@ -1091,6 +1104,11 @@
       TG.bus.emit('tg:tab', 'saved');
       return;
     }
+    if (name === 'guishi' || name === 'gold') {
+      if (!TG.addon || !TG.addon.on()) return;
+      TG.bus.emit('tg:tab', name);
+      return;
+    }
     if (name === 'message') {
       if (TG.overlays && TG.overlays.message && typeof TG.overlays.message.open === 'function') {
         TG.overlays.message.open();
@@ -1119,7 +1137,12 @@
   });
 
   ui.on('check-update', function () {
-    if (TG.update && typeof TG.update.check === 'function') {
+    // T00：拓展开关放在检查更新面板里，所以无论有无新版本都必须打开面板。
+    // 原「仅 hasUpdate 才 open」改为「总是 open」；下载 / 安装链路一字未改。
+    if (TG.update && typeof TG.update.open === 'function') {
+      TG.update.check(true);
+      TG.update.open({ skipCheck: true });
+    } else if (TG.update && typeof TG.update.check === 'function') {
       TG.update.check(true).then(function (res) {
         if (res && res.hasUpdate) TG.update.open();
       });
@@ -1240,6 +1263,12 @@
 
   ui.on('about', function () {
     TG.overlays.sheets.open('about');
+    // T02：拓展包开启时「关于」面板追加站点关于正文；关闭时保持 3.3.9 原 sheet。
+    if (TG.addon && TG.addon.on() && TG.notice && typeof TG.notice.renderAbout === 'function') {
+      const sheet = ui.layer('sheet');
+      const box = sheet && sheet.querySelector('[data-ref="siteAbout"]');
+      if (box) TG.notice.renderAbout(box);
+    }
   });
 
   /* ==========================================================================

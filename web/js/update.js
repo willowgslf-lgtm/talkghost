@@ -134,6 +134,13 @@
     return U.fmtSize(n);
   }
 
+  /** 面板已打开时同步刷新内容（版本状态 + 开关勾选态），不重播外壳动画。 */
+  function refreshOpenPanel() {
+    if (typeof document === 'undefined') return;
+    if (!document.querySelector || !document.querySelector('.tg-upd')) return;
+    renderPanel();
+  }
+
   function panelBody() {
     const m = state.meta || {};
     const list = Array.isArray(m.changelog) && m.changelog.length
@@ -141,10 +148,23 @@
         return '<li>' + esc(String(line)) + '</li>';
       }).join('') + '</ul>'
       : '<div class="tg-upd__hint">开发者没有写更新说明。</div>';
+    const shownVersion = m.version || localVersion();
     const rows = '<div class="tg-upd__meta">' +
-      '<span>v' + esc(m.version || '') + '</span>' +
+      '<span>v' + esc(shownVersion) + '</span>' +
       (sizeText(m.size) ? '<span>' + esc(sizeText(m.size)) + '</span>' : '') +
       (m.releasedAt ? '<span>' + esc(String(m.releasedAt).slice(0, 10)) + '</span>' : '') +
+      '</div>';
+
+    // T00：拓展功能包开关固定落在检查更新面板顶部（用户原话「检查更新那一栏多一个自主选项」）。
+    // 勾选即生效、随时可关；开关本身不联网。
+    const addonOn = !!(TG.addon && typeof TG.addon.on === 'function' && TG.addon.on());
+    const addonBlock = '<div class="tg-addon">' +
+      '<label class="tg-addon__row">' +
+        '<input class="tg-addon__check" type="checkbox" data-action="addon-toggle"' + (addonOn ? ' checked' : '') + ' />' +
+        '<span class="tg-addon__label">启用拓展功能包</span>' +
+      '</label>' +
+      '<div class="tg-addon__desc">鬼市 / 站点收藏 / 积分明细榜 / 公告关于 / 关注粉丝 / 多类型搜索。' +
+      '关闭时 App 保持简约版，不显示上述功能，也不会联网获取其内容；开启后立即显示。</div>' +
       '</div>';
 
     let action = '';
@@ -167,6 +187,10 @@
       action = '<button class="tg-btn tg-btn--primary tg-btn--block" type="button" data-action="update-download">重新下载</button>' +
         '<button class="tg-btn tg-btn--block" type="button" data-action="update-retry-line">换线路重试</button>' +
         '<div class="tg-upd__hint is-warn">' + esc(state.error || '下载失败') + '</div>';
+    } else if (state.phase === 'latest' || state.phase === 'idle') {
+      // 无新版本也要能稳定到达开关：面板照开，只给「已是最新」与重新检查入口。
+      action = '<div class="tg-upd__hint">当前已是最新版本 v' + esc(localVersion()) + '。</div>' +
+        '<button class="tg-btn tg-btn--block" type="button" data-action="update-check">重新检查</button>';
     } else if (!m.apkUrl) {
       action = '<button class="tg-btn tg-btn--block" type="button" disabled>安装包暂未上传</button>' +
         '<div class="tg-upd__hint">发布者还没把 app.apk 放进 update/ 目录。</div>';
@@ -178,8 +202,10 @@
       ? ''
       : '<button class="tg-btn tg-btn--ghost tg-btn--block" type="button" data-action="update-later">稍后</button>';
 
+    const head = (state.phase === 'latest' || state.phase === 'idle') ? '版本与拓展功能' : '发现新版本';
     return '<div class="tg-upd">' +
-      '<div class="tg-upd__head">发现新版本</div>' +
+      addonBlock +
+      '<div class="tg-upd__head">' + head + '</div>' +
       rows +
       list +
       action +
@@ -229,11 +255,11 @@
       : (state.bgMode ? '后台下载中…' : '正在下载…');
   }
 
-  function openPanel() {
-    if (!state.meta && state.phase === 'idle') {
-      check(true);
-      return;
-    }
+  function openPanel(opts) {
+    const o = opts || {};
+    // T00：开关在面板内，故面板「总是可打开」；idle 态先渲染、再异步检查版本。
+    // skipCheck=true 供调用方已经主动 check(true) 的场景，避免重复请求。
+    if (!state.meta && state.phase === 'idle' && !o.skipCheck) check(true);
     renderPanel();
     ui.stack.push('sheet', { kind: 'update' });
     // 打开面板是三个查询时机之一：立刻查一次，并在四条件成立时启动轻轮询。
@@ -259,6 +285,7 @@
       if (!env.ok || !env.data) {
         state.phase = 'idle';
         if (manual) TG.toast('检查更新失败，请稍后再试', 'warn');
+        refreshOpenPanel();
         return { ok: false, hasUpdate: false, meta: null };
       }
       const meta = env.data;
@@ -282,6 +309,7 @@
         hideBar();
         if (manual) TG.toast(CHECK_INTERVAL_LABEL + (localVersion() ? '（v' + localVersion() + '）' : ''));
       }
+      refreshOpenPanel();
       return { ok: true, hasUpdate: has, meta: meta };
     });
   }
@@ -579,6 +607,21 @@
   /* ==========================================================================
    * 7. 事件
    * ========================================================================== */
+
+  ui.on('addon-toggle', function () {
+    if (!TG.addon || typeof TG.addon.toggle !== 'function') {
+      TG.toast('当前版本不支持拓展功能包', 'warn');
+      return;
+    }
+    TG.addon.toggle();
+    // set() 已广播 tg:addon 触发托盘重绘；这里同步刷新面板里的勾选框。
+    refreshOpenPanel();
+  });
+
+  // 外部（QA 深链 / 其它入口）改动开关时，面板内勾选态也保持同步。
+  if (TG.addon && typeof TG.state.sub === 'function') {
+    TG.state.sub('addon', function () { refreshOpenPanel(); });
+  }
 
   ui.on('update-open', function () {
     openPanel();

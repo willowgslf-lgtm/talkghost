@@ -1488,8 +1488,19 @@ class Router(
         val path = body.optString("path").trim()
         val method = body.optString("method", "GET").trim().uppercase(Locale.US)
         val entry = sessions.get(sid)
-        // 分类与评论列表是公开只读数据，未登录也能读；其余 WP 通道仍需登录
-        if (entry == null && !(method == "GET" && path in WP_PUBLIC_GET_PATHS)) {
+        // T01：search/users 实测只接受 GET，POST 明确拒绝（与 server.py 镜像）
+        if (path in WP_GET_ONLY_PATHS && method != "GET") {
+            return Response.json(obj {
+                put("ok", false)
+                put("status", 400)
+                put("message", "该接口仅支持 GET")
+                put("reason", "param")
+            }, 400)
+        }
+        // 分类 / 评论 / 搜索 / 用户 / 关于正文页都是公开只读数据，未登录也能读
+        val publicGet = method == "GET" &&
+            (path in WP_PUBLIC_GET_PATHS || WP_PUBLIC_GET_PAGE_RE.matches(path))
+        if (entry == null && !publicGet) {
             return Response.json(obj {
                 put("ok", false)
                 put("status", 401)
@@ -2480,6 +2491,9 @@ class Router(
             "getTopicList", "getTopicCommentList",
             // 快讯 tab：匿名 POST 实测 200（{data:[],pages:0}），不拦 401、不触发误登出。
             "getNewsflashesList",
+            // T01 鬼市只读内容：与 server.py ANON_ENDPOINTS 镜像。只"看"，不碰发布/交易。
+            "app/getInfomationIndex", "app/getInfomationCats",
+            "getInfomationList", "getInfomationSingle",
         )
         private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
         private val AUTH_PAT = Regex("请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")
@@ -2506,13 +2520,20 @@ class Router(
          * 无权访问某条动态时也会返回它们，据此登出会把已登录用户踢下线。
          */
         private val AUTH_CODES = setOf("need_login", "not_logged_in", "login_required", "session_expired")
-        private val WP_COMMENT_PATH_RE = Regex("^wp/v2/(comments(/[\\w-]+)?|categories)$")
+        private val WP_COMMENT_PATH_RE =
+            Regex("^wp/v2/(comments(/[\\w-]+)?|categories|search|users|pages(/\\d+)?)$")
         /**
          * 公开只读 WP GET：分类供发帖页「发故事」选择；评论是站点公开数据
          * （匿名 curl 实测 200，post=130907 返回 18 条），也是 getCommentList HTML
          * 解析失败时 social.js 的唯一兜底通道，匿名必须放行，否则评论区整块空白。
+         * T01：搜索升级 search / users 匿名 GET 实测 200；关于正文 pages/<id> 同为公开只读。
          */
-        private val WP_PUBLIC_GET_PATHS = setOf("wp/v2/categories", "wp/v2/comments")
+        private val WP_PUBLIC_GET_PATHS = setOf(
+            "wp/v2/categories", "wp/v2/comments", "wp/v2/search", "wp/v2/users",
+        )
+        private val WP_PUBLIC_GET_PAGE_RE = Regex("^wp/v2/pages/\\d+$")
+        /** 实测 POST wp/v2/search→404、POST wp/v2/users→400：这两条只放行 GET。 */
+        private val WP_GET_ONLY_PATHS = setOf("wp/v2/search", "wp/v2/users")
 
         /** 转生码本地缓存字段名（与前端无耦合）。 */
         private const val REBIRTH_PREFS = "tg_rebirth"

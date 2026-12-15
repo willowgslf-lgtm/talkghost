@@ -34,7 +34,23 @@
     getNewComments: 1,
     getStreamList: 1,
     // 快讯 tab：站点匿名 POST 实测 200（{data:[],pages:0}），401 不代表会话过期
-    getNewsflashesList: 1
+    getNewsflashesList: 1,
+    // T01–T04 拓展包只读接口：401 只表示「该接口需登录」，不广播全局登出。
+    // 关闭态这些接口根本不会被调用（各 service 与 api.search 均有 TG.addon.on() 门控）。
+    'app/getUserFavorites': 1,
+    'app/getInfomationCats': 1,
+    'app/getInfomationIndex': 1,
+    'app/getInfomationSingle': 1,
+    getInfomationList: 1,
+    getUserGoldData: 1,
+    getGoldList: 1,
+    getGoldTop: 1,
+    'app/getAnnouncements': 1,
+    getLatestAnnouncement: 1,
+    'app/getAbout': 1,
+    checkFollowByids: 1,
+    getlmyAuthorFollowing: 1,
+    getlmyAuthorFollowers: 1
   };
 
   /**
@@ -530,6 +546,54 @@
         const msg = pickMessage(body) || pickMessage(body.data) || httpMessage(status);
         const finalStatus = /请先登录|未登录/.test(msg) ? 401 : status;
         return envelope(false, finalStatus, body.data, msg, classify(envelope(false, finalStatus, null, msg)));
+      });
+    },
+    /**
+     * T05 站点多类型搜索（拓展包门控）。
+     *
+     * 实测结论（docs/FEATURES1-DESIGN-2026-12-15.md Q3）：
+     *   GET wp/v2/search  一次覆盖 post / circle / infomation
+     *   GET wp/v2/users   补 user 类
+     *   POST 这两条分别 404 / 400，故必须走 api.wp({method:'GET'})。
+     * 代理只扩白名单不改转发；归一化 / 去重在 js/search.js 完成。
+     *
+     * 关闭态直接返回空信封，**不发任何请求**（双保险，即使入口被绕过也安全）。
+     * @param {string} kw
+     * @param {number} [page]
+     * @returns {Promise<Object>} Envelope.data = {posts:Array, users:Array, errors:string[]}
+     */
+    search: function (kw, page) {
+      if (!TG.addon || typeof TG.addon.on !== 'function' || !TG.addon.on()) {
+        return Promise.resolve(envelope(false, 403, { posts: [], users: [], errors: [] },
+          '拓展功能未开启', 'addon'));
+      }
+      const key = String(kw == null ? '' : kw).trim();
+      if (!key) {
+        return Promise.resolve(envelope(false, 400, { posts: [], users: [], errors: [] },
+          '搜索词为空', 'param'));
+      }
+      const p = Number(page) > 0 ? Math.floor(Number(page)) : 1;
+      const errors = [];
+      const jobs = [
+        api.wp({ path: 'wp/v2/search', method: 'GET',
+          body: { search: key, per_page: 20, page: p } }),
+        api.wp({ path: 'wp/v2/users', method: 'GET',
+          body: { search: key, per_page: 20 } })
+      ];
+      return Promise.all(jobs).then(function (res) {
+        const site = res[0] || envelope(false, 0, null, '', 'network');
+        const users = res[1] || envelope(false, 0, null, '', 'network');
+        if (!site.ok) errors.push(site.message || '内容搜索失败');
+        if (!users.ok) errors.push(users.message || '用户搜索失败');
+        const data = {
+          posts: site.ok && Array.isArray(site.data) ? site.data : [],
+          users: users.ok && Array.isArray(users.data) ? users.data : [],
+          errors: errors
+        };
+        return envelope(site.ok || users.ok, 200, data, '', '');
+      }).catch(function () {
+        return envelope(false, 0, { posts: [], users: [], errors: ['搜索服务暂不可用'] },
+          '搜索服务暂不可用', 'network');
       });
     },
     /**

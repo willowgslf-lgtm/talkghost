@@ -15,6 +15,8 @@
   const ui = TG.ui;
 
   const mounted = { discover: false, library: false, saved: false, me: false, circle: false, compose: false };
+  /** T00/T02/T04：拓展包隐藏路由，仅在开关开启时挂载（关闭态不出现在 mounted 里）。 */
+  const ADDON_VIEWS = ['guishi', 'gold', 'notices'];
   const BATCH = 20;
   /** 首屏榜单只渲染 Top 5（同屏可见 F+R+C 三种密度），展开后给完整 10 条。 */
   const REDUCE = typeof window.matchMedia === 'function' &&
@@ -409,26 +411,63 @@
         action: { label: '登录', action: 'login' }
       });
     }
-    const cached = TG.store.get('site_saved', []) || [];
-    const items = (Array.isArray(cached) ? cached : []).map(TG.data.byId).filter(Boolean);
-    if (!items.length) {
-      return segHTML() + ui.empty({
+    // T00/T03：关闭态逐字保留 3.3.9 原空壳（不回源、不写 site_saved、不显示同步条）。
+    if (!(TG.addon && typeof TG.addon.on === 'function' && TG.addon.on())) {
+      const cached = TG.store.get('site_saved', []) || [];
+      const items = (Array.isArray(cached) ? cached : []).map(TG.data.byId).filter(Boolean);
+      if (!items.length) {
+        return segHTML() + ui.empty({
+          icon: 'i-bookmark',
+          title: '站点里还没有收藏',
+          desc: '在网页端收藏的故事会出现在这里'
+        });
+      }
+      const at = TG.store.get('site_saved_at', '');
+      return segHTML() +
+        '<div class="tg-savedstat">同步于 ' + esc(U.fmtHM(at) || '—') + '</div>' +
+        '<div class="tg-list">' + items.map(function (item) {
+          return ui.row.c(item);
+        }).join('') + '</div>';
+    }
+    // 开启态：完整条目对象数组渲染 + 同步条 + 手动同步按钮。
+    const rows = TG.sitefav && typeof TG.sitefav.cached === 'function' ? TG.sitefav.cached() : [];
+    const at = TG.store.get('site_saved_at', '');
+    const bar = '<div class="tg-sitefav__bar"><span>' +
+      (at ? '同步于 ' + esc(U.fmtHM(at) || '—') : '尚未同步站点收藏') +
+      '</span><button class="tg-sitefav__sync" type="button" data-action="site-saved-sync">同步</button></div>';
+    if (!rows.length) {
+      return segHTML() + bar + ui.empty({
         icon: 'i-bookmark',
         title: '站点里还没有收藏',
         desc: '在网页端收藏的故事会出现在这里'
       });
     }
-    const at = TG.store.get('site_saved_at', '');
-    return segHTML() +
-      '<div class="tg-savedstat">同步于 ' + esc(U.fmtHM(at) || '—') + '</div>' +
-      '<div class="tg-list">' + items.map(function (item) {
-        return ui.row.c(item);
-      }).join('') + '</div>';
+    return segHTML() + bar + '<div class="tg-list">' +
+      (TG.sitefav && typeof TG.sitefav.itemsHTML === 'function'
+        ? TG.sitefav.itemsHTML(rows)
+        : rows.map(function (item) { return ui.row.c(item); }).join('')) +
+      '</div>';
+  }
+
+  /**
+   * 进入站点收藏 Tab（且开关开启）时回源一次；关闭态完全不触碰 sitefav。
+   * sitefav.sync 自带 5 分钟节流，失败读缓存且只在成功回源时重绘，避免循环。
+   */
+  function maybeSyncSiteSaved() {
+    if (!(TG.addon && TG.addon.on())) return;
+    if (TG.state.get('list.filter') !== 'site') return;
+    if (!TG.sitefav || typeof TG.sitefav.sync !== 'function') return;
+    TG.sitefav.sync().then(function (res) {
+      if (res && res.ok && !res.cached && TG.state.get('list.filter') === 'site') {
+        update('saved');
+      }
+    });
   }
 
   function renderSaved(root) {
     root.innerHTML = TG.state.get('list.filter') === 'site' ? siteSavedHTML() : localSavedHTML();
     bindSwipe(root);
+    maybeSyncSiteSaved();
   }
 
   /** 收藏行左滑露出「移除」（触屏）；桌面端仍可长按？本轮只做滑动 + 直接移除按钮。 */
@@ -521,12 +560,26 @@
     if (tab === 'discover') renderDiscover(root);
     else if (tab === 'library') renderLibrary(root);
     else if (tab === 'saved') renderSaved(root);
+    // 拓展包隐藏屏：委托各模块，模块缺失时给诚实提示而不是白屏。
+    else if (tab === 'guishi') {
+      if (TG.guishi && typeof TG.guishi.renderHome === 'function') TG.guishi.renderHome(root);
+      else root.innerHTML = ui.empty({ icon: 'i-bookmark', title: '鬼市暂不可用', desc: '请稍后重试' });
+    } else if (tab === 'gold') {
+      if (TG.gold && typeof TG.gold.renderHome === 'function') TG.gold.renderHome(root);
+      else root.innerHTML = ui.empty({ icon: 'i-text', title: '积分暂不可用', desc: '请稍后重试' });
+    } else if (tab === 'notices') {
+      if (TG.notice && typeof TG.notice.renderNotices === 'function') TG.notice.renderNotices(root);
+      else root.innerHTML = ui.empty({ icon: 'i-text', title: '公告暂不可用', desc: '请稍后重试' });
+    }
     // me 由 profile.js 负责
   }
 
   function mount(tab) {
     const root = screen(tab);
     if (!root) return;
+    // 拓展路由二次门控：即使深链 / 事件绕过 app.go() 也不渲染、不发请求。
+    if (ADDON_VIEWS.indexOf(tab) >= 0 &&
+        !(TG.addon && typeof TG.addon.on === 'function' && TG.addon.on())) return;
     if (tab === 'me') {
       TG.profile.mount(root);
       mounted.me = true;

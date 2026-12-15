@@ -487,7 +487,19 @@
       '</div>';
   }
 
+  /** T00/T05：拓展包关闭时搜索行为逐字保持 3.3.9 本地过滤。 */
+  function addonSearchOn() {
+    return !!(TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()) &&
+      !!(TG.search && typeof TG.search.search === 'function') &&
+      !!(TG.api && typeof TG.api.search === 'function');
+  }
+  let siteSearchSeq = 0;
+
   function resultsHTML(kw) {
+    if (addonSearchOn()) {
+      // 开启态：先给加载态，结果由 runSearch 异步回填（含失败 / 空态）。
+      return '<div class="tg-search__count">正在搜索「' + esc(kw) + '」…</div>';
+    }
     const items = TG.data.search(kw);
     if (!items.length) {
       return '<div class="tg-search__count">找到 0 篇</div>' +
@@ -508,6 +520,14 @@
     if (!searchBody || !searchInput) return;
     const kw = String(searchInput.value || '').trim();
     searchBody.innerHTML = kw ? resultsHTML(kw) : idleHTML();
+    if (!kw || !addonSearchOn()) return;
+    // 输入防抖后仍可能并发：_seq 保证只有最后一次输入的结果能落到 DOM。
+    const seq = ++siteSearchSeq;
+    TG.search.search(kw, 1).then(function (env) {
+      if (seq !== siteSearchSeq || !searchBody || !searchInput) return;
+      if (String(searchInput.value || '').trim() !== kw || !addonSearchOn()) return;
+      TG.search.renderResults(searchBody, kw, env);
+    });
   }
 
   const onInput = U.debounce(function () {
@@ -873,6 +893,20 @@
       // 昵称取 authorOf().name（文章体系）或 preset.name（圈子体系），不展示 uid/slug。
       // 认证 / 称号 / 等级由 /api/author/<key> 异步补齐，字段缺失时不渲染空壳。
       const displayName = String(author.name || author.key || '');
+      // T04：拓展包开启且能确定数字站点 id 时才渲染关注入口；
+      // 拿不到数字 id 绝按昵称猜账号（作者防串号基线）。
+      const siteId = (function () {
+        if (usePreset && preset && /^\d+$/.test(String(preset.siteId || ''))) return String(preset.siteId);
+        if (author && /^\d+$/.test(String(author.siteId || author.wp_id || author.id || ''))) {
+          return String(author.siteId || author.wp_id || author.id);
+        }
+        return '';
+      })();
+      const followSlot = (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on() &&
+        siteId && TG.follow && typeof TG.follow.buttonHTML === 'function')
+        ? '<div class="tg-authorcard__actions" data-ref="authorFollowSlot">' +
+          TG.follow.buttonHTML(siteId) + '</div>'
+        : '';
       // 非 preset（文章页）沿用原样渲染，行为零变化；preset（圈子作者）posts 恒空，
       // 用占位文案替代「共 0 篇」空列表，并去掉副标题里的篇数。
       let postsSection;
@@ -901,6 +935,7 @@
                 subText +
               '</div>' +
             '</div>' +
+            followSlot +
           '</div>' +
           bio +
           '<div class="tg-authorhead__hr"></div>' +
@@ -909,6 +944,9 @@
       bindAuthorCover(el);
     }
     ui.stack.push('author');
+    if (followSlot && siteId && TG.follow && typeof TG.follow.patchFromAuthor === 'function') {
+      TG.follow.patchFromAuthor(siteId);
+    }
     if (!usePreset) {
       // 文章作者（slug）：既有 /api/author/<key> 路径，零新增请求。
       fetchAuthorIdentity(String(key || ''), el);
@@ -1338,6 +1376,10 @@
       };
     },
     about: function () {
+      // T02：拓展包开启才预留站点关于正文容器；关闭态 sheet 逐字保持 3.3.9。
+      const siteAbout = (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on())
+        ? '<div data-ref="siteAbout"></div>'
+        : '';
       return {
         title: '关于',
         body: '<div class="tg-sheet__group tg-about">' +
@@ -1345,7 +1387,7 @@
           '<div class="tg-about__name">中国灵异网 · 夜读</div>' +
           '<div class="tg-about__ver">v2.0 · 零构建 PWA</div>' +
           '<div class="tg-about__foot">内容来自 talkghost.com 公开页面，仅供个人阅读。<br />版权归原作者及原网站所有。</div>' +
-          '</div>',
+          '</div>' + siteAbout,
         after: null
       };
     },

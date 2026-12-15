@@ -1,11 +1,11 @@
-/* TalkGhost 离线缓存 v19（3.3.9）
+/* TalkGhost 离线缓存 v20（3.4.0）
  * 变化点：
- *   1. 缓存桶版本 v19（3.3.9 后台下载 + 灵动岛避让 + 诊断抓 IP + 加速线路修复：强制失效 v18 缓存桶，确保新资源生效）
+ *   1. 缓存桶版本 v20（3.4.0 拓展功能包 + 5 大功能 + 搜索升级：强制失效 v19 缓存桶，确保新资源生效）
  *   2. ASSETS 新增 js/calendar.js（3.3.5 日历签到模块）
  *   3. activate 时保留 tg-tts-* 音频桶（播放器三层缓存的第二层）
  *   4. 静态资源网络优先，保证代码更新立即生效；离线回退缓存
  */
-const CACHE = 'talkghost-reader-v19';
+const CACHE = 'talkghost-reader-v20';
 const TTS_PREFIX = 'tg-tts-';
 const ASSETS = [
   './',

@@ -496,6 +496,8 @@
     reader: { id: null, paraIdx: -1, scrollTop: 0 },
     mission: null,
     network: { online: true, proxy: true },
+    /** 拓展功能包开关（T00）：默认关闭；仅开启时才显示 5 功能 + 搜索升级 */
+    addon: { enabled: false },
     demo: null
   };
 
@@ -845,6 +847,63 @@
   };
 
   TG.demo = demo;
+
+  /* ==========================================================================
+   * 8b. 拓展功能包开关（T00 · 全站唯一门控读口）
+   *
+   * 设计：docs/FEATURES1-ADDON-DESIGN-2026-12-15.md
+   * 默认关闭 = 3.3.9 原样；所有新功能入口与请求都先过 TG.addon.on()。
+   * 持久化走 TG.store（实际键 tg_addon_enabled），失败只在内存中生效并
+   * toast 告知，绝不因为隐私模式 / 配额超限而崩溃。
+   * ========================================================================== */
+  const ADDON_KEY = 'addon_enabled';
+
+  /** QA 深链 ?addon=1：仅本次内存强开，不写盘、不影响默认态。 */
+  function addonDebugForce() {
+    try {
+      if (typeof URLSearchParams !== 'function' || !window.location) return false;
+      return new URLSearchParams(window.location.search).get('addon') === '1';
+    } catch (err) {
+      return false;
+    }
+  }
+
+  const addon = {
+    /** 启动装载：store → state；老用户无键 / 读失败一律默认 false。 */
+    load: function () {
+      const stored = store.get(ADDON_KEY, false);
+      const enabled = stored === true || addonDebugForce();
+      state.set({ addon: { enabled: enabled } });
+      return enabled;
+    },
+    /** 全站唯一门控读口：只有严格 true 才算开启。 */
+    on: function () {
+      return state.get('addon.enabled') === true;
+    },
+    /**
+     * 写入并即时生效；落盘失败时内存态照常生效并给出可见提示。
+     * @param {boolean} enabled
+     * @param {{silent?:boolean}} [opts] silent=true 时不弹 toast（装载用）
+     * @returns {boolean} 是否成功落盘
+     */
+    set: function (enabled, opts) {
+      const next = !!enabled;
+      const persisted = store.set(ADDON_KEY, next);
+      state.set({ addon: { enabled: next } });
+      bus.emit('tg:addon', { enabled: next, persisted: persisted });
+      if (!(opts && opts.silent)) {
+        if (!persisted) TG.toast('设置未能保存，本次开启重启后可能失效', 'warn');
+        else TG.toast(next ? '拓展功能已开启' : '拓展功能已关闭，界面已恢复简约版');
+      }
+      return persisted;
+    },
+    /** 取反切换。 */
+    toggle: function () {
+      return addon.set(!addon.on());
+    }
+  };
+
+  TG.addon = addon;
 
   /* ==========================================================================
    * 9. 启动完整性校验

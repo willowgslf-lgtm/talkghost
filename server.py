@@ -67,6 +67,11 @@ ANON_ENDPOINTS = frozenset({
     "getCircleTopCats",
     # 快讯 tab：匿名 POST 实测 200（{data:[],pages:0}），不拦 401、不触发误登出
     "getNewsflashesList",
+    # T01 鬼市只读内容：与 Router.kt ANON_ENDPOINTS 镜像。仅"看"，不碰发布/交易。
+    "app/getInfomationIndex",
+    "app/getInfomationCats",
+    "getInfomationList",
+    "getInfomationSingle",
 })
 
 # 站点用这些文案表达「未登录」，统一归一成 401 auth
@@ -87,11 +92,19 @@ _AUTH_CODES = frozenset({"need_login", "not_logged_in", "login_required", "sessi
 # 这些是业务提示（审核/频率），不能误判成登录问题
 _MODERATED_PAT = re.compile(r"审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
 
-WP_COMMENT_PATH_RE = re.compile(r"^wp/v2/(comments(/[\w-]+)?|categories)$")
+WP_COMMENT_PATH_RE = re.compile(
+    r"^wp/v2/(comments(/[\w-]+)?|categories|search|users|pages(/\d+)?)$"
+)
 # 文章分类是公开只读数据，未登录也能取；评论等写操作仍需登录
 # wp/v2/comments 是公开只读评论数据（curl 匿名 GET 200，post=130907 返回 18 条），
 # 也是 getCommentList HTML 解析失败时 social.js 的唯一兜底通道；匿名不能拦。
-WP_PUBLIC_GET_PATHS = frozenset({"wp/v2/categories", "wp/v2/comments"})
+# T01：搜索升级匿名 GET 实测 200（search / users），关于正文 pages/<id> 同为公开只读。
+WP_PUBLIC_GET_PATHS = frozenset({
+    "wp/v2/categories", "wp/v2/comments", "wp/v2/search", "wp/v2/users"
+})
+WP_PUBLIC_GET_PAGE_RE = re.compile(r"^wp/v2/pages/\d+$")
+# 实测 POST wp/v2/search→404、POST wp/v2/users→400：这两条只放行 GET。
+WP_GET_ONLY_PATHS = frozenset({"wp/v2/search", "wp/v2/users"})
 DIAG_UPLOADS = 0  # 每进程最多 20 次日志上报（防滥用）
 
 UPDATE_DIR = BASE_DIR / "update"
@@ -2058,7 +2071,15 @@ class Handler(BaseHTTPRequestHandler):
             wp_method = str(body.get("method", "GET") or "GET").upper()
             token = self.token()
             # 分类供发帖页「发故事」选；评论列表是 social.js 的公开只读兜底通道
-            if not token and not (wp_method == "GET" and wp_path in WP_PUBLIC_GET_PATHS):
+            if wp_path in WP_GET_ONLY_PATHS and wp_method != "GET":
+                self.send_json(
+                    {"ok": False, "status": 400, "message": "该接口仅支持 GET", "reason": "param"}, 400
+                )
+                return
+            public_get = wp_method == "GET" and (
+                wp_path in WP_PUBLIC_GET_PATHS or bool(WP_PUBLIC_GET_PAGE_RE.match(wp_path))
+            )
+            if not token and not public_get:
                 self.send_json({"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}, 401)
                 return
             if not WP_COMMENT_PATH_RE.match(wp_path):
