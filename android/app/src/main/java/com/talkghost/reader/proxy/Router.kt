@@ -1508,6 +1508,41 @@ class Router(
     }
 
     /**
+     * 判断站点业务体里的 `status` 字段是否表达「接口失败」。
+     *
+     * 站点 `getDataByTopicId` 把帖子的发布状态放在同名字段（`status:"publish"`），
+     * 旧判定把「不是 null、也不是数字 0/200」一律当失败 → HTTP 200 的完整详情被
+     * 归一成 ok:false，前端拿不到详情（跳不动 / 回复入口异常）。
+     *
+     * 规则（与 server.py `_site_status_is_failure` 镜像）：
+     *   1. null / JSON NULL / 空白字符串 → 不是状态码，不判失败；
+     *   2. 数字或纯数字字符串 → 0 / 200 成功，其余（500、"403" 等）失败，
+     *      保留旧逻辑对数字错误码的判定，不放宽；
+     *   3. 明确的错误态字符串（error / fail / failed / failure）→ 失败；
+     *   4. 其它字符串（publish / draft / future / private / normal …）是业务状态字段，
+     *      不参与成败判定；真正的失败仍由 HTTP 状态、`errors` 与 [classifySiteError] 负责。
+     */
+    private fun siteStatusIsFailure(value: Any?): Boolean = when (value) {
+        null, JSONObject.NULL -> false
+        is Number -> {
+            val code = value.toDouble()
+            code != 0.0 && code != 200.0
+        }
+        is String -> {
+            val text = value.trim()
+            if (text.isEmpty()) false
+            else if (SITE_NUMERIC_STATUS_RE.matches(text)) {
+                val code = text.toDoubleOrNull() ?: Double.NaN
+                code != 0.0 && code != 200.0
+            } else {
+                text.lowercase(Locale.ROOT) in SITE_ERROR_STATUS_WORDS
+            }
+        }
+        // 布尔/数组/对象不是站点状态码（如业务体的 status 开关），不参与失败判定。
+        else -> false
+    }
+
+    /**
      * 对齐 server.py normalize_call_result：解包站点内层 data，保留 HTTP 状态，
      * 仅在失败时补充 message 与非空 reason。auth 响应不包含 data。
      * @param hasToken 本次请求是否真的带了登录令牌（用于收窄 auth 判定，见 [classifySiteError]）
@@ -1529,10 +1564,9 @@ class Router(
         }
         var ok = status == 200 && reason != "moderated"
         if (ok && res is JSONObject) {
-            val siteStatus: Any? = res.opt("status")
-            val statusIsSuccess = siteStatus == null || siteStatus == JSONObject.NULL ||
-                (siteStatus is Number && (siteStatus.toDouble() == 0.0 || siteStatus.toDouble() == 200.0))
-            if (!statusIsSuccess || isPythonTruthy(res.opt("errors"))) ok = false
+            // status:"publish" 是帖子的发布状态，不是接口状态码；只认数字错误码与
+            // 明确的错误态字符串，业务状态串不得把正常的详情接口判成失败。
+            if (siteStatusIsFailure(res.opt("status")) || isPythonTruthy(res.opt("errors"))) ok = false
         }
         var data = if (res is JSONObject && res.has("data")) res.opt("data") else res
         // 站点 getTopicList 实测返回 {"pages":50,"data":[11条]}；统一解包 data 后
@@ -1559,6 +1593,14 @@ class Router(
                     put("unread", res.optInt("unread", 0))
                 }
             }
+        }
+        // 2026-12-15：getDataByTopicId 站点体本身就是完整话题对象（topic_id / title / content），
+        // 它内部的 data 只是业务字段 {type:'say',data:[]}，不是接口载荷。通用解包会把完整话题
+        // 丢掉，只剩空壳；前端 api.js 再解一层 body.data 后 pickDetail 拿到 [] → 详情仍出不来。
+        // 与 getTopicList 同款特判：把完整话题对象再包一层 data，前端两次解包后正好拿到话题对象。
+        // 站点查不到 id 时返回裸 []（无 topic_id），不进此分支，仍由前端 pickDetail 处理空。
+        if (ok && endpoint == "getDataByTopicId" && res is JSONObject && res.has("topic_id")) {
+            data = obj { put("data", res) }
         }
         // 站点 IPvote 接口失败时直接返回裸 false / 0，不能当成业务失败之外的成功。
         // 否则前端点赞会「乐观成功」但站点没记上，用户体感就是点赞失效。
@@ -2277,6 +2319,10 @@ class Router(
         )
         private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
         private val AUTH_PAT = Regex("请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")
+        /** 纯数字状态码（含 "500" / "-1" / "200.0"）；"publish" 不匹配。 */
+        private val SITE_NUMERIC_STATUS_RE = Regex("""[+-]?\d+(?:\.\d+)?""")
+        /** 明确的错误态字符串；post.js 的业务状态 publish/draft/future 等不在其中。 */
+        private val SITE_ERROR_STATUS_WORDS = setOf("error", "fail", "failed", "failure")
         /**
          * 「会话已过期」类文案（实测：站点在 token 过期时回
          * `{"code":"comment_error","message":"登录已过期，请重新登录","data":{"status":403}}`）。

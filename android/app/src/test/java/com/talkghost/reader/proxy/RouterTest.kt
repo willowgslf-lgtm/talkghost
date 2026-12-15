@@ -9,6 +9,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.net.URLDecoder
 
 /**
@@ -654,6 +655,109 @@ class RouterTest {
         assertEquals(200, perm.first)
         assertEquals(403, perm.second.getInt("status"))
         assertEquals("forbidden", perm.second.optString("reason"))
+    }
+
+    /** 读取 2026-12-15 curl 站点得到的真实详情返回体（含 status:"publish"）。 */
+    private fun realDetailBody(): JSONObject {
+        val candidates = listOf(
+            File("tests/fixtures/getDataByTopicId_131687.json"),
+            File("../tests/fixtures/getDataByTopicId_131687.json"),
+            File("../../tests/fixtures/getDataByTopicId_131687.json"),
+            File("../../../tests/fixtures/getDataByTopicId_131687.json"),
+        )
+        val file = candidates.firstOrNull { it.isFile }
+            ?: throw AssertionError("找不到真实详情 fixture：tests/fixtures/getDataByTopicId_131687.json")
+        return JSONObject(file.readText(Charsets.UTF_8))
+    }
+
+    /** 直接向 /api/call 注入站点响应，返回 (代理 HTTP 状态, 代理 JSON)。 */
+    private fun callCall(
+        endpoint: String,
+        siteBody: Any,
+        siteStatus: Int = 200,
+        withSession: Boolean = false,
+    ): Pair<Int, JSONObject> {
+        val remote = FakeRemote()
+        val r = router(remote)
+        val cookie = if (withSession) "tg_session=" + loginFor(r, remote) else null
+        remote.postHandler = { _, _, _ -> siteStatus to siteBody }
+        val res = r.handle(
+            req("POST", "/api/call", body = JSONObject().put("endpoint", endpoint).toString(), cookie = cookie),
+        )
+        return res.status to JSONObject(String(res.body, Charsets.UTF_8))
+    }
+
+    /**
+     * 2026-12-15 回归：getDataByTopicId 的业务体带 `status:"publish"`（帖子发布状态）。
+     * 旧判定把非数字 status 当失败 → HTTP 200 的完整详情被归一成 ok:false，
+     * 前端 loadTopicDetail 的 pickDetail 拿不到数据（部分评论跳不动 / 回复入口异常）。
+     */
+    @Test
+    fun callDetailBusinessStatusStringIsNotApiFailure() {
+        val real = realDetailBody()
+        // before：逐字复现修复前的 statusIsSuccess 判定，必须能复现 ok=false。
+        val oldOk = run {
+            val siteStatus: Any? = real.opt("status")
+            siteStatus == null || siteStatus == JSONObject.NULL ||
+                (siteStatus is Number && (siteStatus.toDouble() == 0.0 || siteStatus.toDouble() == 200.0))
+        }
+        assertFalse("旧逻辑必须复现 ok=false", oldOk)
+
+        val (http, out) = callCall("getDataByTopicId", real)
+        assertEquals(200, http)
+        assertTrue("修复后详情必须 ok=true，实际=$out", out.getBoolean("ok"))
+        val wrapper = out.optJSONObject("data")
+        assertNotNull(wrapper)
+        // 代理对详情做了一次再包 data；前端 api.js 会解开这一层拿到完整话题对象。
+        val data = wrapper!!.optJSONObject("data")
+        assertNotNull(data)
+        assertEquals(131687, data!!.optInt("topic_id"))
+        assertEquals("publish", data.optString("status"))
+        assertNotNull("完整业务字段必须透传", data.optJSONObject("meta"))
+        assertNotNull(data.optJSONObject("author"))
+    }
+
+    /** 双向回归：数字错误码 / errors / 错误态字符串 / 403 仍判失败。 */
+    @Test
+    fun callStatusNormalizationKeepsRealFailuresFailing() {
+        val failures = listOf(
+            "数字 500" to (200 to JSONObject().put("status", 500).put("message", "站点异常")),
+            "字符串 '500'" to (200 to JSONObject().put("status", "500").put("message", "站点异常")),
+            "字符串 error" to (200 to JSONObject().put("status", "error").put("message", "站点异常")),
+            "字符串 FAIL(大写)" to (200 to JSONObject().put("status", "FAIL").put("message", "站点异常")),
+            "errors 字段" to (200 to JSONObject().put("errors", JSONObject().put("topic", "bad"))),
+            "HTTP 403 forbidden" to (403 to JSONObject().put("code", "circle_error").put("message", "无权访问该动态")),
+        )
+        for ((label, case) in failures) {
+            val (siteStatus, body) = case
+            val (_, out) = callCall("getDataByTopicId", body, siteStatus)
+            assertFalse("$label 必须 ok=false，实际=$out", out.getBoolean("ok"))
+        }
+        // auth 语义照旧：真过期 + 带 token 仍是 401/auth（classifySiteError 未改）。
+        val expired = JSONObject()
+            .put("code", "comment_error")
+            .put("message", "登录已过期，请重新登录")
+            .put("data", JSONObject().put("status", 403))
+        val (http, authOut) = callCall("getDataByTopicId", expired, siteStatus = 403, withSession = true)
+        assertEquals(401, http)
+        assertEquals("auth", authOut.optString("reason"))
+        assertFalse(authOut.getBoolean("ok"))
+    }
+
+    /** 其它 /api/call 接口正常体、业务状态串与空数组不得被误判。 */
+    @Test
+    fun callStatusNormalizationDoesNotRejectBusinessPayloads() {
+        for (value in listOf("publish", "draft", "future", "private", "normal", "0", "200", "  ")) {
+            val body = JSONObject().put("status", value).put("topic_id", "131687")
+            val (_, out) = callCall("getDataByTopicId", body)
+            assertTrue("status=$value 是业务字段，必须 ok=true，实际=$out", out.getBoolean("ok"))
+        }
+        val (_, noStatus) = callCall("getDataByTopicId", JSONObject().put("topic_id", "131687"))
+        assertTrue("无 status 的正常业务体必须 ok=true", noStatus.getBoolean("ok"))
+        // 站点对不存在的 id 返回 []；归一仍 ok，由前端 pickDetail 处理空。
+        val (_, empty) = callCall("getDataByTopicId", JSONArray())
+        assertTrue("空数组必须 ok=true，实际=$empty", empty.getBoolean("ok"))
+        assertTrue(empty.optJSONArray("data")?.length() == 0)
     }
 
     /** 让站点返回 (siteStatus, siteBody)，返回 (代理 HTTP 状态, 代理 JSON)。 */

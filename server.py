@@ -498,6 +498,38 @@ def classify_site_error(status: int, payload: object, has_token: bool = True) ->
     return ""
 
 
+# 站点业务体 status 字段：只有数字错误码 / 明确的错误态字符串才算失败。
+# getDataByTopicId 实测返回 status:"publish"（帖子发布状态），旧逻辑把它当接口错误。
+_SITE_NUMERIC_STATUS_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
+_SITE_ERROR_STATUS_WORDS = frozenset({"error", "fail", "failed", "failure"})
+
+
+def site_status_is_failure(value: object) -> bool:
+    """站点业务体的 status 字段是否表达「接口失败」。
+
+    与 `Router.siteStatusIsFailure` 镜像：
+      1. None / 空白字符串 → 不是状态码，不判失败；
+      2. 数字或纯数字字符串 → 0 / 200 成功，其余（500、"403"）失败，保留旧判定；
+      3. 明确的错误态字符串（error / fail / failed / failure）→ 失败；
+      4. 其它字符串（publish / draft / future / private / normal …）是业务状态字段，
+         不参与成败判定；真正的失败由 HTTP 状态、errors 与 classify_site_error 负责。
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value not in (0, 200)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return False
+        if _SITE_NUMERIC_STATUS_RE.fullmatch(text):
+            number = float(text)
+            return number != 0.0 and number != 200.0
+        return text.lower() in _SITE_ERROR_STATUS_WORDS
+    # 列表 / 字典 / 其它类型都不是状态码
+    return False
+
+
 def normalize_call_result(status: int, payload: object, has_token: bool = True, endpoint: str = "") -> dict:
     """`/api/call` 响应归一：站点 b2/v1 正常时直接返回业务体，错误时返回 {code,message}。
 
@@ -510,8 +542,9 @@ def normalize_call_result(status: int, payload: object, has_token: bool = True, 
         return {"ok": False, "status": 401, "message": "请先登录", "reason": "auth"}
 
     ok = status == 200 and reason != "moderated"
-    if ok and isinstance(body, dict) and body.get("status") not in (None, 0, 200):
-        # 站点用 body.status 表达失败（HTTP 仍是 200）
+    if ok and isinstance(body, dict) and site_status_is_failure(body.get("status")):
+        # 站点用数字错误码 / 明确错误字符串表达失败（HTTP 仍是 200）。
+        # status:"publish" 这类业务状态串不参与判定（详情接口实测场景）。
         ok = False
     if ok and isinstance(body, dict) and body.get("errors"):
         ok = False
@@ -532,6 +565,12 @@ def normalize_call_result(status: int, payload: object, has_token: bool = True, 
     # circle.js 同时兼容数组与 {pages,data} 两种形状，不影响其他透传接口。
     if ok and endpoint == "getTopicList" and isinstance(body, dict) and isinstance(data, list):
         out["data"] = {"pages": body.get("pages", 1), "data": data}
+    # 2026-12-15：getDataByTopicId 的站点体就是完整话题对象（topic_id/title/content），
+    # 其内部 data 只是业务字段 {type:'say',data:[]}。通用解包只剩空壳，前端 api.js
+    # 再解一层 body.data 后 pickDetail 拿到 [] → 详情仍加载不出来。与 Router.kt 同款特判：
+    # 完整话题包一层 data，前端两次解包后正好拿到话题对象；裸 []（id 不存在）不进此分支。
+    if ok and endpoint == "getDataByTopicId" and isinstance(body, dict) and "topic_id" in body:
+        out["data"] = {"data": body}
     if not ok:
         msg = ""
         if isinstance(body, dict):
