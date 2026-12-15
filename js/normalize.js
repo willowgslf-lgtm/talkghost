@@ -54,25 +54,39 @@
    * @param {*} html
    * @returns {string}
    */
+  // 2026-12-15 公告排版修复：把块级标签先还原成换行，避免 textContent 抹平段落
+  // 导致长文连成一条、在窄屏挤成多列乱版。仅增加换行，不改任何文字内容。
+  function blockTagsToNewlines(src) {
+    return String(src == null ? '' : src)
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|li|ul|ol|h[1-6]|section|article|tr|blockquote|pre|table|header|footer)>/gi, '\n')
+      .replace(/<(p|div|li|ul|ol|h[1-6]|section|article|tr|blockquote|pre|table|header|footer)\b[^>]*>/gi, '\n');
+  }
+
   function stripTags(html) {
     const raw = String(html == null ? '' : html);
     if (!raw) return '';
     let text = raw;
     if (typeof DOMParser === 'function' && typeof document !== 'undefined') {
       try {
-        const doc = new DOMParser().parseFromString(raw, 'text/html');
+        // 先在原始 HTML 上把块级标签换成换行，再交给 DOMParser 去标签，
+        // 这样 textContent 里的 \n 会被保留，段落结构不丢失。
+        const withBreaks = blockTagsToNewlines(raw);
+        const doc = new DOMParser().parseFromString(withBreaks, 'text/html');
         const nodes = doc.querySelectorAll('script,style,noscript,iframe,object,embed');
         for (let i = 0; i < nodes.length; i += 1) {
           if (nodes[i].parentNode) nodes[i].parentNode.removeChild(nodes[i]);
         }
         text = doc.body ? doc.body.textContent || '' : '';
       } catch (err) {
-        text = raw.replace(/<script[\s\S]*?<\/script>/gi, '')
+        text = blockTagsToNewlines(raw)
+          .replace(/<script[\s\S]*?<\/script>/gi, '')
           .replace(/<style[\s\S]*?<\/style>/gi, '')
           .replace(/<[^>]*>/g, ' ');
       }
     } else {
-      text = raw.replace(/<script[\s\S]*?<\/script>/gi, '')
+      text = blockTagsToNewlines(raw)
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
         .replace(/<style[\s\S]*?<\/style>/gi, '')
         .replace(/<[^>]*>/g, ' ');
     }

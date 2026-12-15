@@ -185,8 +185,10 @@ ok('A5 设置组无站点公告 / 关注粉丝入口',
 
 const missionSectionOff = '签到区入口由 render() 条件拼接';
 const missionSrc = fs.readFileSync(path.join(ROOT, 'js', 'profile.js'), 'utf8');
-ok('A6 签到面板入口受 addon.on() 门控',
-  /TG\.addon[\s\S]{0,80}on\(\)[\s\S]{0,160}积分明细 \/ 积分榜/.test(missionSrc));
+ok('A6 签到区不再有积分明细列表行（2026-12-15 用户要求移除），宫格入口仍受门控',
+  missionSrc.indexOf('积分明细 / 积分榜') < 0 &&
+  /name: 'gold'/.test(missionSrc) &&
+  /TG\.addon[\s\S]{0,80}on\(\)[\s\S]{0,160}name: 'gold'/.test(missionSrc));
 
 const authorOff = TG.reader.__authorCardHTML({ author_id: '1500', author: '天机子' });
 ok('A7 作者卡无关注按钮（仅作者名 + 查看作者）',

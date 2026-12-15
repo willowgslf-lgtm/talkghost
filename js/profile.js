@@ -1009,9 +1009,6 @@
     root.innerHTML = coverHostHTML() +
       accountHTML() +
       '<section class="tg-sec tg-sec--mission">' + missionHTML() +
-        (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()
-          ? ui.row.t('积分明细 / 积分榜', '', { action: 'gold', chevron: true })
-          : '') +
       '</section>' +
       '<section class="tg-sec">' +
         ui.row.t('我已发布过的帖子', '', { action: 'my-posts', chevron: true }) +

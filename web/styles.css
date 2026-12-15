@@ -4106,6 +4106,8 @@ body.splash-active .tg-main {
   color: var(--text-2);
   font-size: calc(11px * var(--ui-scale, 1));
   line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .tg-notice__date { color: var(--text-3); font-size: calc(10px * var(--ui-scale, 1)); }
 .tg-about-site {
