@@ -19,11 +19,11 @@ const EXPECTED = [
   'https://gh-proxy.com/',
   'https://gh-proxy.org/',
   'https://xsadwsd.kdns.fr/',
-  'https://github.ednovas.xyz/',
-  'https://tvv.tw/',
   'https://fastgit.cc/',
 ];
-const DEAD = ['ghfast.top', 'ghproxy.net', 'ghproxy.imciel.com'];
+// 失效 + 实测偏慢/连不上的线路都不得参与轮换（后台按 hashCode 轮换，慢线路也会被轮到）。
+const DEAD = ['ghfast.top', 'ghproxy.net', 'ghproxy.imciel.com',
+  'github.ednovas.xyz', 'tvv.tw'];
 
 const block = src.slice(
   src.indexOf('val DEFAULT_MIRRORS: List<String> = listOf('),

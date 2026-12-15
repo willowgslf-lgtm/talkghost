@@ -212,12 +212,18 @@ class BgDownloadTest {
     @Test
     fun defaultMirrorsContainNoDeadLines() {
         val mirrors = DownloadMirror.DEFAULT_MIRRORS
-        // 2026-12-15 实测：官方主站与新统一域名必须首选；失效/不稳线路不得参与后台下载轮换。
-        assertEquals(6, mirrors.size)
+        // 2026-12-15 按下载速度精选：只留快且稳的线路；慢/失效线路不得参与后台下载轮换
+        // （后台按 version.hashCode() 轮换，慢线路即便在列表里也会被轮到）。
+        assertEquals(4, mirrors.size)
         assertTrue(mirrors.contains("https://gh-proxy.com/"))
         assertTrue(mirrors.contains("https://gh-proxy.org/"))
-        assertFalse(mirrors.any { it.contains("ghfast.top") || it.contains("ghproxy.net") })
-        // rotate / rewrite 逻辑仍按镜像列表长度取模，新增线路无需改算法。
+        assertTrue(mirrors.contains("https://xsadwsd.kdns.fr/"))
+        assertTrue(mirrors.contains("https://fastgit.cc/"))
+        assertFalse(mirrors.any {
+            it.contains("ghfast.top") || it.contains("ghproxy.net") ||
+                it.contains("ghproxy.imciel.com") || it.contains("ednovas") || it.contains("tvv.tw")
+        })
+        // rotate / rewrite 逻辑仍按镜像列表长度取模，增删线路无需改算法。
         assertTrue(mirrors.all { it.startsWith("https://") && it.endsWith("/") })
     }
 
