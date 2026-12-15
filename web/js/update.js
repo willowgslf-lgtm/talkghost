@@ -33,6 +33,7 @@
     phase: 'idle',
     meta: null,          // 远端版本信息
     progress: 0,
+    bytes: 0,            // 已下载字节；total 未知时作为可见进度反馈（U.fmtSize 格式化）
     error: '',
     cached: false,       // 原生返回的缓存命中标记
     waiting: false,      // PWA 有 waiting worker
@@ -42,7 +43,7 @@
     bgMode: false,       // true = 系统 DownloadManager 驱动（Android）；false = 旧流式路径
     bgId: 0              // 当前 DownloadManager downloadId
   };
-  let bgTimer = null;   // 仅「可见 + 面板打开 + downloading + bgMode」时才存在
+  let bgTimer = null;   // 仅「可见 + downloading + bgMode」时才存在（面板开不开都刷新细条）
   let notifyAsked = false;
 
   /* ==========================================================================
@@ -106,14 +107,16 @@
   function showBar(text) {
     const el = bar();
     if (!el) return;
+    // 迷你进度条常驻 DOM，CSS 默认隐藏；仅 downloading 时由 setBarProgress() 点亮。
     el.innerHTML = '<span class="tg-updbar__text">' + esc(text) + '</span>' +
+      '<span class="tg-updbar__mini" id="tg-updbar-mini"><i id="tg-updbar-bar"></i></span>' +
       '<button class="tg-updbar__btn" type="button" data-action="update-open">查看</button>';
     el.hidden = false;
   }
 
   function hideBar() {
     const el = bar();
-    if (el) el.hidden = true;
+    if (el) { el.hidden = true; setClass(el, 'is-downloading', false); }
   }
 
   /** 只更新顶部细条文案，保留细条内的按钮（下载/重启等）。 */
@@ -122,6 +125,46 @@
     if (!el || el.hidden) return;
     const span = el.querySelector('.tg-updbar__text');
     if (span) span.textContent = text;
+  }
+
+  /** 兼容极简 DOM stub（无 classList）：用字符串 className 保持 class 同步。 */
+  function setClass(el, cls, on) {
+    if (!el) return;
+    const parts = String(el.className || '').split(/\s+/).filter(Boolean);
+    const idx = parts.indexOf(cls);
+    if (on && idx < 0) parts.push(cls);
+    if (!on && idx >= 0) parts.splice(idx, 1);
+    el.className = parts.join(' ');
+  }
+
+  /** 面板下载提示：有 total 显示百分比；无 total 显示持续增长的字节数，绝不落回死 0%。 */
+  function panelHintText() {
+    if (state.hasTotal) return '正在下载 ' + Math.round(state.progress) + '%';
+    const b = U.num(state.bytes) || 0;
+    if (b > 0) return (state.bgMode ? '后台下载中' : '正在下载') + ' · 已下载 ' + U.fmtSize(b);
+    return state.bgMode ? '后台下载中…' : '正在下载…';
+  }
+
+  /** 顶部细条迷你进度：确定百分比条 / indeterminate 滑块；不打开面板也能看到在动。 */
+  function setBarProgress() {
+    const el = bar();
+    if (!el || el.hidden) return;
+    const mini = el.querySelector ? el.querySelector('.tg-updbar__mini') : null;
+    const miniBar = (typeof document !== 'undefined') ? document.getElementById('tg-updbar-bar') : null;
+    if (!mini || !miniBar) return;
+    if (state.phase !== 'downloading') {
+      setClass(el, 'is-downloading', false);
+      setClass(mini, 'is-indeterminate', false);
+      return;
+    }
+    setClass(el, 'is-downloading', true);
+    if (state.hasTotal) {
+      setClass(mini, 'is-indeterminate', false);
+      miniBar.style.width = Math.round(state.progress) + '%';
+    } else {
+      setClass(mini, 'is-indeterminate', true);
+      miniBar.style.width = '';   // 交给 CSS indeterminate 滑块，避免 inline 0% 覆盖动画
+    }
   }
 
   /* ==========================================================================
@@ -169,16 +212,18 @@
 
     let action = '';
     if (state.phase === 'downloaded') {
-      action = '<button class="tg-btn tg-btn--primary tg-btn--block" type="button" data-action="update-install">' +
+      // 终态显式 100% 条：让用户明确看到"下载完成"而非中途停住。
+      action = '<div class="tg-upd__progress"><i style="width:100%"></i></div>' +
+        '<button class="tg-btn tg-btn--primary tg-btn--block" type="button" data-action="update-install">' +
         icon('i-check') + '<span>安装</span></button>' +
         '<div class="tg-upd__hint">已下载完成，点击安装，在系统弹窗中确认。</div>';
     } else if (state.phase === 'downloading') {
-      const pct = Math.round(state.progress);
       // 稳定 id：进度回调用 DOM 属性直改，不重建整个 sheet（否则滑入动画反复播放导致晃动）。
-      action = '<div class="tg-upd__progress"><i id="tg-upd-bar" style="width:' +
-        (state.hasTotal ? pct : 0) + '%"></i></div>' +
-        '<div class="tg-upd__hint" id="tg-upd-hint-text">' +
-        (state.hasTotal ? '正在下载 ' + pct + '%' : '正在下载…') + '</div>' +
+      // 无 total 时用 is-indeterminate 循环动画 + 已下载字节数，绝不显示死 0% 条。
+      const ind = state.hasTotal ? '' : ' is-indeterminate';
+      action = '<div class="tg-upd__progress' + ind + '" id="tg-upd-progress"><i id="tg-upd-bar" style="width:' +
+        (state.hasTotal ? Math.round(state.progress) : 0) + '%"></i></div>' +
+        '<div class="tg-upd__hint" id="tg-upd-hint-text">' + panelHintText() + '</div>' +
         (state.bgMode
           ? '<div class="tg-upd__hint">后台下载中 v' + esc(String(m.version || '')) +
             ' · 可切到其他应用，完成后点通知安装</div>'
@@ -247,12 +292,24 @@
   function updateProgressDom() {
     if (typeof document === 'undefined') return;
     const pct = Math.round(state.progress);
-    const bar = document.getElementById('tg-upd-bar');
-    if (bar) bar.style.width = (state.hasTotal ? pct : 0) + '%';
+    const el = document.getElementById('tg-upd-bar');
+    if (el) {
+      if (state.hasTotal) {
+        setClass(el, 'is-indeterminate', false);
+        el.style.width = pct + '%';
+      } else {
+        setClass(el, 'is-indeterminate', true);
+        el.style.width = '';   // 交给 CSS indeterminate 滑块，避免 inline 0% 覆盖动画
+      }
+    }
+    // 容器 class 必须同步：初始 renderPanel 可能据 d.size 判定 hasTotal=true，
+    // 但 DownloadManager 随后上报 total=0，此时要切回 indeterminate，否则 CSS 选择器不匹配。
+    const container = document.getElementById('tg-upd-progress');
+    if (container) setClass(container, 'is-indeterminate', !state.hasTotal);
     const hint = document.getElementById('tg-upd-hint-text');
-    if (hint) hint.textContent = state.hasTotal
-      ? '正在下载 ' + pct + '%'
-      : (state.bgMode ? '后台下载中…' : '正在下载…');
+    if (hint) hint.textContent = panelHintText();
+    // 顶部细条同步刷新：面板没打开时用户也能看到进度/字节数在动。
+    setBarProgress();
   }
 
   function openPanel(opts) {
@@ -262,7 +319,7 @@
     if (!state.meta && state.phase === 'idle' && !o.skipCheck) check(true);
     renderPanel();
     ui.stack.push('sheet', { kind: 'update' });
-    // 打开面板是三个查询时机之一：立刻查一次，并在四条件成立时启动轻轮询。
+    // 打开面板立刻查一次；轮询由 shouldPoll() 统一决定（可见即启动，不再依赖面板打开）。
     if (state.bgMode && state.phase === 'downloading') {
       refreshBgProgress();
       maybeStartPolling();
@@ -336,11 +393,10 @@
     }
   }
 
-  /** 四条件同时成立才轮询：后台驱动 + downloading + 页面可见 + 更新面板打开。 */
+  /** 三条件成立即轮询：后台驱动 + downloading + 页面可见。面板开不开都刷新细条。 */
   function shouldPoll() {
     return state.bgMode && state.phase === 'downloading' &&
-      !!(document.visibilityState !== 'hidden' && !document.hidden) &&
-      !!document.querySelector('.tg-upd');
+      !!(document.visibilityState !== 'hidden' && !document.hidden);
   }
 
   function stopBgPolling() {
@@ -408,6 +464,7 @@
         state.hasTotal = true;
         state.phase = 'downloaded';
         renderPanel();
+        setBarProgress();
         setBarText('安装包已下载，点「安装」');
         stopBgPolling();
         return env;
@@ -435,13 +492,17 @@
       if (d.state === 'running') {
         const total = Number(d.total) || 0;
         const n = Number(d.progress);
+        // 后端 bytes 字段：total 未知时作为"可见且随时间变化"的进度反馈。
+        state.bytes = Math.max(0, U.num(d.bytes) || 0);
         state.hasTotal = total > 0 && isFinite(n) && n >= 0;
         state.progress = state.hasTotal ? Math.max(0, Math.min(99, n)) : -1;
         updateProgressDom();
         const ver = String((state.meta && state.meta.version) || '');
         setBarText(state.hasTotal
           ? '后台下载中 v' + ver + ' · ' + Math.round(state.progress) + '%'
-          : '后台下载中 v' + ver + ' · 点此查看');
+          : (state.bytes > 0
+            ? '后台下载中 v' + ver + ' · 已下载 ' + U.fmtSize(state.bytes)
+            : '后台下载中 v' + ver + ' · 点此查看'));
         maybeStartPolling();
         return env;
       }
@@ -450,14 +511,17 @@
         if (d.verified) {
           state.progress = 100;
           state.hasTotal = true;
+          if (U.num(d.bytes) > 0) state.bytes = U.num(d.bytes);
           state.phase = 'downloaded';
           renderPanel();
+          setBarProgress();
           setBarText('安装包已下载，点「安装」');
           TG.toast('安装包已下载，点通知或面板安装');
         } else {
           state.phase = 'failed';
           state.error = '安装包校验失败，请重新下载';
           renderPanel();
+          setBarProgress();
           setBarText('安装包校验失败，请重新下载');
         }
         return env;
@@ -467,6 +531,7 @@
         state.phase = 'failed';
         state.error = '下载失败：' + String(d.reason || '网络异常');
         renderPanel();
+        setBarProgress();
         setBarText('下载失败，可换线路重试');
         return env;
       }
@@ -531,12 +596,15 @@
         return reader.read().then(function (step) {
           if (step.done) return;
           received += step.value ? step.value.byteLength : 0;
+          state.bytes = received;
           if (state.hasTotal) {
             state.progress = Math.min(99, (received / total) * 100);
           }
           if (state.phase === 'downloading') {
             updateProgressDom();
-            setBarText(state.hasTotal ? '正在下载 ' + Math.round(state.progress) + '%' : '正在下载…');
+            setBarText(state.hasTotal
+              ? '正在下载 ' + Math.round(state.progress) + '%'
+              : '正在下载 · 已下载 ' + U.fmtSize(received));
           }
           return pump();
         });
@@ -659,7 +727,7 @@
   });
 
   ui.on('update-later', function () {
-    stopBgPolling();   // 面板关闭：条件不再成立，立即停轮询（下载本身仍在系统里继续）
+    // 面板关闭不再停轮询：App 仍可见，顶部细条需继续刷新；切后台由 visibilitychange 停表。
     const top = ui.stack.top();
     if (top && top.name === 'sheet') ui.stack.pop();
   });

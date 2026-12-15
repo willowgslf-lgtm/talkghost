@@ -2488,6 +2488,17 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   font-weight: 600;
   cursor: pointer;
 }
+/* 后台下载：细条迷你进度。默认隐藏，仅 downloading 时点亮，不打开面板也能看到在动。 */
+.tg-updbar__mini {
+  display: none;
+  flex: 0 0 52px;
+  height: 3px;
+  background: var(--surface-3);
+  border-radius: var(--r-pill);
+  overflow: hidden;
+}
+.tg-updbar.is-downloading .tg-updbar__mini { display: block; }
+.tg-updbar__mini i { display: block; height: 100%; width: 0; background: var(--accent); }
 .tg-upd__head { font-size: calc(17px * var(--ui-scale, 1)); font-weight: 600; color: var(--text); }
 .tg-upd__meta {
   display: flex;
@@ -2512,6 +2523,22 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   overflow: hidden;
 }
 .tg-upd__progress i { display: block; height: 100%; width: 0; background: var(--accent); }
+/* total 未知（镜像代理无 Content-Length / DownloadManager 刚 enqueue）时，
+   用循环滑块代替恒 0% 死条；配合"已下载 N"字节文案，用户随时能看到进度在变化。 */
+@keyframes tg-progress-slide {
+  from { transform: translateX(-110%); }
+  to   { transform: translateX(300%); }
+}
+.tg-upd__progress.is-indeterminate i,
+.tg-updbar__mini.is-indeterminate i {
+  width: 34% !important;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: tg-progress-slide 1200ms ease-in-out infinite alternate;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tg-upd__progress.is-indeterminate i,
+  .tg-updbar__mini.is-indeterminate i { animation-duration: 2400ms; }
+}
 .tg-upd__hint { margin-top: var(--sp-2); font-size: calc(11px * var(--ui-scale, 1)); line-height: 1.6; color: var(--text-3); }
 .tg-upd__hint.is-warn { color: var(--warn); }
 .tg-upd .tg-btn + .tg-btn { margin-top: var(--sp-2); }

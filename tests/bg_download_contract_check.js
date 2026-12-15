@@ -254,12 +254,15 @@ async function main() {
     });
   }
 
-  // 6. 轮询四条件：面板关闭不轮询；隐藏停表；回前台恢复；终态停表
+  // 6. 轮询三条件：面板未开也轮询；隐藏停表；回前台恢复；终态停表
   {
     const h = harness();
     h.TG.update.init();                       // visibilitychange 在 init() 注册
     await h.TG.update.check(false);           // 面板未打开
-    check('面板未打开时不启动轮询', function () { assert.strictEqual(h.intervals.size, 0); });
+    check('面板未打开但 App 可见时仍轮询细条（进度可见性修复）', function () {
+      assert.strictEqual(h.intervals.size, 1, '可见 + downloading + bgMode 即应启动轮询');
+      assert.strictEqual([...h.intervals.values()][0].ms, 3000);
+    });
 
     h.openPanel();
     h.handlers['update-open']();
