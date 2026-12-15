@@ -43,6 +43,11 @@ SITE = "https://www.talkghost.com"
 REST = SITE + "/wp-json/"
 UA = "Mozilla/5.0 (compatible; TalkGhostLocalClient/1.0)"
 
+# 诊断上报抓终端公网 IP：由本地代理出网（WebView 无外部出口），短超时失败即降级。
+# 与 Router.kt 的 MY_IP_URL / MY_IP_TIMEOUT_MS / handleMyIp() 一一镜像。
+MY_IP_URL = "https://api.ipify.org?format=json"
+MY_IP_TIMEOUT = 4
+
 # 增量同步回退 HTML 列表页时抓取的分类（与 scripts/fetch_data.py 保持一致）
 SYNC_CATEGORIES = ("lingyishijian", "minjianqitan", "qinshenjingli", "weijiezhimi")
 
@@ -416,11 +421,12 @@ def request_remote(
     token: str | None = None,
     method: str | None = None,
     cookie: str | None = None,
+    timeout: float = 25,
 ):
     """转发到站点 REST API，返回 (status, parsed_body)。无请求体时用 GET，否则 POST。
 
     cookie 仅给日历签到链路用（站点 SSR 认 WordPress cookie，不认 Bearer）。
-    该参数有默认值，所有既有调用零改动。
+    timeout 只给 /api/myip 缩短（4s），既有调用用默认值 25s、零改动。
     """
     url = path if path.startswith("http") else REST + path.lstrip("/")
     body = None
@@ -435,7 +441,7 @@ def request_remote(
         headers["Cookie"] = cookie
     req = urllib.request.Request(url, data=body, headers=headers, method=method or "GET")
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, parse_json(raw)
     except urllib.error.HTTPError as e:
@@ -450,6 +456,22 @@ def parse_json(raw: str):
         return json.loads(raw)
     except Exception:  # noqa: BLE001
         return {"raw": raw[:200000]}
+
+
+def my_ip_payload() -> dict:
+    """GET /api/myip：诊断主动上报时抓一次公网 IP；失败降级 {ok:false}，不抛异常。
+
+    镜像 Kotlin Router.handleMyIp()：同一回显服务、同一 4s 超时、同一 IP 白名单。
+    """
+    status, parsed = request_remote(MY_IP_URL, timeout=MY_IP_TIMEOUT)
+    ip = ""
+    if 200 <= status < 300 and isinstance(parsed, dict):
+        candidate = str(parsed.get("ip") or "").strip()
+        if re.fullmatch(r"[0-9A-Fa-f:.]{1,45}", candidate):
+            ip = candidate
+    if ip:
+        return {"ok": True, "data": {"ip": ip}}
+    return {"ok": False, "data": {"ip": ""}, "message": "unavailable"}
 
 
 def classify_site_error(status: int, payload: object, has_token: bool = True) -> str:
@@ -1640,6 +1662,9 @@ class Handler(BaseHTTPRequestHandler):
                 out["expiresAt"] = _session_expires_at(float(entry["ts"]))
             self.send_json(out)
             return
+        if path == "/api/myip":
+            self.send_json(my_ip_payload())
+            return
         if path == "/api/tts/status":
             self.handle_tts_status()
             return
@@ -1654,6 +1679,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/app/version":
             self.send_json(app_version_payload())
+            return
+        if path == "/api/app/download-bg":
+            # Python / PWA 没有 DownloadManager：只做能力声明，前端据此回退旧流式下载。
+            self.send_json({
+                "ok": False,
+                "unsupported": True,
+                "message": "当前环境不支持后台下载",
+            })
+            return
+        if path == "/api/app/download-status":
+            self.send_json({"ok": False, "state": "missing", "unsupported": True})
             return
         if path == "/api/sync":
             qs = urllib.parse.parse_qs(parsed.query)

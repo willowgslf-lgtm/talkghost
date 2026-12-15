@@ -177,6 +177,14 @@ def print_report(raw: bytes, key: str, out: Optional[str]) -> None:
     except (ValueError, TypeError):
         pretty = text
     print(f"--- {key} ({len(raw)} bytes) ---")
+    # 主动上报会带 network.publicIp；单独摘一行便于快速核对，完整 JSON 仍照常打印。
+    try:
+        obj = json.loads(text)
+    except (ValueError, TypeError):
+        obj = None
+    network = obj.get("network") if isinstance(obj, dict) else None
+    if isinstance(network, dict) and network.get("publicIp"):
+        print(f"network.publicIp: {network.get('publicIp')}")
     print(pretty)
     if out:
         target = Path(out)

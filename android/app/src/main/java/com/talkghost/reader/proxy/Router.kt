@@ -3,8 +3,6 @@ package com.talkghost.reader.proxy
 import org.json.JSONArray
 import org.json.JSONObject
 import android.content.Context
-import android.content.Intent
-import androidx.core.content.FileProvider
 import com.talkghost.reader.tts.CompositeTtsEngine
 import java.io.File
 import java.io.FileInputStream
@@ -134,9 +132,12 @@ interface TtsEngine {
  * GET  /api/status          登录态
  * GET  /api/sync            增量同步（WP REST 优先，HTML 回退）
  * GET  /api/tts/status      TTS 能力探测
+ * GET  /api/myip            诊断上报抓终端公网 IP（仅用户主动上报时调，短超时失败降级）
  * GET  /api/rebirth-code    当前账号转生码（JSON 优先，HTML 回退，30 分钟缓存，?force=1 强制刷新）
  * GET  /api/article/<id>    单篇正文
  * GET  /api/author/<key>    作者资料 + 文章
+ * GET  /api/app/download-bg       启动系统后台下载（返回 downloadId，三重去重）
+ * GET  /api/app/download-status   回前台查后台下载进度（含完整性校验 verified）
  * POST /api/login           登录（转发 jwt-auth/v1/token，JWT 仅存内存，HttpOnly Cookie 会话）
  * POST /api/loginWithToken   QQ 网页授权：站点 b2_token 核验后换本机会话（HttpOnly Cookie）
  * POST /api/tts             Android 原生 TextToSpeech 合成（WAV 字节流，引擎不可用返回 503 降级）
@@ -155,6 +156,11 @@ class Router(
     private val appVersionCode: Int = 0,
     /** 应用上下文，用于 save-apk 落盘路径与 install 调起系统安装器。 */
     private val context: Context? = null,
+    /**
+     * 后台下载适配器：由 ProxyServer 在有 context 时注入 AndroidBgDownloader；
+     * 单测 / PWA 侧为 null，两条新路由据此返回 unsupported 让前端回退旧流式路径。
+     */
+    private val bgDownloader: BgDownloader? = null,
 ) {
 
     fun handle(req: Request): Response {
@@ -183,7 +189,10 @@ class Router(
                 req.path == "/api/app/download" -> handleAppDownload()
                 req.path == "/api/app/save-apk" -> handleSaveApk()
                 req.path == "/api/app/install" -> handleInstall()
+                req.path == "/api/app/download-bg" -> handleStartBgDownload(req.query)
+                req.path == "/api/app/download-status" -> handleBgDownloadStatus(req.query)
                 req.path == "/api/image" -> handleImage(req.query)
+                req.path == "/api/myip" -> handleMyIp()
                 ARTICLE_RE.matches(req.path) -> handleArticle(ARTICLE_RE.matchEntire(req.path)!!.groupValues[1])
                 AUTHOR_RE.matches(req.path) -> handleAuthor(AUTHOR_RE.matchEntire(req.path)!!.groupValues[1])
                 req.path.startsWith("/api/") -> Response.errorJson("不支持的 GET 接口", 404)
@@ -1356,6 +1365,35 @@ class Router(
     }
 
     /**
+     * GET /api/myip：给用户【主动上报诊断】补一个终端公网 IP（内部测试用）。
+     *
+     * WebView 里直接 fetch 外部 IP 服务会被本地代理拦住 / 无出口，所以由代理用现有
+     * RemoteFetcher 出网。短超时（4s），任何失败都降级成 {ok:false} 而不抛异常，
+     * 更不阻塞 /api/diag：前端拿到 ok:false 时照常上报，只把 IP 标成 unavailable。
+     */
+    private fun handleMyIp(): Response {
+        val ip = try {
+            val (status, text) = remote.httpGet(MY_IP_URL, MY_IP_TIMEOUT_MS)
+            if (status in 200..299) {
+                val parsed = try { JSONObject(text) } catch (_: Exception) { null }
+                val candidate = parsed?.optString("ip", "")?.trim().orEmpty()
+                if (IP_TEXT_RE.matches(candidate)) candidate else ""
+            } else ""
+        } catch (e: Exception) {
+            ""
+        }
+        return if (ip.isEmpty()) {
+            Response.json(obj {
+                put("ok", false); put("data", obj { put("ip", "") }); put("message", "unavailable")
+            })
+        } else {
+            Response.json(obj {
+                put("ok", true); put("data", obj { put("ip", ip) })
+            })
+        }
+    }
+
+    /**
      * POST /api/diag：先原子落 filesDir/diag/<traceId>.json，再 PUT 到 COS 私有目录。
      * 不要求登录（崩溃场景用户往往登不进），靠回环同源 + 512KB 上限 + 20 次/进程防滥用。
      * COS 密钥不进包：从 assets/diag-config.json 读（构建时由 CI 注入），缺配置就明确报错，绝不静默当成功。
@@ -2233,39 +2271,158 @@ class Router(
     }
 
     /**
+     * GET /api/app/download-bg：把下载驱动权交给系统 DownloadManager（Android 主路径）。
+     *
+     * 三重去重：① 目标文件已过 apkFileValid → cached；② 按版本记住的 downloadId 仍活动，
+     * 或 DownloadManager 里同 URI 的活动任务 → reused；③ 都没有才 enqueue。
+     *
+     * 关键：普通请求固定用首选镜像（不 rotate），否则 source 每次换前缀，findActive 按
+     * COLUMN_URI 精确匹配永远落空；只有显式换线路（?retry=1）才 rotate 到下一镜像。
+     * 无 bgDownloader（PWA / 单测 / 无 context）时返回 unsupported，前端回退旧流式下载。
+     */
+    private fun handleStartBgDownload(query: String): Response {
+        val bg = bgDownloader ?: return bgUnsupported()
+        val meta = resolveVersion()
+        val apkUrl = meta.optString("apkUrl", "")
+        // 非 http(s)（demo 的 /update/app.apk 等）不走系统下载器，交由旧流式路径兜底。
+        if (!apkUrl.startsWith("http")) return bgUnsupported("安装包暂未上传")
+
+        val retry = parseQuery(query)["retry"]?.firstOrNull() == "1"
+        val version = meta.optString("version", "unknown")
+        val expectedSize = meta.optLong("size", 0L)
+        val expectedSha = meta.optString("sha256", "")
+        val name = "talkghost-$version.apk"
+        val source = resolveApkSourceUrl(meta, version, rotate = retry)
+
+        // ① 已存在且校验通过的文件（含旧流式下载留下的包）：直接告诉前端可安装。
+        val target = bg.targetFile(version)
+        if (apkFileValid(target, expectedSize, expectedSha)) {
+            return Response.json(obj {
+                put("ok", true); put("downloadId", 0L); put("name", target.name)
+                put("size", target.length()); put("cached", true); put("reused", false)
+                put("source", apkUrl)
+            })
+        }
+        if (!retry) {
+            // ②a 先按版本找回在途任务：即便镜像列表升级导致 URI 前缀变化也不会重下。
+            val activeForVersion = bg.activeIdForVersion(version)
+            if (activeForVersion != null) {
+                return bgReused(activeForVersion, name, expectedSize, source)
+            }
+            // ②b 再按同 URI 的活动行复用（其它入口发起的任务）。
+            val active = bg.findActive(source)
+            if (active != null) return bgReused(active, name, expectedSize, source)
+        }
+        // ③ 新任务（或显式换线路）：enqueue 内部会取消旧 id 并清残包。
+        val id = try {
+            bg.enqueue(source, version, "TalkGhost 更新 v$version", name)
+        } catch (e: Exception) {
+            return Response.errorJson("后台下载启动失败：${e.message ?: e.javaClass.simpleName}", 502)
+        }
+        return Response.json(obj {
+            put("ok", true); put("downloadId", id); put("name", name)
+            put("size", expectedSize); put("cached", false); put("reused", false)
+            put("source", source)
+        })
+    }
+
+    /** 复用既有下载任务：downloadId 与首次入队一致，前端不会重新计时/重下。 */
+    private fun bgReused(id: Long, name: String, expectedSize: Long, source: String): Response =
+        Response.json(obj {
+            put("ok", true); put("downloadId", id); put("name", name)
+            put("size", expectedSize); put("cached", false); put("reused", true)
+            put("source", source)
+        })
+
+    /**
+     * GET /api/app/download-status?id=<long>：回前台查进度（前端不后台轮询）。
+     *
+     * id 省略时用 SharedPreferences 按版本记住的 id。running 的进度夹到 [0,99]，
+     * 总数未知时 -1；success 不等于可安装，必须再过 apkFileValid 才有 verified=true。
+     */
+    private fun handleBgDownloadStatus(query: String): Response {
+        val bg = bgDownloader ?: return bgUnsupported()
+        val qs = parseQuery(query)
+        val meta = resolveVersion()
+        val version = meta.optString("version", "unknown")
+        val id = qs["id"]?.firstOrNull()?.toLongOrNull() ?: 0L
+        val st = if (id > 0L) bg.status(id, version) else bg.statusForVersion(version)
+        if (st.state == BgStates.MISSING) {
+            return Response.json(obj {
+                put("ok", false); put("state", BgStates.MISSING)
+                put("message", "后台下载记录已丢失，请重新下载")
+            })
+        }
+        // 唯一完整性标准：与 install / save-apk 共用 apkFileValid。
+        val verified = st.state == BgStates.SUCCESS &&
+            apkFileValid(bg.targetFile(version), meta.optLong("size", 0L), meta.optString("sha256", ""))
+        // 契约在路由边界统一收口：running 恒 [0,99]，总数未知 -1，success 才 100。
+        val progress = if (st.state == BgStates.SUCCESS) 100
+        else if (st.progress < 0) -1
+        else st.progress.coerceIn(0, 99)
+        return Response.json(obj {
+            put("ok", true); put("state", st.state); put("progress", progress)
+            put("bytes", st.bytes); put("total", st.total); put("reason", st.reason)
+            put("name", st.name.ifEmpty { "talkghost-$version.apk" }); put("verified", verified)
+        })
+    }
+
+    /** 无原生下载适配器时的能力声明：HTTP 200 + {ok:false, unsupported:true}，前端据此回退。 */
+    private fun bgUnsupported(message: String = "当前环境不支持后台下载"): Response = Response.json(obj {
+        put("ok", false); put("unsupported", true); put("message", message)
+    })
+
+    /**
+     * COS 直链原样交给 DownloadManager；GitHub Release 大资产拼镜像直链。
+     *
+     * 同一版本必须用同一镜像：按 version.hashCode() 稳定选线路，绝不用全局游标，
+     * 否则每次请求 source 都换前缀，findActive 按 COLUMN_URI 精确匹配必然落空、
+     * 重复 enqueue 会把在途下载 cancel 掉并从 0 重下。只有显式换线路（retry）
+     * 才前进到下一镜像。
+     */
+    private fun resolveApkSourceUrl(meta: JSONObject, version: String, rotate: Boolean = false): String {
+        val url = meta.optString("apkUrl", "")
+        if (!DownloadMirror.isLargeAsset(url)) return url
+        val mirrors = mirrorsOf(meta)
+        if (mirrors.isEmpty()) return url
+        val index = if (rotate) {
+            ((DownloadMirror.rotate() + 1) and Int.MAX_VALUE) % mirrors.size
+        } else {
+            (version.hashCode() and Int.MAX_VALUE) % mirrors.size
+        }
+        return DownloadMirror.rewrite(url, mirrors[index])
+    }
+
+    /**
      * GET /api/app/install：调起系统安装器安装已下载的 APK。
      *
-     * 校验 cacheDir/apk/talkghost-<version>.apk 存在且大小与 version.json 一致后，
-     * 通过 FileProvider 授权 URI，发起 ACTION_VIEW Intent 调起系统安装器。
+     * 响应契约不变；文件查找改为 ApkInstaller.targetFile()（新目录优先、legacy 兜底），
+     * 校验与 FileProvider 授权统一委托 ApkInstaller，避免两套标准。
      */
     private fun handleInstall(): Response {
         val ctx = context ?: return Response.errorJson("原生上下文不可用", 500)
         val meta = resolveVersion()
         val version = meta.optString("version", "unknown")
         val expectedSize = meta.optLong("size", 0L)
+        val expectedSha = meta.optString("sha256", "")
 
-        val apkFile = File(ctx.cacheDir, "apk/talkghost-$version.apk")
+        val apkFile = ApkInstaller.targetFile(ctx, version)
         if (!apkFile.exists()) {
             return Response.errorJson("安装包尚未下载，请先下载", 404)
         }
-        if (!apkFileValid(apkFile, expectedSize, meta.optString("sha256", ""))) {
+        if (!ApkInstaller.valid(apkFile, expectedSize, expectedSha)) {
             return Response.errorJson("安装包校验失败，请换线路重新下载", 500)
         }
 
-        // FileProvider 授权 URI（Manifest 已注册，file_paths.xml 已授权 cache-path）
-        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", apkFile)
-        val installIntent = Intent(Intent.ACTION_VIEW)
-        installIntent.setDataAndType(uri, "application/vnd.android.package-archive")
-        // 0x10000000 = FLAG_ACTIVITY_NEW_TASK：ctx 来自 applicationContext（非 Activity），
-        // targetSdk>=29 时从非 Activity Context 启动 Activity 必须带此标志，否则抛
-        // AndroidRuntimeException 被下方 catch 吞掉返回 500 → 安装永远失败。
-        // 0x1 = FLAG_GRANT_READ_PERMISSION，授予系统安装器读取 FileProvider URI 的权限。
-        installIntent.addFlags(0x10000000 or 0x1)
-        try {
-            ctx.startActivity(installIntent)
-            return Response.json(obj { put("ok", true) })
+        // size/sha 已在上方校验过，这里只做 FileProvider 授权 + 调起（避免 195MB 文件重复算 SHA）。
+        return try {
+            if (ApkInstaller.install(ctx, apkFile, 0L, "")) {
+                Response.json(obj { put("ok", true) })
+            } else {
+                Response.errorJson("无法调起系统安装器", 500)
+            }
         } catch (e: Exception) {
-            return Response.errorJson("无法调起系统安装器：${e.message ?: e.javaClass.simpleName}", 500)
+            Response.errorJson("无法调起系统安装器：${e.message ?: e.javaClass.simpleName}", 500)
         }
     }
 
@@ -2277,6 +2434,13 @@ class Router(
     private var versionCacheAt = 0L
 
     companion object {
+        /** 公网 IP 回显服务（只对 /api/myip 用；代理出网，WebView 自身无外部出口）。 */
+        private const val MY_IP_URL = "https://api.ipify.org?format=json"
+        /** IP 抓取超时（ms）：抓不到就降级为空，绝不拖住诊断上报。 */
+        private const val MY_IP_TIMEOUT_MS = 4000
+        /** IP 文本白名单：IPv4 / IPv6 的字符集合，长度 ≤45，杜绝回显任意文本。 */
+        private val IP_TEXT_RE = Regex("[0-9A-Fa-f:.]{1,45}")
+
         private val ARTICLE_RE = Regex("/api/article/(\\d+)")
         // \w 为 ASCII 语义（与未编码路径下 Python \w 的实际匹配面一致：字母/数字/下划线）
         private val AUTHOR_RE = Regex("/api/author/([\\w-]+)")
@@ -2486,14 +2650,14 @@ class Router(
     }
 }
 
-/** APK 大小容差，供顶层校验函数与 Router 内部共用。 */
-private const val APK_SIZE_TOLERANCE = 256L * 1024L
+/** APK 大小容差，供 Router 与 ApkInstaller 共用同一份校验标准。 */
+internal const val APK_SIZE_TOLERANCE = 256L * 1024L
 
 /**
  * APK 完整性校验：size 必须在容差内，且 sha256（若提供）逐字节匹配。
  * 只有校验通过的文件才允许落地为可安装 APK。
  */
-private fun apkFileValid(file: File, expectedSize: Long, expectedSha256: String): Boolean {
+internal fun apkFileValid(file: File, expectedSize: Long, expectedSha256: String): Boolean {
     if (!file.exists() || !file.isFile || file.length() <= 0L) return false
     if (expectedSize > 0L && Math.abs(file.length() - expectedSize) > APK_SIZE_TOLERANCE) return false
     if (expectedSha256.isBlank()) return true
@@ -2515,7 +2679,7 @@ private fun apkFileValid(file: File, expectedSize: Long, expectedSha256: String)
 }
 
 /** 校验通过的 .part 落名为目标 APK；目标已存在时先移除（Windows renameTo 不覆盖）。 */
-private fun promoteApk(part: File, target: File): Boolean {
+internal fun promoteApk(part: File, target: File): Boolean {
     if (!part.exists()) return false
     if (target.exists() && !target.delete()) return false
     if (part.renameTo(target)) return true

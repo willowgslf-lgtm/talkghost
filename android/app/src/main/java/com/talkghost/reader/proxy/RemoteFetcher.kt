@@ -37,6 +37,15 @@ interface RemoteFetcher {
     /** GET 一个页面，返回 (status, text)。 */
     fun httpGet(url: String): Pair<Int, String>
 
+    /**
+     * 同 [httpGet]，但允许指定连接 / 读取超时（毫秒）。
+     *
+     * 用于「用户主动上报诊断」抓公网 IP：抓取必须短超时且失败即降级，
+     * 绝不能拖住同源的 /api/diag 上报。默认实现忽略超时参数、复用 [httpGet]，
+     * 既有 fake 与调用方因此零改动。
+     */
+    fun httpGet(url: String, timeoutMs: Int): Pair<Int, String> = httpGet(url)
+
     /** 转发到站点端点，返回原始字节（用于 /api/tts 音频流等小二进制响应）。无请求体时用 GET，否则 POST。 */
     fun requestBinary(path: String, data: Map<String, String>?, token: String?): Pair<Int, ByteArray>
 
@@ -105,7 +114,7 @@ class RemoteBinaryStream(
  * GitHub Releases 下载镜像轮换与 URL 改写。
  *
  * 背景：COS 欠费曾让老用户更新链路全断；3.2.0 起内置更新源改为 GitHub Releases，
- * 并内置三个免费镜像做加速/容灾。version.json 等小文件保持直连（实测稳定），
+ * 并内置六个经实测可用的免费镜像做加速/容灾。version.json 等小文件保持直连（实测稳定），
  * 只有发布资产（APK 等大文件）走镜像。
  *
  * cursor 每次请求递增：前端「换线路重试」再次请求时自动落到下一镜像，用户零操作。
@@ -115,11 +124,23 @@ object DownloadMirror {
     const val KEY_MIRRORS = "tg_mirrors"
     const val KEY_RANGE_START = "tg_range_start"
 
-    /** 内置默认镜像，与 version.json 的 mirrors 字段保持一致。 */
+    /**
+     * 内置默认镜像（按稳定性排序），version.json 若下发 mirrors 字段则以远端为准。
+     *
+     * 2026-12-15 主理人对 v3.3.8 真实 Release APK 做 HEAD/Range 实测：
+     *   ✅ gh-proxy.com / gh-proxy.org（官方主站与 2025-11 启用的统一业务域名，均 206）
+     *   ✅ xsadwsd.kdns.fr / github.ednovas.xyz / tvv.tw / fastgit.cc（备用，均 206）
+     *   ❌ ghproxy.net（000 连不上）、ghproxy.imciel.com（403）已从列表移除
+     *   ⚠️ ghfast.top 虽本机 206 但社区实测不稳，也已移除。
+     * 后台下载经 Router.resolveApkSourceUrl() 用本列表轮换，坏线路会直接导致下载失败。
+     */
     val DEFAULT_MIRRORS: List<String> = listOf(
-        "https://ghfast.top/",
         "https://gh-proxy.com/",
-        "https://ghproxy.net/",
+        "https://gh-proxy.org/",
+        "https://xsadwsd.kdns.fr/",
+        "https://github.ednovas.xyz/",
+        "https://tvv.tw/",
+        "https://fastgit.cc/",
     )
 
     private val cursor = AtomicInteger(0)
@@ -149,7 +170,7 @@ object DownloadMirror {
         return !path.endsWith("version.json")
     }
 
-    /** 前置镜像前缀：https://ghfast.top/ + https://github.com/... → 可用加速直链。 */
+    /** 前置镜像前缀：https://gh-proxy.com/ + https://github.com/... → 可用加速直链。 */
     fun rewrite(url: String, mirror: String): String {
         if (!isLargeAsset(url)) return url
         val prefix = mirror.trim().trimEnd('/')
@@ -251,12 +272,15 @@ class HttpRemoteClient : RemoteFetcher {
         }
     }
 
-    override fun httpGet(url: String): Pair<Int, String> {
+    /** 保留原行为：站点抓取仍是 25s；只有显式传 timeoutMs 的调用（IP 抓取）才缩短。 */
+    override fun httpGet(url: String): Pair<Int, String> = httpGet(url, 25000)
+
+    override fun httpGet(url: String, timeoutMs: Int): Pair<Int, String> {
         val conn = URL(url).openConnection() as HttpURLConnection
         try {
             conn.requestMethod = "GET"
-            conn.connectTimeout = 25000
-            conn.readTimeout = 25000
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
             conn.setRequestProperty("User-Agent", SiteConfig.UA)
             conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")

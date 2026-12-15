@@ -2,4 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
+    <!-- 后台下载落到应用专属外部目录（Download/），需授权 FileProvider 给系统安装器读取 -->
+    <external-files-path name="apk_downloads" path="Download/" />
 </paths>

@@ -27,6 +27,7 @@
 
   const CHECK_DELAY = 5000;
   const CHECK_INTERVAL_LABEL = '已最新';
+  const BG_POLL_MS = 3000;
 
   const state = {
     phase: 'idle',
@@ -36,8 +37,13 @@
     cached: false,       // 原生返回的缓存命中标记
     waiting: false,      // PWA 有 waiting worker
     manual: false,
-    hasTotal: false      // 下载总大小是否已知（Content-Length / meta.size）
+    hasTotal: false,     // 下载总大小是否已知（Content-Length / meta.size）
+    // 两个正交字段：状态枚举 idle|checking|latest|available|downloading|failed|downloaded 不变。
+    bgMode: false,       // true = 系统 DownloadManager 驱动（Android）；false = 旧流式路径
+    bgId: 0              // 当前 DownloadManager downloadId
   };
+  let bgTimer = null;   // 仅「可见 + 面板打开 + downloading + bgMode」时才存在
+  let notifyAsked = false;
 
   /* ==========================================================================
    * 1. 本机版本
@@ -152,7 +158,11 @@
       action = '<div class="tg-upd__progress"><i id="tg-upd-bar" style="width:' +
         (state.hasTotal ? pct : 0) + '%"></i></div>' +
         '<div class="tg-upd__hint" id="tg-upd-hint-text">' +
-        (state.hasTotal ? '正在下载 ' + pct + '%' : '正在下载…') + '</div>';
+        (state.hasTotal ? '正在下载 ' + pct + '%' : '正在下载…') + '</div>' +
+        (state.bgMode
+          ? '<div class="tg-upd__hint">后台下载中 v' + esc(String(m.version || '')) +
+            ' · 可切到其他应用，完成后点通知安装</div>'
+          : '');
     } else if (state.phase === 'failed') {
       action = '<button class="tg-btn tg-btn--primary tg-btn--block" type="button" data-action="update-download">重新下载</button>' +
         '<button class="tg-btn tg-btn--block" type="button" data-action="update-retry-line">换线路重试</button>' +
@@ -214,7 +224,9 @@
     const bar = document.getElementById('tg-upd-bar');
     if (bar) bar.style.width = (state.hasTotal ? pct : 0) + '%';
     const hint = document.getElementById('tg-upd-hint-text');
-    if (hint) hint.textContent = state.hasTotal ? '正在下载 ' + pct + '%' : '正在下载…';
+    if (hint) hint.textContent = state.hasTotal
+      ? '正在下载 ' + pct + '%'
+      : (state.bgMode ? '后台下载中…' : '正在下载…');
   }
 
   function openPanel() {
@@ -224,6 +236,11 @@
     }
     renderPanel();
     ui.stack.push('sheet', { kind: 'update' });
+    // 打开面板是三个查询时机之一：立刻查一次，并在四条件成立时启动轻轮询。
+    if (state.bgMode && state.phase === 'downloading') {
+      refreshBgProgress();
+      maybeStartPolling();
+    }
   }
 
   /* ==========================================================================
@@ -270,10 +287,170 @@
   }
 
   /* ==========================================================================
-   * 5. 下载
+   * 5. 下载（Android 主路径 = 系统 DownloadManager；其余回退旧流式）
    * ========================================================================== */
 
-  function download() {
+  /** 只有 http(s) 直链才交给系统下载器；相对路径 / demo 路径一律走旧流式。 */
+  function isBgEligible() {
+    return /^https?:\/\//i.test(String((state.meta && state.meta.apkUrl) || ''));
+  }
+
+  /** 首次点更新时申请通知权限；拒绝也照常下载，只是没有通知栏进度。 */
+  function askNotifyOnce() {
+    if (notifyAsked) return;
+    notifyAsked = true;
+    try {
+      if (window.TGNative && typeof window.TGNative.requestNotifyPermission === 'function') {
+        window.TGNative.requestNotifyPermission();
+      }
+    } catch (err) {
+      /* 非 Capacitor 环境 / 老壳没有该桥：忽略 */
+    }
+  }
+
+  /** 四条件同时成立才轮询：后台驱动 + downloading + 页面可见 + 更新面板打开。 */
+  function shouldPoll() {
+    return state.bgMode && state.phase === 'downloading' &&
+      !!(document.visibilityState !== 'hidden' && !document.hidden) &&
+      !!document.querySelector('.tg-upd');
+  }
+
+  function stopBgPolling() {
+    if (bgTimer !== null) {
+      clearInterval(bgTimer);
+      bgTimer = null;
+    }
+  }
+
+  function maybeStartPolling() {
+    if (bgTimer !== null && shouldPoll()) return;
+    stopBgPolling();
+    if (!shouldPoll()) return;
+    bgTimer = setInterval(function () {
+      // 条件随时可能失效（隐藏 / 关面板 / 到终态），每拍复查，绝不后台空转。
+      if (!shouldPoll()) { stopBgPolling(); return; }
+      refreshBgProgress();
+    }, BG_POLL_MS);
+  }
+
+  /** 新 download() 只做编排；系统下载器不可用或非 http(s) 时回退逐字保留的 downloadStream()。 */
+  function download(retry) {
+    const meta = state.meta;
+    if (!meta || !meta.apkUrl) {
+      TG.toast('安装包暂未上传', 'warn');
+      return;
+    }
+    stopBgPolling();
+    state.bgMode = false;
+    state.bgId = 0;
+    if (!isBgEligible()) {
+      downloadStream();
+      return;
+    }
+    startBgDownload(!!retry);
+  }
+
+  /** 发起 / 复用系统后台下载；unsupported 或任何错误都回退旧流式路径。 */
+  function startBgDownload(retry) {
+    askNotifyOnce();
+    // 普通触发不带参数（同一版本锁定同一镜像，重复点击可复用在途任务）；
+    // 只有「换线路重试」带 retry=1，才让原生前进到下一镜像并清残包。
+    const path = '/api/app/download-bg' + (retry ? '?retry=1' : '');
+    return TG.api.get(path).then(function (env) {
+      const d = env && env.data;
+      // 注意：HTTP 200 + {ok:false, unsupported:true} 在 api.js 里会是 env.ok=true，
+      // 因此必须同时检查 data.ok / data.unsupported，否则 PWA 会误进后台分支。
+      if (!env || !env.ok || !d || !d.ok || d.unsupported) {
+        downloadStream();
+        return env;
+      }
+      state.bgMode = true;
+      state.bgId = Number(d.downloadId) || 0;
+      state.phase = 'downloading';
+      state.progress = 0;
+      state.error = '';
+      state.cached = !!d.cached;
+      state.hasTotal = Number(d.size) > 0;
+      const ver = String((state.meta && state.meta.version) || '');
+      showBar((d.cached ? '安装包已缓存' : '后台下载中') + ' v' + ver + ' · 点此查看');
+      renderPanel();
+      if (d.cached && Number(d.downloadId) === 0) {
+        // 文件已过原生校验：不轮询，直接置为可安装。
+        state.progress = 100;
+        state.hasTotal = true;
+        state.phase = 'downloaded';
+        renderPanel();
+        setBarText('安装包已下载，点「安装」');
+        stopBgPolling();
+        return env;
+      }
+      refreshBgProgress();
+      maybeStartPolling();
+      return env;
+    }).catch(function () {
+      downloadStream();
+      return null;
+    });
+  }
+
+  /** 回前台 / 打开面板 / 面板可见时查一次进度；终态立即停轮询。 */
+  function refreshBgProgress() {
+    if (!state.bgMode || state.phase !== 'downloading') return Promise.resolve(null);
+    const id = state.bgId > 0 ? '?id=' + encodeURIComponent(String(state.bgId)) : '';
+    return TG.api.get('/api/app/download-status' + id).then(function (env) {
+      const d = env && env.ok ? (env.data || {}) : ((env && env.data) || {});
+      if (!env || !env.ok || d.state === 'missing') {
+        if (d.state === 'missing') TG.toast('记录已丢失，请重新下载', 'warn');
+        stopBgPolling();
+        return env;
+      }
+      if (d.state === 'running') {
+        const total = Number(d.total) || 0;
+        const n = Number(d.progress);
+        state.hasTotal = total > 0 && isFinite(n) && n >= 0;
+        state.progress = state.hasTotal ? Math.max(0, Math.min(99, n)) : -1;
+        updateProgressDom();
+        const ver = String((state.meta && state.meta.version) || '');
+        setBarText(state.hasTotal
+          ? '后台下载中 v' + ver + ' · ' + Math.round(state.progress) + '%'
+          : '后台下载中 v' + ver + ' · 点此查看');
+        maybeStartPolling();
+        return env;
+      }
+      if (d.state === 'success') {
+        stopBgPolling();
+        if (d.verified) {
+          state.progress = 100;
+          state.hasTotal = true;
+          state.phase = 'downloaded';
+          renderPanel();
+          setBarText('安装包已下载，点「安装」');
+          TG.toast('安装包已下载，点通知或面板安装');
+        } else {
+          state.phase = 'failed';
+          state.error = '安装包校验失败，请重新下载';
+          renderPanel();
+          setBarText('安装包校验失败，请重新下载');
+        }
+        return env;
+      }
+      if (d.state === 'failed') {
+        stopBgPolling();
+        state.phase = 'failed';
+        state.error = '下载失败：' + String(d.reason || '网络异常');
+        renderPanel();
+        setBarText('下载失败，可换线路重试');
+        return env;
+      }
+      return env;
+    }).catch(function () {
+      // 查询失败不中断下载：系统仍在下，下次可见 / 面板轮询再查。
+      return null;
+    });
+  }
+
+  /** 旧流式下载（原 download() 逐字保留）：PWA / Python / demo / unsupported 回退。 */
+  function downloadStream() {
     const meta = state.meta;
     if (!meta || !meta.apkUrl) {
       TG.toast('安装包暂未上传', 'warn');
@@ -417,10 +594,11 @@
     download();
   });
 
-  // 换线路重试：原生下载器每次请求自动轮换到下一个镜像，残包走 Range 续传，用户零操作
+  // 换线路重试：后台路径带 retry=1，Router 才轮换镜像并清残包；旧路径仍走 Range 续传
   ui.on('update-retry-line', function () {
+    stopBgPolling();
     TG.toast('正在切换下载线路重试…');
-    download();
+    download(true);
   });
 
   ui.on('update-install', function () {
@@ -438,6 +616,7 @@
   });
 
   ui.on('update-later', function () {
+    stopBgPolling();   // 面板关闭：条件不再成立，立即停轮询（下载本身仍在系统里继续）
     const top = ui.stack.top();
     if (top && top.name === 'sheet') ui.stack.pop();
   });
@@ -456,7 +635,20 @@
       return state.meta;
     },
     localVersion: localVersion,
+    /** 原生回跳时可调用：只查一次进度，不主动打开面板。 */
+    refresh: refreshBgProgress,
     init: function () {
+      // 回前台是三个查询时机之一；隐藏时绝不留后台轮询。
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden || document.visibilityState === 'hidden') {
+          stopBgPolling();
+          return;
+        }
+        if (state.bgMode && state.phase === 'downloading') {
+          refreshBgProgress();
+          maybeStartPolling();
+        }
+      });
       // QA 注入：?demo=update 伪造一个可用更新（只在调试入口生效）
       const q = (function () {
         try {

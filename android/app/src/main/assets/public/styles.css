@@ -1033,6 +1033,10 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 /* 消息通知层：与搜索同级，必须 flex 才能让 .tg-msg 撑满并提供返回按钮 */
 .tg-layer--message { z-index: var(--z-search); }
 .tg-layer--message.is-open { display: flex; flex-direction: column; }
+/* 与根目录 styles.css 同源：消息层专属顶部安全区。
+   --msg-safe-top 由 MainActivity 注入 = --sat + 常驻胶囊避让量（仅消息层引用）。
+   本份是随包资源，补齐以防直接 gradle 出包时漏掉 cap:sync；其它层一律不动。 */
+.tg-layer--message { padding-top: var(--msg-safe-top, var(--safe-top)); }
 .tg-layer--comments.is-open,
 .tg-layer--player.is-open { display: block; }
 .tg-bar {

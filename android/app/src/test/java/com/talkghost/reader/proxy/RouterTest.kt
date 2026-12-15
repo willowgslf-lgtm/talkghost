@@ -88,6 +88,60 @@ class RouterTest {
         assertTrue(out.isNull("user"))
     }
 
+    // ---------- /api/myip：诊断主动上报抓公网 IP ----------
+
+    @Test
+    fun myIpSuccess() {
+        val remote = FakeRemote()
+        remote.getHandler = { url ->
+            assertEquals("https://api.ipify.org?format=json", url)
+            200 to """{"ip":"203.0.113.42"}"""
+        }
+        val res = router(remote).handle(req("GET", "/api/myip"))
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertTrue(out.getBoolean("ok"))
+        assertEquals("203.0.113.42", out.getJSONObject("data").getString("ip"))
+    }
+
+    @Test
+    fun myIpFailureDegrades() {
+        val remote = FakeRemote()
+        remote.getHandler = { _ -> 502 to "offline" }
+        val res = router(remote).handle(req("GET", "/api/myip"))
+        // 失败仍 HTTP 200 + ok:false，前端照常上报诊断，只把 IP 标 unavailable。
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertFalse(out.getBoolean("ok"))
+        assertEquals("", out.getJSONObject("data").getString("ip"))
+    }
+
+    @Test
+    fun bgDownloadRoutesUnsupportedWithoutContext() {
+        val r = router(FakeRemote())
+        val start = r.handle(req("GET", "/api/app/download-bg"))
+        assertEquals(200, start.status)
+        val startOut = JSONObject(String(start.body, Charsets.UTF_8))
+        assertFalse(startOut.getBoolean("ok"))
+        assertTrue(startOut.getBoolean("unsupported"))
+
+        val status = r.handle(req("GET", "/api/app/download-status", query = "id=123"))
+        assertEquals(200, status.status)
+        val statusOut = JSONObject(String(status.body, Charsets.UTF_8))
+        assertFalse(statusOut.getBoolean("ok"))
+        assertTrue(statusOut.getBoolean("unsupported"))
+    }
+
+    @Test
+    fun myIpRejectsGarbageEcho() {
+        val remote = FakeRemote()
+        remote.getHandler = { _ -> 200 to """{"ip":"<script>alert(1)</script>"}""" }
+        val res = router(remote).handle(req("GET", "/api/myip"))
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertFalse(out.getBoolean("ok"))
+    }
+
     @Test
     fun loginSuccessFullFlow() {
         val remote = FakeRemote()

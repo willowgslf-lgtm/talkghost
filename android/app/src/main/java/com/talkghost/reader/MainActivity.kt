@@ -1,8 +1,11 @@
 package com.talkghost.reader
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.webkit.JavascriptInterface
@@ -10,10 +13,12 @@ import android.webkit.ValueCallback
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.getcapacitor.BridgeActivity
 import com.getcapacitor.CapConfig
+import com.talkghost.reader.proxy.ApkInstaller
 import com.talkghost.reader.proxy.TalkGhostProxy
 import org.json.JSONObject
 
@@ -63,6 +68,19 @@ class MainActivity : BridgeActivity() {
         private const val MAX_BAR_INSET_DP = 48f
 
         /**
+         * 系统级常驻悬浮胶囊（原子通知 / 灵动岛样式）从状态栏底部继续向下占用的高度（dp）。
+         *
+         * vivo V2429A / Android 16 实测：该胶囊一直常驻（有封面 + 声波），且【不在】
+         * systemBars | displayCutout 的 inset 内，所以 --sat 算不到它，消息页顶栏
+         * （返回 / 标题 / 一键已读）被整条盖住。只有消息页需要额外避让：
+         * 全局 --safe-top 一旦加大，首页 / 阅读页 / 我的都会出现大片空白（旧版踩过坑）。
+         */
+        private const val MSG_ISLAND_EXTRA_DP = 40
+
+        /** 消息层顶部安全区上限（dp）：状态栏 48 + 胶囊 40 = 88，96 留给异常 cutout 余量。 */
+        private const val MAX_MSG_SAFE_DP = 96
+
+        /**
          * 根页面「连续两次返回」的最大间隔（ms）。小于该值才认为用户确实想退出，
          * 避免全面屏手势误触直接清后台。
          */
@@ -70,6 +88,15 @@ class MainActivity : BridgeActivity() {
 
         /** QQ 网页授权登录 Activity 的 requestCode。 */
         private const val REQ_QQ_LOGIN = 3021
+
+        /** 后台下载完成通知的 PendingIntent 标记：带它即直接调起安装器（不经 WebView）。 */
+        internal const val EXTRA_OPEN_INSTALL = "tg_open_install"
+
+        /** 通知对应的版本号，用于定位 talkghost-<v>.apk。 */
+        internal const val EXTRA_INSTALL_VERSION = "tg_install_version"
+
+        /** Android 13+ POST_NOTIFICATIONS 动态申请 requestCode。 */
+        private const val REQ_NOTIFY = 3022
     }
 
     /** 上一次「在根页面收到返回」的时间戳（单调时钟，毫秒）；0 表示尚未记录。 */
@@ -147,6 +174,15 @@ class MainActivity : BridgeActivity() {
                         )
                     }
                 }
+
+                /**
+                 * 首次点「立即更新」时申请通知权限（Android 13+）。
+                 * 拒绝也照常下载，只是没有通知栏进度；回本页看即可，绝不因此中断下载。
+                 */
+                @JavascriptInterface
+                fun requestNotifyPermission() {
+                    runOnUiThread { askNotifyPermission() }
+                }
             }, "TGNative")
             wv.postDelayed({ injectInsets(wv, cachedTop, cachedBottom) }, 600)
         }
@@ -174,6 +210,50 @@ class MainActivity : BridgeActivity() {
         // 注册返回键回调：拦截默认清后台行为，改为关层 / 退出确认
         onBackPressedDispatcher.addCallback(this, exitCallback)
         applySystemBarInsets()
+        // 冷启动时点「下载完成」通知：Activity 由 PendingIntent 新建，入口在 onCreate。
+        handleApkInstallIntent(intent)
+    }
+
+    /** singleTask 已在栈中时，点通知走 onNewIntent（不会重新 onCreate）。 */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleApkInstallIntent(intent)
+    }
+
+    /** 通知栏点击 → 校验已下载 APK → 直接调起系统安装器，无需回 WebView 点按钮。 */
+    private fun handleApkInstallIntent(intent: Intent) {
+        if (!intent.getBooleanExtra(EXTRA_OPEN_INSTALL, false)) return
+        val version = intent.getStringExtra(EXTRA_INSTALL_VERSION).orEmpty()
+        if (version.isEmpty()) return
+        val file = ApkInstaller.targetFile(applicationContext, version)
+        if (!file.exists()) {
+            Toast.makeText(this, "安装包尚未下载完成，请回应用查看进度", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // ApkInstaller 内部按内置 version.json 再过一次 apkFileValid + FileProvider 授权。
+        if (!ApkInstaller.install(applicationContext, file)) {
+            Toast.makeText(this, "安装包校验失败，请重新下载", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Android 13+ 通知权限；低于 33 不需动态申请，拒绝也不影响 DownloadManager 工作。 */
+    private fun askNotifyPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_NOTIFY) return
+        // 授权与否都不弹二次说明：DownloadManager 不依赖通知权限，UI 已有「回本页查看进度」文案。
     }
 
     /**
@@ -207,7 +287,10 @@ class MainActivity : BridgeActivity() {
     }
 
     /**
-     * 注入 --sat / --sab 到 :root（单位必须是 css px / dp，调用方已完成换算）。
+     * 注入 --sat / --sab / --msg-safe-top 到 :root（单位必须是 css px / dp，调用方已换算）。
+     *
+     * --msg-safe-top 只给消息层用（CSS 里仅 .tg-layer--message 引用）：= --sat + 胶囊避让量，
+     * 夹到 96dp。系统常驻胶囊不计入 systemBars inset，靠全局 --safe-top 避让会波及其它页面。
      * 注入的 JS 自带 DOMContentLoaded / load 兜底：
      * 即使 insets 在页面加载前到达，也会在页面就绪后自动生效。
      */
@@ -215,11 +298,14 @@ class MainActivity : BridgeActivity() {
         cachedTop = top
         cachedBottom = bottom
         insetsApplied = true
+        // 消息层专属顶部安全区：sat + 40dp 胶囊高度，上限 96dp；仅变量注入，不改 --sat 本身。
+        val msgSafeTop = (top + MSG_ISLAND_EXTRA_DP).coerceAtMost(MAX_MSG_SAFE_DP)
         val js = "(function(){" +
-            "var t='$top',b='$bottom';" +
+            "var t='$top',b='$bottom',m='$msgSafeTop';" +
             "function a(){" +
             "document.documentElement.style.setProperty('--sat', t+'px');" +
             "document.documentElement.style.setProperty('--sab', b+'px');" +
+            "document.documentElement.style.setProperty('--msg-safe-top', m+'px');" +
             "}" +
             "if(document.readyState==='complete'||document.readyState==='interactive'){a();}" +
             "else{window.addEventListener('DOMContentLoaded',a);window.addEventListener('load',a);}" +

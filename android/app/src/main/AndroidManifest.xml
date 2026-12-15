@@ -36,6 +36,20 @@
             android:screenOrientation="portrait"
             android:theme="@style/AppTheme.NoActionBar" />
 
+        <!-- 后台下载完成：发一条带 FLAG_IMMUTABLE PendingIntent 的「点击安装」通知。
+             DownloadManager.Request 无 setContentIntent，故用官方推荐的完成广播接收器。 -->
+        <!-- exported=true 必需：ACTION_DOWNLOAD_COMPLETE 由 DownloadProvider（android.media
+             特权 UID）发出，exported=false 的非导出接收器收不到跨 UID 广播。
+             signature 级权限把发送方限制为系统 DownloadProvider，第三方 App 无法伪造。 -->
+        <receiver
+            android:name=".proxy.DownloadCompleteReceiver"
+            android:exported="true"
+            android:permission="android.permission.SEND_DOWNLOAD_COMPLETED_INTENTS">
+            <intent-filter>
+                <action android:name="android.intent.action.DOWNLOAD_COMPLETE" />
+            </intent-filter>
+        </receiver>
+
         <!-- 3.0.5 播放闪退根治：Sherpa-ONNX 63MB 模型与 native 推理缓冲区隔离在此进程。
              native malloc 失败 / OOM killer 最多杀掉 :tts，主进程 WebView 与本地代理存活。 -->
         <service
@@ -60,6 +74,8 @@
     <!-- 离线/在线判定（断网时禁用签到、点赞、评论等写操作） -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Android 13+ 后台下载完成通知；拒绝也照常下载，只是没有通知栏进度 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 3.0.8 修复「点安装无法触发安装」：Android 6.0+ 应用内安装 APK 必须声明此权限，
          缺失时系统安装器收到 ACTION_VIEW 会静默拒绝（不弹窗也不报错），导致点了安装没反应。 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />

@@ -17,6 +17,8 @@
   const MAX_BYTES = 1024 * 1024;
   const MAX_AGE = 7 * 24 * 3600 * 1000;
   const MAX_QUEUE = 5;
+  // 公网 IP 抓取的前端兜底超时（代理侧已 4s，这里再兜一层防请求悬挂）。
+  const IP_TIMEOUT_MS = 4500;
 
   let errors = [];
   let http = [];
@@ -225,9 +227,44 @@
     write(QUEUE_KEY, q);
   }
 
+  /**
+   * 抓一次终端公网 IP（仅用户主动点「一键上报」时调用，best-effort）。
+   * 前端只请求同源本地代理 /api/myip，由代理出网；超时 / 离线 / 解析失败
+   * 一律返回 'unavailable'，Promise 永不 reject，绝不阻塞诊断正文上报。
+   */
+  function fetchPublicIp() {
+    if (!window.fetch) return Promise.resolve('unavailable');
+    let timer = null;
+    const timeout = new Promise(function (resolve) {
+      timer = setTimeout(function () { resolve('unavailable'); }, IP_TIMEOUT_MS);
+    });
+    const request = window.fetch('/api/myip', { method: 'GET', cache: 'no-store' })
+      .then(function (res) { return res.json().catch(function () { return null; }); })
+      .then(function (env) {
+        const ip = env && env.ok && env.data ? env.data.ip : '';
+        return typeof ip === 'string' && /^[0-9A-Fa-f:.]{1,45}$/.test(ip) ? ip : 'unavailable';
+      })
+      .catch(function () { return 'unavailable'; });
+    return Promise.race([request, timeout]).then(function (ip) {
+      if (timer !== null) clearTimeout(timer);
+      return ip || 'unavailable';
+    });
+  }
+
   /** 打包并上报；成功返回 {ok:true,receipt}，失败进队列并返回 {ok:false,message}。 */
   function upload(report) {
     const payload = report || buildReport();
+    // buildReport 保持同步；IP 在这里异步补齐后再 POST。抓取失败也照常上报。
+    return fetchPublicIp().then(function (publicIp) {
+      const existing = payload.network && payload.network.publicIp;
+      // 队列重试时保留上次已抓到的真实 IP，不被离线重试覆盖成 unavailable。
+      if (!existing || existing === 'unavailable') payload.network = { publicIp: publicIp };
+      return postReport(payload);
+    });
+  }
+
+  /** 真正提交诊断包：保留 512KB 预检、回执、队列重试与原有降级语义。 */
+  function postReport(payload) {
     const body = JSON.stringify(payload);
     if (body.length > 512 * 1024) return Promise.resolve({ ok: false, message: '日志超过 512KB，已保留本地' });
     if (!window.fetch) return Promise.resolve({ ok: false, message: '当前环境不支持上报' });
