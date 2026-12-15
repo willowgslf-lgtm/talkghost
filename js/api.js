@@ -50,7 +50,15 @@
     'app/getAbout': 1,
     checkFollowByids: 1,
     getlmyAuthorFollowing: 1,
-    getlmyAuthorFollowers: 1
+    getlmyAuthorFollowers: 1,
+    // FEATURES2 第二梯队只读接口（任务中心 / 文档中心 / 问答频道）：
+    // 401 只表示「该接口当前无登录态」，不广播全局登出；关闭态各 service 已先门控。
+    // getTaskData 需登录，未登录时前端显示引导且不请求，这里仅兜底抑制误登出。
+    getTaskData: 1,
+    'app/documentIndex': 1,
+    'app/documentSingle': 1,
+    getAskData: 1,
+    getAnswerData: 1
   };
 
   /**

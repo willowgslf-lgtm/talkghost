@@ -72,6 +72,13 @@ ANON_ENDPOINTS = frozenset({
     "app/getInfomationCats",
     "getInfomationList",
     "getInfomationSingle",
+    # FEATURES2 T01 第二梯队只读内容：文档中心 / 问答频道匿名可读（架构师实测 POST 200）。
+    # getTaskData 需登录，刻意不加入本白名单（未登录时前端显示登录引导、不请求）。
+    # 与 Router.kt ANON_ENDPOINTS 镜像；写操作（提问/回答/采纳）一律不加入。
+    "app/documentIndex",
+    "app/documentSingle",
+    "getAskData",
+    "getAnswerData",
 })
 
 # 站点用这些文案表达「未登录」，统一归一成 401 auth
@@ -93,14 +100,16 @@ _AUTH_CODES = frozenset({"need_login", "not_logged_in", "login_required", "sessi
 _MODERATED_PAT = re.compile(r"审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
 
 WP_COMMENT_PATH_RE = re.compile(
-    r"^wp/v2/(comments(/[\w-]+)?|categories|search|users|pages(/\d+)?)$"
+    r"^wp/v2/(comments(/[\w-]+)?|categories|search|users|pages(/\d+)?|links)$"
 )
 # 文章分类是公开只读数据，未登录也能取；评论等写操作仍需登录
 # wp/v2/comments 是公开只读评论数据（curl 匿名 GET 200，post=130907 返回 18 条），
 # 也是 getCommentList HTML 解析失败时 social.js 的唯一兜底通道；匿名不能拦。
 # T01：搜索升级匿名 GET 实测 200（search / users），关于正文 pages/<id> 同为公开只读。
 WP_PUBLIC_GET_PATHS = frozenset({
-    "wp/v2/categories", "wp/v2/comments", "wp/v2/search", "wp/v2/users"
+    "wp/v2/categories", "wp/v2/comments", "wp/v2/search", "wp/v2/users",
+    # FEATURES2 T01 友情链接：匿名 GET wp/v2/links?per_page=100&_embed 实测 200。
+    "wp/v2/links",
 })
 WP_PUBLIC_GET_PAGE_RE = re.compile(r"^wp/v2/pages/\d+$")
 # 实测 POST wp/v2/search→404、POST wp/v2/users→400：这两条只放行 GET。

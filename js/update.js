@@ -206,7 +206,8 @@
         '<input class="tg-addon__check" type="checkbox" data-action="addon-toggle"' + (addonOn ? ' checked' : '') + ' />' +
         '<span class="tg-addon__label">启用拓展功能包</span>' +
       '</label>' +
-      '<div class="tg-addon__desc">鬼市 / 站点收藏 / 积分明细榜 / 公告关于 / 关注粉丝 / 多类型搜索。' +
+      '<div class="tg-addon__desc">鬼市 / 站点收藏 / 积分明细榜 / 公告关于 / 关注粉丝 / 多类型搜索' +
+      ' / 任务中心 / 文档中心 / 问答频道 / 友情链接。' +
       '关闭时 App 保持简约版，不显示上述功能，也不会联网获取其内容；开启后立即显示。</div>' +
       '</div>';
 

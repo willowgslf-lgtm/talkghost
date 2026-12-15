@@ -16,7 +16,8 @@
 
   const mounted = { discover: false, library: false, saved: false, me: false, circle: false, compose: false };
   /** T00/T02/T04：拓展包隐藏路由，仅在开关开启时挂载（关闭态不出现在 mounted 里）。 */
-  const ADDON_VIEWS = ['guishi', 'gold', 'notices'];
+  /** FEATURES2：第二梯队 4 个隐藏屏同样纳入门控，关闭态不挂载、不渲染、不发请求。 */
+  const ADDON_VIEWS = ['guishi', 'gold', 'notices', 'task', 'doc', 'ask', 'links'];
   const BATCH = 20;
   /** 首屏榜单只渲染 Top 5（同屏可见 F+R+C 三种密度），展开后给完整 10 条。 */
   const REDUCE = typeof window.matchMedia === 'function' &&
@@ -570,6 +571,20 @@
     } else if (tab === 'notices') {
       if (TG.notice && typeof TG.notice.renderNotices === 'function') TG.notice.renderNotices(root);
       else root.innerHTML = ui.empty({ icon: 'i-text', title: '公告暂不可用', desc: '请稍后重试' });
+    }
+    // FEATURES2：第二梯队 4 屏委托各自模块；模块缺失给诚实提示，绝不白屏。
+    else if (tab === 'task') {
+      if (TG.taskcenter && typeof TG.taskcenter.renderHome === 'function') TG.taskcenter.renderHome(root);
+      else root.innerHTML = ui.empty({ icon: 'i-trophy', title: '任务中心暂不可用', desc: '请稍后重试' });
+    } else if (tab === 'doc') {
+      if (TG.document && typeof TG.document.renderHome === 'function') TG.document.renderHome(root);
+      else root.innerHTML = ui.empty({ icon: 'i-text', title: '文档中心暂不可用', desc: '请稍后重试' });
+    } else if (tab === 'ask') {
+      if (TG.ask && typeof TG.ask.renderHome === 'function') TG.ask.renderHome(root);
+      else root.innerHTML = ui.empty({ icon: 'i-chat', title: '问答频道暂不可用', desc: '请稍后重试' });
+    } else if (tab === 'links') {
+      if (TG.links && typeof TG.links.renderHome === 'function') TG.links.renderHome(root);
+      else root.innerHTML = ui.empty({ icon: 'i-link', title: '友情链接暂不可用', desc: '请稍后重试' });
     }
     // me 由 profile.js 负责
   }

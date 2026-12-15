@@ -262,9 +262,13 @@ Promise.all([
   const resultsOn = TG.overlays.__resultsHTML('纸条');
   const savedOn = TG.views.__siteSavedHTML();
   ok('C3 面板复选框变勾选', /addon-toggle"[^>]*checked/.test(panelOn));
-  ok('C4 宫格出现鬼市 + 积分（6 项）',
-    (gridOn.match(/data-action="feature"/g) || []).length === 6 &&
-    gridOn.indexOf('鬼市') >= 0 && gridOn.indexOf('积分') >= 0);
+  // FEATURES2 主理人拍板：第二梯队任务/文档/问答进宫格，开启态 6→9 格（3×3）。
+  // 本断言由「6 项」同步更新为「9 项」，并追加 3 个新入口存在性校验；关闭态 C13 仍严格要求 4 项。
+  ok('C4 宫格出现鬼市 + 积分 + 任务/文档/问答（9 项）',
+    (gridOn.match(/data-action="feature"/g) || []).length === 9 &&
+    gridOn.indexOf('鬼市') >= 0 && gridOn.indexOf('积分') >= 0 &&
+    gridOn.indexOf('任务中心') >= 0 && gridOn.indexOf('文档中心') >= 0 &&
+    gridOn.indexOf('问答频道') >= 0);
   ok('C5 设置组出现站点公告 / 关注粉丝',
     settingsOn.indexOf('站点公告') >= 0 && settingsOn.indexOf('关注 / 粉丝') >= 0);
   ok('C6 作者卡出现关注按钮', authorOn.indexOf('tg-follow') >= 0);

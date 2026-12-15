@@ -920,9 +920,14 @@
       { name: 'new-comments', icon: 'i-spark', label: '最新评论' }
     ];
     // T00/T02/T04：拓展包开启才出现鬼市 / 积分格；关闭态宫格严格 4 项。
+    // FEATURES2：第二梯队任务/文档/问答再追加 3 格 → 3×3 共 9 格，仍整齐；
+    // 友链放设置组单独一行（避免 10 格不对称）。三项均受同一 addon 门控。
     if (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()) {
       cells.push({ name: 'guishi', icon: 'i-spark', label: '鬼市' });
       cells.push({ name: 'gold', icon: 'i-trophy', label: '积分明细' });
+      cells.push({ name: 'task', icon: 'i-trophy', label: '任务中心' });
+      cells.push({ name: 'doc', icon: 'i-text', label: '文档中心' });
+      cells.push({ name: 'ask', icon: 'i-chat', label: '问答频道' });
     }
     return '<div class="tg-grid4">' + cells.map(function (cell) {
       let badge = '';
@@ -944,7 +949,12 @@
       ui.row.t('检查更新', TG.state.get('syncLabel') || '已最新', { action: 'check-update' }) +
       (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()
         ? ui.row.t('站点公告', '', { action: 'notices', chevron: true }) +
-          ui.row.t('关注 / 粉丝', '', { action: 'follow-list', chevron: true })
+          ui.row.t('关注 / 粉丝', '', { action: 'follow-list', chevron: true }) +
+          // FEATURES2：友情链接独立一行；data-name="links" 走统一 feature 分发（links.js 亦兜底）。
+          '<button class="tg-row tg-row--t" type="button" data-action="feature" data-name="links">' +
+            '<span class="tg-row__label">友情链接</span>' +
+            '<span class="tg-row__chev">' + icon('i-chevron') + '</span>' +
+          '</button>'
         : '') +
       ui.row.t('离线缓存', bytes === null || bytes < 1024 ? '—' : U.fmtSize(bytes)) +
       ui.row.t('诊断日志', TG.diag && TG.diag.pending() ? TG.diag.pending() + ' 份待上报' : '查看 / 一键上报', { action: 'diag-open', chevron: true }) +
@@ -1101,7 +1111,9 @@
       TG.bus.emit('tg:tab', 'saved');
       return;
     }
-    if (name === 'guishi' || name === 'gold') {
+    // FEATURES2：第二梯队 4 个入口与既有拓展入口共用同一门控；关闭态一律不分发、不发请求。
+    if (name === 'guishi' || name === 'gold' ||
+        name === 'task' || name === 'doc' || name === 'ask' || name === 'links') {
       if (!TG.addon || !TG.addon.on()) return;
       TG.bus.emit('tg:tab', name);
       return;

@@ -25,7 +25,12 @@
     // T00/T04：拓展包隐藏屏，仅在 TG.addon.on() 时可达（门控见 go()）
     guishi: { mode: 'title', title: '鬼市', actions: [] },
     gold: { mode: 'title', title: '积分', actions: [] },
-    notices: { mode: 'title', title: '站点公告', actions: [] }
+    notices: { mode: 'title', title: '站点公告', actions: [] },
+    // FEATURES2：第二梯队 4 个隐藏屏，仅在 TG.addon.on() 时可达（门控见 go()）。
+    task: { mode: 'title', title: '任务中心', actions: [] },
+    doc: { mode: 'title', title: '文档中心', actions: [] },
+    ask: { mode: 'title', title: '问答频道', actions: [] },
+    links: { mode: 'title', title: '友情链接', actions: [] }
   };
 
   /** @returns {URLSearchParams|null} */
@@ -57,8 +62,8 @@
    */
   // saved 不是底栏格，但仍是合法路由（「我的 → 站点收藏」跳进来）。
   // guishi/gold/notices 是拓展包隐藏路由，关闭态按未知路由回落 discover。
-  const ROUTES = TABS.concat(['saved', 'guishi', 'gold', 'notices']);
-  const ADDON_ROUTES = ['guishi', 'gold', 'notices'];
+  const ROUTES = TABS.concat(['saved', 'guishi', 'gold', 'notices', 'task', 'doc', 'ask', 'links']);
+  const ADDON_ROUTES = ['guishi', 'gold', 'notices', 'task', 'doc', 'ask', 'links'];
 
   function go(tab) {
     let next = ROUTES.indexOf(tab) >= 0 ? tab : 'discover';

@@ -2494,6 +2494,11 @@ class Router(
             // T01 鬼市只读内容：与 server.py ANON_ENDPOINTS 镜像。只"看"，不碰发布/交易。
             "app/getInfomationIndex", "app/getInfomationCats",
             "getInfomationList", "getInfomationSingle",
+            // FEATURES2 T01 第二梯队只读内容：文档中心 / 问答频道匿名可读（架构师实测 POST 200）。
+            // getTaskData 需登录，刻意不加入本白名单；写操作（提问/回答/采纳）一律不加入。
+            // 与 server.py ANON_ENDPOINTS 镜像。
+            "app/documentIndex", "app/documentSingle",
+            "getAskData", "getAnswerData",
         )
         private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
         private val AUTH_PAT = Regex("请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")
@@ -2521,7 +2526,7 @@ class Router(
          */
         private val AUTH_CODES = setOf("need_login", "not_logged_in", "login_required", "session_expired")
         private val WP_COMMENT_PATH_RE =
-            Regex("^wp/v2/(comments(/[\\w-]+)?|categories|search|users|pages(/\\d+)?)$")
+            Regex("^wp/v2/(comments(/[\\w-]+)?|categories|search|users|pages(/\\d+)?|links)$")
         /**
          * 公开只读 WP GET：分类供发帖页「发故事」选择；评论是站点公开数据
          * （匿名 curl 实测 200，post=130907 返回 18 条），也是 getCommentList HTML
@@ -2530,6 +2535,8 @@ class Router(
          */
         private val WP_PUBLIC_GET_PATHS = setOf(
             "wp/v2/categories", "wp/v2/comments", "wp/v2/search", "wp/v2/users",
+            // FEATURES2 T01 友情链接：匿名 GET wp/v2/links?per_page=100&_embed 实测 200。
+            "wp/v2/links",
         )
         private val WP_PUBLIC_GET_PAGE_RE = Regex("^wp/v2/pages/\\d+$")
         /** 实测 POST wp/v2/search→404、POST wp/v2/users→400：这两条只放行 GET。 */

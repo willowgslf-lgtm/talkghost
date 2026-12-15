@@ -125,13 +125,23 @@
     return [];
   }
 
-  /** 只保留 talkghost.com 的 http(s) 链接，其它一律返回 ''（防钓鱼外链）。 */
-  function safeUrl(value) {
+  /**
+   * 安全链接校验：只接受绝对 http(s) URL，javascript:/data:/空串/相对路径一律返回 ''。
+   * 默认仍只放行 talkghost.com 及子域（原有防钓鱼语义完全不变）；
+   * opts.allowExternal=true 时放行任意 http(s) 站点，供任务卡的真实站外跳转使用
+   * （设计 Q1：任务 url 可能是站外真实地址，javascript:/空必须不跳转）。
+   * @param {*} value
+   * @param {{allowExternal?:boolean}} [opts]
+   * @returns {string} 合法时返回原 URL，否则 ''
+   */
+  function safeUrl(value, opts) {
     const url = String(value == null ? '' : value).trim();
     if (!/^https?:\/\//i.test(url)) return '';
     try {
       const u = new URL(url);
       const host = String(u.hostname || '').toLowerCase();
+      if (!host) return '';
+      if (opts && opts.allowExternal === true) return url;
       if (host === 'talkghost.com' || /\.talkghost\.com$/.test(host)) return url;
     } catch (err) {
       return '';
