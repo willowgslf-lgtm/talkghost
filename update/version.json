@@ -2,7 +2,7 @@
   "version": "3.4.8",
   "versionCode": 30408,
   "releasedAt": "2026-12-14",
-  "size": 137841894,
+  "size": 137825814,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
@@ -10,7 +10,7 @@
     "3.4.7：消息点评论自动定位高亮，新增按设备灰度发布能力"
   ],
   "apkUrl": "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk",
-  "fallbackApkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.7.bin",
+  "fallbackApkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.8.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json",
-  "sha256": "c1985d6bf9e9619d897dc4d8144eb5862df5ee87326aebaa246d010d97822ed4"
+  "sha256": "956cd591ac8ca43f2aa2b95bea762818c22821908243337b30eabf522abff2fb"
 }
