@@ -61,15 +61,28 @@ class ChunkWorker(
 
     override fun run() {
         while (!cancelled && !Thread.currentThread().isInterrupted) {
+            // 队列暂时耗尽时不能退出线程：失败重入队（cursor.set(0)）还需要有人领片。
+            // 旧实现在这里 break，最后一片领完后所有 worker 都结束，随后任一失败片
+            // 重新入队却无人处理，state 永久留在 DOWNLOADING（真机「一直下载中」）。
+            if (cursor.get() >= pieces.size.toLong()) {
+                waitForWork()
+                continue
+            }
             val idx = cursor.getAndIncrement()
-            if (idx < 0L || idx >= pieces.size.toLong()) break
+            if (idx < 0L || idx >= pieces.size.toLong()) {
+                waitForWork()
+                continue
+            }
             val claimed = pieces[idx.toInt()]
             // 只领 pending 片：done 不重下，downloading 表示已被别的线程持有，
             // 防止失败重入队（cursor.set(0)）后两个 worker 同时写同一个 .part。
             if (claimed.status != PieceStates.PENDING) continue
 
-            // 降级时协调器会收回 permit；拿不到就自然退出（正在跑的片不中断）。
-            if (!permits.tryAcquire()) break
+            // 降级时协调器会收回 permit；拿不到就等待，不再直接退出（采样可能回升并发）。
+            if (!permits.tryAcquire()) {
+                waitForWork()
+                continue
+            }
             try {
                 piece = claimed
                 processPiece(claimed)
@@ -80,12 +93,24 @@ class ChunkWorker(
         }
     }
 
+    /** 空闲等待并响应取消；避免 6 个 worker 空转打满 CPU。 */
+    private fun waitForWork() {
+        try {
+            Thread.sleep(IDLE_WAIT_MS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
     private fun processPiece(original: PieceState) {
         var current = original
         var attempts = 0
         var lastReason = "分片下载失败"
 
         while (attempts < MODE_RETRY && !cancelled) {
+            // 每次重试都取协调器最新快照（Service 会把进度/镜像同步回共享列表），
+            // 否则会用第一次领片时的旧 bytesDone 从头重下，200 响应下尤其浪费流量。
+            current = pieces.getOrNull(current.index) ?: current
             val mirror = mirrorFor(current.mirrorHost, attempts)
             try {
                 val done = downloadRange(current, mirror)
@@ -135,6 +160,10 @@ class ChunkWorker(
             var sinceSave = 0L
             var lastSaveAt = System.currentTimeMillis()
             val expected = piece.length
+            // 总长未知时单片 end=Long.MAX_VALUE-1，expected 被撑到 Long.MAX_VALUE：
+            // 读到 EOF 是「本片完成」而非错误。旧实现必然抛 EOFException → 三次重试
+            // → 失败重入队，配合 worker 退出 bug 直接永久卡住。
+            val openEnded = piece.end >= Long.MAX_VALUE - 1L
             var state = piece.copy(bytesDone = resumeBytes, status = PieceStates.DOWNLOADING, mirrorHost = mirror)
 
             RandomAccessFile(part, "rw").use { raf ->
@@ -163,7 +192,9 @@ class ChunkWorker(
                 raf.fd.sync()
             }
             if (cancelled) throw IOException("下载已取消")
-            if (written < expected) throw EOFException("分片数据不足：$written/$expected")
+            if (!openEnded && written < expected) throw EOFException("分片数据不足：$written/$expected")
+            // openEnded 只有「一个字节都没读到」才算失败；读到 EOF 即正常完成。
+            if (openEnded && written <= 0L) throw EOFException("分片数据不足：$written/$expected")
 
             state = state.progressed(written, PieceStates.DONE, mirror)
             store.updatePiece(version, state)
@@ -187,6 +218,8 @@ class ChunkWorker(
 
     companion object {
         const val MODE_RETRY: Int = 3
+        /** 队列耗尽后的空闲等待：既能接住失败重入队，又不空转耗 CPU。 */
+        const val IDLE_WAIT_MS: Long = 200L
         const val BUFFER_SIZE: Int = 8 * 1024
         const val SAVE_EVERY_BYTES: Long = 512L * 1024L
         const val SAVE_EVERY_MS: Long = 1000L

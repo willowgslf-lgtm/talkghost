@@ -114,6 +114,14 @@ data class ChunkJobState(
         status == ChunkStates.DOWNLOADING ||
         status == ChunkStates.ASSEMBLING
 
+    /**
+     * 在途但长时间没有落盘进度 → 视为卡死。用于三重去重与状态查询：
+     * 旧实现只按 status 判在途，一个 worker 已全部退出 / 服务未拉起的僵尸 job
+     * 会被 Router 永久复用并一直回报 running，用户看到的就是「一直下载中」。
+     */
+    fun isStale(now: Long = System.currentTimeMillis()): Boolean =
+        updatedAt > 0L && now - updatedAt > STALE_MS
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("version", version)
         put("sourceUrl", sourceUrl)
@@ -135,6 +143,9 @@ data class ChunkJobState(
     }
 
     companion object {
+        /** 超过 10 分钟没有任何进度落盘即判定卡死（137MB 即使 1MB/s 也只需 ~2.3 分钟）。 */
+        const val STALE_MS: Long = 10L * 60L * 1000L
+
         fun fromJson(o: JSONObject): ChunkJobState? {
             val version = o.optString("version", "")
             if (version.isBlank()) return null
@@ -212,7 +223,10 @@ class PrefsChunkStateStore(private val prefs: SharedPreferences) : ChunkStateSto
 
     @Synchronized
     override fun save(state: ChunkJobState) {
-        val normalized = state.copy(updatedAt = state.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis())
+        // 每次落盘都刷新时间戳：updatePiece / save 都会走到这里，
+        // 否则 updatedAt 永远停在 enqueue 时刻，正常慢速下载会被误判为卡死，
+        // 而真正卡死的 job 又永远无法被识别。
+        val normalized = state.copy(updatedAt = System.currentTimeMillis())
         cache[normalized.version] = normalized
         val editor = prefs.edit().putString(key(normalized.version), normalized.toJson().toString())
         val active = prefs.getString(ACTIVE_KEY, null)

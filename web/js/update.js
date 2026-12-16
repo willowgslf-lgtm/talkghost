@@ -376,8 +376,13 @@
    * 5. 下载（Android 主路径 = 系统 DownloadManager；其余回退旧流式）
    * ========================================================================== */
 
-  /** 只有 http(s) 直链才交给系统下载器；相对路径 / demo 路径一律走旧流式。 */
+  /**
+   * 只有 http(s) 直链才交给系统下载器；相对路径 / demo 路径一律走旧流式。
+   * 云端应急开关：version.json 显式 bgDownloadEnabled:false 时强制走旧 save-apk 流式，
+   * 用于后台下载器故障时无需发版即可全量切线路；字段缺省 / true 行为完全不变。
+   */
   function isBgEligible() {
+    if (state.meta && state.meta.bgDownloadEnabled === false) return false;
     return /^https?:\/\//i.test(String((state.meta && state.meta.apkUrl) || ''));
   }
 
@@ -740,6 +745,8 @@
   TG.update = {
     check: check,
     open: openPanel,
+    /** 供契约测试断言云端应急开关；不改变调用行为。 */
+    isBgEligible: isBgEligible,
     state: function () {
       return state.phase;
     },

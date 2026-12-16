@@ -242,8 +242,12 @@ jobs:
               'size': int(os.environ['APK_SIZE']),
               'sha256': os.environ['APK_SHA256'],
               'changelog': changelog,
-              # GitHub Release 是自包含兜底源：这里强制指回 GitHub，不随仓库内置源切 COS 而漂移
-              'apkUrl': 'https://github.com/%s/releases/latest/download/app-release.apk' % os.environ['REPO_SLUG'],
+              # apkUrl 优先沿用仓库 update/version.json 里的源（如 COS 直链，国内快 20 倍）；
+              # 源文件没写（或仍是旧占位）才回落到 GitHub Release 自包含兜底源。
+              # 注意：COS 默认域名禁分发 .apk，需用 .bin 后缀；发版前须把 APK 传COS对应路径。
+              'apkUrl': base.get('apkUrl') if str(base.get('apkUrl', '')).startswith('https://') else (
+                  'https://github.com/%s/releases/latest/download/app-release.apk' % os.environ['REPO_SLUG']
+              ),
               'remoteUrl': 'https://github.com/%s/releases/latest/download/version.json' % os.environ['REPO_SLUG'],
           })
           pathlib.Path('dist/version.json').write_text(

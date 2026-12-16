@@ -1481,6 +1481,29 @@ class RouterTest {
     }
 
     @Test
+    fun appVersionRemoteMergeKeepsBgDownloadEnabledSwitch() {
+        val static = MapStatic(
+            mapOf(
+                "update/version.json" to Pair(
+                    "application/json",
+                    """{"version":"3.0.1","versionCode":4,"remoteUrl":"https://cdn.example/version.json","apkUrl":""}""",
+                ),
+            ),
+        )
+        val remote = FakeRemote()
+        remote.getHandler = { 404 to "" }
+        remote.postHandler = { _, _, _ ->
+            200 to JSONObject(
+                """{"version":"3.0.2","versionCode":5,"apkUrl":"https://cdn/app.apk","bgDownloadEnabled":false}""",
+            )
+        }
+        val r = Router(remote, Sessions(), static)
+        val out = JSONObject(String(r.handle(req("GET", "/api/app/version")).body, Charsets.UTF_8))
+        // 云端应急开关必须原样透传到前端 meta，前端才能强制回退 save-apk。
+        assertEquals(false, out.optBoolean("bgDownloadEnabled", true))
+    }
+
+    @Test
     fun appDownloadWithoutHttpApkUrl() {
         val static = MapStatic(
             mapOf("update/version.json" to ("application/json" to """{"version":"3.0.1","versionCode":4,"apkUrl":""}""")),

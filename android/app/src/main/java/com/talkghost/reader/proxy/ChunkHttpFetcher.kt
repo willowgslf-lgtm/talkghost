@@ -169,7 +169,9 @@ class ChunkHttpFetcher {
         conn.setRequestProperty("User-Agent", SiteConfig.UA)
         conn.setRequestProperty("Accept", "*/*")
         conn.setRequestProperty("Accept-Encoding", "identity")
-        if (end >= start && start >= 0L) {
+        // 总长未知的单块流式下载（end=Long.MAX_VALUE-1）不能发出天文数字的 Range：
+        // 部分镜像会直接 416/500，退回无 Range 全流，由 Worker 读到 EOF 结束。
+        if (start >= 0L && end >= start && end < Long.MAX_VALUE - 1L) {
             conn.setRequestProperty("Range", "bytes=$start-$end")
         }
         return conn

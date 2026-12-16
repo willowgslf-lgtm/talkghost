@@ -26,7 +26,7 @@ class ChunkedBgDownloader(private val ctx: Context) : BgDownloader {
 
     /** 同 sourceUrl 的在途任务 id（Router 去重第二优先，按 sourceUrl 精确匹配）。 */
     override fun findActive(sourceUrl: String): Long? =
-        store.activeJobs().firstOrNull { it.sourceUrl == sourceUrl }?.jobId
+        store.activeJobs().firstOrNull { it.sourceUrl == sourceUrl && !it.isStale() }?.jobId
 
     /**
      * 新任务：取消旧 id、清残包与分片、写入新 job、拉起前台 Service。
@@ -67,7 +67,7 @@ class ChunkedBgDownloader(private val ctx: Context) : BgDownloader {
 
     /** 版本记忆的在途 id；完成/失败/被取消都返回 null，与旧实现语义一致。 */
     override fun activeIdForVersion(version: String): Long? =
-        store.load(version)?.takeIf { it.isActive() }?.jobId
+        store.load(version)?.takeIf { it.isActive() && !it.isStale() }?.jobId
 
     override fun cancel(id: Long) {
         val job = store.load(idVersion(id)) ?: store.activeJobs().firstOrNull { it.jobId == id }
@@ -103,6 +103,15 @@ class ChunkedBgDownloader(private val ctx: Context) : BgDownloader {
     fun resumeIfNeeded() {
         val version = store.activeVersion() ?: return
         val job = store.load(version) ?: return
+        if (job.isStale()) {
+            // 上次进程留下的是僵尸 job：显式转失败，避免「复用」后永远 running。
+            store.save(job.copy(
+                status = ChunkStates.FAILED,
+                reason = "上次下载中断，请重新更新",
+                updatedAt = System.currentTimeMillis(),
+            ))
+            return
+        }
         startService(job)
     }
 
@@ -121,9 +130,14 @@ class ChunkedBgDownloader(private val ctx: Context) : BgDownloader {
             } else {
                 app.startService(intent)
             }
-        } catch (_: Exception) {
-            // Android 12+ 从后台启动前台服务可能被拒：状态仍在 store 里，
-            // 下次 App 回前台 / 点「换线路重试」会再次拉起，契约不受影响。
+        } catch (e: Exception) {
+            // Android 12+ 后台启动前台服务被拒时，若只保留 store 里的在途状态，
+            // 前端查询会永远拿到 running。必须显式转失败，让用户能重新点更新。
+            store.save(job.copy(
+                status = ChunkStates.FAILED,
+                reason = "后台下载未能启动：${e.message ?: e.javaClass.simpleName}",
+                updatedAt = System.currentTimeMillis(),
+            ))
         }
     }
 
@@ -166,17 +180,23 @@ internal object ChunkStatusMapper {
                 reason = job.reason.ifBlank { "下载失败" },
                 name = name,
             )
-            else -> BgStatus(
-                state = BgStates.RUNNING,
-                progress = if (total > 0L) {
-                    (bytes * 100L / total).coerceIn(0L, 99L).toInt()
-                } else {
-                    -1
-                },
-                bytes = bytes,
-                total = total,
-                name = name,
-            )
+            else -> {
+                // 在途但超过 STALE_MS 无进度落盘 → 报失败而不是 running，
+                // 否则前端轮询永远停在「后台下载中」，用户也不知道该重试。
+                val stale = job.isStale()
+                BgStatus(
+                    state = if (stale) BgStates.FAILED else BgStates.RUNNING,
+                    progress = if (stale) -1 else if (total > 0L) {
+                        (bytes * 100L / total).coerceIn(0L, 99L).toInt()
+                    } else {
+                        -1
+                    },
+                    bytes = bytes,
+                    total = total,
+                    reason = if (stale) "下载长时间无进展，请重新下载" else "",
+                    name = name,
+                )
+            }
         }
     }
 }

@@ -350,6 +350,45 @@ async function main() {
     });
   }
 
+  // 11. 云端应急开关：version.json 显式 bgDownloadEnabled:false → 强制旧流式
+  {
+    const h = harness({ meta: { bgDownloadEnabled: false } });
+    await h.TG.update.check(false);
+    await flush();
+    check('bgDownloadEnabled:false 时 isBgEligible()=false', function () {
+      assert(h.TG.update.meta(), 'meta 应已由 /api/app/version 落到 state.meta');
+      assert.strictEqual(h.TG.update.meta().bgDownloadEnabled, false);
+      assert.strictEqual(h.TG.update.isBgEligible(), false);
+    });
+    check('应急开关 false：download() 走 save-apk 且不请求 download-bg', function () {
+      assert(h.calls.indexOf('/api/app/save-apk') >= 0, '应走旧流式 save-apk');
+      assert(h.calls.indexOf('/api/app/download-bg') < 0, '不得触发后台下载路由');
+      assert.strictEqual(h.TG.update.state(), 'downloaded');
+    });
+  }
+
+  // 12. 缺省 / true 行为完全不变，仍走后台下载
+  {
+    const cases = [
+      { meta: { bgDownloadEnabled: true }, label: 'true' },
+      { meta: {}, label: '缺省' },
+      { meta: { bgDownloadEnabled: 1 }, label: '非布尔值' },
+    ];
+    const loaded = [];
+    for (const item of cases) {
+      const h = harness({ meta: item.meta });
+      await h.TG.update.check(false);
+      loaded.push({ label: item.label, h: h });
+    }
+    check('开关只认显式 false（true / 缺省 / 非布尔值均保持后台下载）', function () {
+      for (const item of loaded) {
+        assert.strictEqual(item.h.TG.update.isBgEligible(), true, item.label + ' 应保持后台下载资格');
+        assert(item.h.calls.indexOf('/api/app/download-bg') >= 0, item.label + ' 应请求 download-bg');
+        assert(item.h.calls.indexOf('/api/app/save-apk') < 0, item.label + ' 不得回退 save-apk');
+      }
+    });
+  }
+
   console.log('\nIS_PASS: ' + (process.exitCode ? 'NO' : 'YES') +
     '（' + results.filter(function (r) { return r.indexOf('PASS') === 0; }).length + '/' + results.length + '）');
 }

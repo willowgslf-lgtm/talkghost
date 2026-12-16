@@ -681,6 +681,9 @@ def app_version_payload() -> dict:
         "apkUrl": apk_url,
         "force": bool(meta.get("force")),
         "minVersion": str(meta.get("minVersion") or ""),
+        # 云端应急开关：只有显式 false 才让前端回退旧 save-apk 流式；
+        # 缺省 / true / 非布尔值一律保持原后台下载行为。
+        "bgDownloadEnabled": meta.get("bgDownloadEnabled", True) is not False,
     }
 
 

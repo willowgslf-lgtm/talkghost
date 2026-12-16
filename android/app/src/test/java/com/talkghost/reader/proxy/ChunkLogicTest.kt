@@ -268,6 +268,19 @@ class ChunkLogicTest {
         assertFalse(store.activeJobs().isNotEmpty())
     }
 
+    @Test
+    fun staleJobRequiresFreshProgressAndPositiveTimestamp() {
+        val now = System.currentTimeMillis()
+        val job = ChunkJobState(
+            version = "3.4.5", sourceUrl = "https://cos/x.apk",
+            status = ChunkStates.DOWNLOADING, updatedAt = now - 1000L,
+        )
+        assertFalse(job.isStale(now))
+        assertTrue(job.isStale(now + ChunkJobState.STALE_MS + 1L))
+        // updatedAt=0 表示尚未落盘（测试 fake / 刚构造），不能当成僵尸。
+        assertFalse(job.copy(updatedAt = 0L).isStale(now))
+    }
+
     // ---------- 服务器回 200（忽略 Range）：单片从头覆盖 ----------
 
     @Test

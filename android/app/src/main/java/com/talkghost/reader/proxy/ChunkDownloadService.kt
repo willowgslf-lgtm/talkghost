@@ -12,6 +12,7 @@ import java.io.RandomAccessFile
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
@@ -36,7 +37,8 @@ class ChunkDownloadService : Service() {
 
     @Volatile
     private var state: ChunkJobState? = null
-    private var pieces: List<PieceState> = emptyList()
+    /** 与 worker 共享的片快照：协调器写完 state 必须同步回这里，失败重入队才能领到最新 bytesDone。 */
+    private var pieces: MutableList<PieceState> = CopyOnWriteArrayList()
     private var cursor: AtomicLong = AtomicLong(0L)
     private var permits: Semaphore = Semaphore(1)
     private var permitTotal: Int = 1
@@ -83,7 +85,14 @@ class ChunkDownloadService : Service() {
         }
 
         val current = state
-        if (current != null && current.version == version && current.isActive()) return START_STICKY
+        if (current != null && current.version == version && current.isActive()) {
+            // 僵尸 job（worker 已退出 / 前台服务被拒）必须转成失败态，
+            // 否则 statusForVersion 永远回报 running，前端无限显示「下载中」。
+            // 用落盘状态的 updatedAt 判定（内存副本不会随 save 刷新时间戳）。
+            if (!(store.load(version)?.isStale() ?: current.isStale())) return START_STICKY
+            failJob("下载长时间无进展，请重新下载")
+            return START_STICKY
+        }
 
         startForeground(
             DownloadNotifier.NOTIFICATION_ID,
@@ -213,7 +222,7 @@ class ChunkDownloadService : Service() {
         job = job.copy(pieces = parts.associateBy { it.index }, updatedAt = System.currentTimeMillis())
         store.save(job)
         state = job
-        this.pieces = parts
+        this.pieces = CopyOnWriteArrayList(parts)
         startWorkers(job)
         scheduleSampling()
         notifierProgress(job)
@@ -267,6 +276,7 @@ class ChunkDownloadService : Service() {
             val merged = cur.pieces.toMutableMap()
             merged[piece.index] = piece
             state = cur.copy(pieces = merged)
+            syncSnapshot(piece)
             if (delta > 0L) pendingBytes.addAndGet(delta)
         }
     }
@@ -277,6 +287,7 @@ class ChunkDownloadService : Service() {
             val merged = cur.pieces.toMutableMap()
             merged[done.index] = done
             state = cur.copy(pieces = merged)
+            syncSnapshot(done)
             store.updatePiece(cur.version, done)
             if (allPiecesDone(state ?: return@execute)) assembleAndVerify()
         }
@@ -295,6 +306,7 @@ class ChunkDownloadService : Service() {
                 mirrorHost = failed.mirrorHost,
             )
             state = cur.copy(pieces = merged)
+            syncSnapshot(merged[failed.index]!!)
             store.updatePiece(cur.version, merged[failed.index]!!)
 
             if (!cur.downgraded) {
@@ -308,7 +320,9 @@ class ChunkDownloadService : Service() {
                     reason = "L2 单线程续传：$reason",
                 )
                 store.save(state!!)
-            } else if (failureRounds >= (pieces.size * 2).coerceAtLeast(2)) {
+            } else if (failureRounds >= MAX_FAILURE_ROUNDS) {
+                // 原阈值 pieces.size*2（16 片=32 轮）配合 3 次重试 × 25s 超时可达 40 分钟，
+                // 期间状态一直是 running。收敛到固定上限，尽快给出可重试的失败态。
                 failJob("全部分片重试失败：$reason")
                 return@execute
             }
@@ -360,6 +374,12 @@ class ChunkDownloadService : Service() {
             permitTotal -= 1
         }
         // 拿不到的 permit 由持有人在片结束时归还，下一次采样继续收敛。
+    }
+
+    /** 协调器状态 → worker 共享快照；失败重入队时才能拿到最新 bytesDone / 状态。 */
+    private fun syncSnapshot(piece: PieceState) {
+        val i = pieces.indexOfFirst { it.index == piece.index }
+        if (i >= 0) pieces[i] = piece
     }
 
     private fun allPiecesDone(job: ChunkJobState): Boolean =
@@ -463,5 +483,7 @@ class ChunkDownloadService : Service() {
         const val EXTRA_EXPECTED_SIZE = "tg_chunk_expected_size"
         const val EXTRA_EXPECTED_SHA = "tg_chunk_expected_sha"
         private const val CHUNK_BUFFER: Int = 64 * 1024
+        /** 单片三次重试算一轮；最多 6 轮后明确失败，不让用户无限等待。 */
+        private const val MAX_FAILURE_ROUNDS: Int = 6
     }
 }

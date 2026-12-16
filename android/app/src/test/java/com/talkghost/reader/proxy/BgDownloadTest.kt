@@ -278,6 +278,26 @@ class BgDownloadTest {
     }
 
     @Test
+    fun chunkStatusMapperFailsZombieJobInsteadOfEndlessRunning() {
+        val name = "talkghost-3.4.5.apk"
+        // 僵尸 job：状态仍在 downloading，但超过 10 分钟没有任何进度落盘。
+        val zombie = ChunkJobState(
+            version = "3.4.5", sourceUrl = "https://cos/x.apk",
+            total = 137835750L, jobId = 88L, status = ChunkStates.DOWNLOADING,
+            updatedAt = System.currentTimeMillis() - ChunkJobState.STALE_MS - 1000L,
+            pieces = mapOf(0 to PieceState(0, 0L, 999L, bytesDone = 120L)),
+        )
+        val st = ChunkStatusMapper.map(zombie, name)
+        assertEquals(BgStates.FAILED, st.state)
+        assertEquals(-1, st.progress)
+        assertTrue(st.reason.contains("长时间"))
+
+        // 刚落过进度的新 job 不能被误判为卡死。
+        val live = zombie.copy(updatedAt = System.currentTimeMillis())
+        assertEquals(BgStates.RUNNING, ChunkStatusMapper.map(live, name).state)
+    }
+
+    @Test
     fun chunkStoreRestartKeepsActiveIdForVersion() {
         // 两个 Store 实例共享 backing → 模拟 WebView 重建 / 进程重启后的记忆恢复。
         class MemoryStore(private val backing: MutableMap<String, ChunkJobState>) : ChunkStateStore {
