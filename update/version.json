@@ -1,13 +1,13 @@
 {
-  "version": "3.4.9",
-  "versionCode": 30409,
+  "version": "3.5.0",
+  "versionCode": 30500,
   "releasedAt": "2026-12-14",
   "size": 137832222,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
-    "3.4.9：评论与友情链接支持点赞（拓展包内开启）",
-    "3.4.8：更新改回单线程直连GitHub（镜像加速），失败自动切COS兜底；修复多线程卡顿"
+    "3.5.0：修复拓展包开启后宫格与阅读偏好重叠的问题",
+    "3.4.9：评论与友情链接支持点赞（拓展包内开启）"
   ],
   "apkUrl": "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk",
   "fallbackApkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.9.bin",

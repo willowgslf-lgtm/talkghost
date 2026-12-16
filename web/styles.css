@@ -913,7 +913,7 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   padding: var(--sp-3) 0 var(--sp-4);
 }
 .tg-mission__expired span { font-size: calc(11px * var(--ui-scale, 1)); font-weight: 400; color: var(--text-3); }
-.tg-grid4 { display: grid; grid-template-columns: repeat(4, 1fr); height: 88px; }
+.tg-grid4 { display: grid; grid-template-columns: repeat(4, 1fr); grid-auto-rows: 44px; min-height: 88px; }
 .tg-grid4__cell {
   display: flex;
   flex-direction: column;
