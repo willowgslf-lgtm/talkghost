@@ -32,7 +32,37 @@
     getPostVote: 1,
     getCommentList: 1,
     getNewComments: 1,
-    getStreamList: 1
+    getStreamList: 1,
+    // 快讯 tab：站点匿名 POST 实测 200（{data:[],pages:0}），401 不代表会话过期
+    getNewsflashesList: 1,
+    // T01–T04 拓展包只读接口：401 只表示「该接口需登录」，不广播全局登出。
+    // 关闭态这些接口根本不会被调用（各 service 与 api.search 均有 TG.addon.on() 门控）。
+    'app/getUserFavorites': 1,
+    'app/getInfomationCats': 1,
+    'app/getInfomationIndex': 1,
+    'app/getInfomationSingle': 1,
+    getInfomationList: 1,
+    getUserGoldData: 1,
+    getGoldList: 1,
+    getGoldTop: 1,
+    'app/getAnnouncements': 1,
+    getLatestAnnouncement: 1,
+    'app/getAbout': 1,
+    checkFollowByids: 1,
+    getlmyAuthorFollowing: 1,
+    getlmyAuthorFollowers: 1,
+    // FEATURES2 第二梯队只读接口（任务中心 / 文档中心 / 问答频道）：
+    // 401 只表示「该接口当前无登录态」，不广播全局登出；关闭态各 service 已先门控。
+    // getTaskData 需登录，未登录时前端显示引导且不请求，这里仅兜底抑制误登出。
+    getTaskData: 1,
+    'app/documentIndex': 1,
+    'app/documentSingle': 1,
+    getAskData: 1,
+    getAnswerData: 1,
+    // VOTE R1/R2 只读查询：评论已赞态 / 链接投票态（架构师实测匿名 POST 200）。
+    // 401 只表示「该接口需登录」，不广播全局登出；写端点 commentVote / linkVote 不在此列。
+    commentVoteData: 1,
+    getLinkVote: 1
   };
 
   /**
@@ -298,6 +328,54 @@
         });
       }
     },
+    /**
+     * 我的发布：复用既有 GET /api/author/<key>（server.py 已实现，返回 posts，
+     * 来源 wp/v2/posts?author=<wp_id>），不新增代理路由、不改 server.py。
+     * 归一为 {rows}，只保留纯数字 id（与 reader.open / /api/article/<id> 同构）。
+     * 401（未登录 / 壳不支持）只在列表内展示未登录态，不广播 tg:auth-lost。
+     * @param {string} userKey session.user 的 slug（优先非数字）或 id
+     * @returns {Promise<Object>} Envelope.data = {rows: Array}
+     */
+    myPosts: {
+      list: function (userKey) {
+        const key = String(userKey == null ? '' : userKey).trim();
+        if (!key) return Promise.resolve(envelope(false, 400, null, '缺少用户标识', 'param'));
+        return api.get('/api/author/' + encodeURIComponent(key), {
+          timeout: 20000,
+          noAuthBroadcast: true
+        }).then(function (env) {
+          if (!env || !env.ok) return env || envelope(false, 0, null, '我的发布加载失败', 'network');
+          const body = env.data || {};
+          // /api/author 在 HTTP 200 下也可能用 ok:false 表达业务失败，不能当成功。
+          if (body.ok === false) {
+            return envelope(false, env.status || 502, null,
+              pickMessage(body) || '我的发布加载失败', classify(envelope(false, env.status || 502, body, '')));
+          }
+          const raw = Array.isArray(body.posts) ? body.posts : [];
+          const rows = [];
+          raw.forEach(function (post) {
+            if (!post || typeof post !== 'object') return;
+            const id = String(post.id == null ? '' : post.id);
+            if (!/^\d+$/.test(id)) return;
+            rows.push({
+              id: id,
+              title: String(post.title || ''),
+              url: String(post.url || post.link || ''),
+              date: String(post.date || post.date_gmt || ''),
+              excerpt: String(post.excerpt || ''),
+              image: String(post.image || ''),
+              categories: Array.isArray(post.categories) ? post.categories : [],
+              author: String(post.author || ''),
+              author_id: String(post.author_id || '')
+            });
+          });
+          // wpId 供快讯源复用：slug 用户的 /api/author/<user_code> 已回填真实数字 id，
+          // 前端无需再解析一次作者页；老代理没有该字段时为空串，由数字 uid 兜底。
+          const wpId = String((body.author && body.author.wp_id) || '');
+          return envelope(true, env.status || 200, { rows: rows, wpId: wpId }, '');
+        });
+      }
+    },
     /** 会话探活：proxy 存活即 ok，是否登录看 data.ok；带上 30 天有效期的 expiresAt。 */
     status: function () {
       return request('/api/status', { timeout: 6000 }).then(function (raw) {
@@ -481,6 +559,111 @@
         const finalStatus = /请先登录|未登录/.test(msg) ? 401 : status;
         return envelope(false, finalStatus, body.data, msg, classify(envelope(false, finalStatus, null, msg)));
       });
+    },
+    /**
+     * T05 站点多类型搜索（拓展包门控）。
+     *
+     * 实测结论（docs/FEATURES1-DESIGN-2026-12-15.md Q3）：
+     *   GET wp/v2/search  一次覆盖 post / circle / infomation
+     *   GET wp/v2/users   补 user 类
+     *   POST 这两条分别 404 / 400，故必须走 api.wp({method:'GET'})。
+     * 代理只扩白名单不改转发；归一化 / 去重在 js/search.js 完成。
+     *
+     * 关闭态直接返回空信封，**不发任何请求**（双保险，即使入口被绕过也安全）。
+     * @param {string} kw
+     * @param {number} [page]
+     * @returns {Promise<Object>} Envelope.data = {posts:Array, users:Array, errors:string[]}
+     */
+    search: function (kw, page) {
+      if (!TG.addon || typeof TG.addon.on !== 'function' || !TG.addon.on()) {
+        return Promise.resolve(envelope(false, 403, { posts: [], users: [], errors: [] },
+          '拓展功能未开启', 'addon'));
+      }
+      const key = String(kw == null ? '' : kw).trim();
+      if (!key) {
+        return Promise.resolve(envelope(false, 400, { posts: [], users: [], errors: [] },
+          '搜索词为空', 'param'));
+      }
+      const p = Number(page) > 0 ? Math.floor(Number(page)) : 1;
+      const errors = [];
+      const jobs = [
+        api.wp({ path: 'wp/v2/search', method: 'GET',
+          body: { search: key, per_page: 20, page: p } }),
+        api.wp({ path: 'wp/v2/users', method: 'GET',
+          body: { search: key, per_page: 20 } })
+      ];
+      return Promise.all(jobs).then(function (res) {
+        const site = res[0] || envelope(false, 0, null, '', 'network');
+        const users = res[1] || envelope(false, 0, null, '', 'network');
+        if (!site.ok) errors.push(site.message || '内容搜索失败');
+        if (!users.ok) errors.push(users.message || '用户搜索失败');
+        const data = {
+          posts: site.ok && Array.isArray(site.data) ? site.data : [],
+          users: users.ok && Array.isArray(users.data) ? users.data : [],
+          errors: errors
+        };
+        return envelope(site.ok || users.ok, 200, data, '', '');
+      }).catch(function () {
+        return envelope(false, 0, { posts: [], users: [], errors: ['搜索服务暂不可用'] },
+          '搜索服务暂不可用', 'network');
+      });
+    },
+    /**
+     * 日历签到（T01 契约）。
+     * 两条路由都返回 {ok, data, reason, message}；这里归一成统一 Envelope，
+     * 使上层拿到的 env.data 直接是 calendarVM / 补签结果，无需再剥一层。
+     * 401/拿不到站点历史均不广播 tg:auth-lost（对齐 READ_ONLY_ENDPOINTS）。
+     */
+    calendar: {
+      /** @param {string} sm YYYY-MM */
+      month: function (sm) {
+        return request('/api/calendar', {
+          method: 'POST',
+          body: { sm: String(sm || '') },
+          timeout: 20000,
+          noAuthBroadcast: true
+        }).then(function (raw) {
+          if (raw.status === 0) return raw;
+          const body = raw.data || {};
+          // 业务性降级（available:false）仍是 HTTP 200 + ok:true，正常透传 data。
+          if (raw.ok && body.ok !== false && body.data) {
+            return envelope(true, raw.status, body.data, '');
+          }
+          return envelope(
+            false,
+            raw.status,
+            body.data || null,
+            pickMessage(body) || '日历数据加载失败',
+            body.reason || (raw.status === 401 ? 'auth' : classify(raw))
+          );
+        });
+      },
+      /** @param {string} d YYYY-MM-DD @param {string} [sm] YYYY-MM */
+      sign: function (d, sm) {
+        const date = String(d || '');
+        return request('/api/calendar-sign', {
+          method: 'POST',
+          body: { d: date, sm: String(sm || date.slice(0, 7)) },
+          timeout: 20000,
+          noAuthBroadcast: true
+        }).then(function (raw) {
+          if (raw.status === 0) return raw;
+          const body = raw.data || {};
+          if (raw.ok && body.ok === true) {
+            return envelope(true, raw.status, body, '');
+          }
+          // 业务失败（no_card / expired / failed）由代理以 HTTP 200 + ok:false 返回，
+          // 保留 reason 供日历模块给出准确文案，绝不在本地乐观标记已签。
+          const ok = raw.ok && body.ok !== false;
+          return envelope(
+            ok,
+            raw.status,
+            body,
+            pickMessage(body) || '补签失败',
+            body.reason || (ok ? '' : 'failed')
+          );
+        });
+      }
     },
     classify: classify,
     envelope: envelope,

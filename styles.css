@@ -4482,6 +4482,50 @@ body.splash-active .tg-main {
   font-size: calc(13px * var(--ui-scale, 1)); white-space: nowrap;
 }
 
+/* ---- VOTE R1 评论点赞 / R2 链接点赞 ----
+ * 独立类名 .tg-cmtvote* / .tg-link__vote*，绝不复用 .tg-comment / .tg-notice 承担新语义。
+ * 图标固定 14/16px，不随 --ui-scale 撑破行高；文字用 calc 缩放；
+ * min-width:0 + overflow:hidden + ellipsis 防长昵称/长文本挤压溢出；pending 禁点防连点。 */
+.tg-cmtvote {
+  margin-left: auto; flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  max-width: 40%; min-width: 0; padding: 2px 6px;
+  border: 0; border-radius: 999px; background: var(--surface-2, transparent);
+  color: var(--text-3); font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.2; cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.tg-cmtvote__icon {
+  flex: 0 0 14px; width: 14px; height: 14px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.tg-cmtvote__icon .icon { flex: 0 0 14px; width: 14px; height: 14px; }
+.tg-cmtvote__count {
+  display: block; min-width: 0; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tg-cmtvote.is-on { color: var(--accent, #ffb43c); }
+.tg-cmtvote.is-pending { opacity: .55; pointer-events: none; }
+
+.tg-link__vote {
+  flex: 0 0 auto; min-width: 0;
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  padding: 4px 6px; border: 0; border-radius: 999px;
+  background: var(--surface-2, transparent); color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1)); line-height: 1.2;
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.tg-link__vote-icon {
+  flex: 0 0 16px; width: 16px; height: 16px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.tg-link__vote-icon .icon { flex: 0 0 16px; width: 16px; height: 16px; }
+.tg-link__vote-count {
+  display: block; min-width: 0; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tg-link__vote.is-on { color: var(--accent, #ffb43c); }
+.tg-link__vote.is-pending { opacity: .55; pointer-events: none; }
+
 /* ---- 消息评论定位（TODOS T02）：独立语义定位，绝不复用 / 改写通用 .is-target ----
  * 根 div 保持 class="tg-comment" 精确形态（旧契约脚本按此计数，零回归）；
  * 独立定位语义由 data-comment-id 承担，高亮只作用于带该属性的评论根元素。

@@ -58,7 +58,11 @@
     'app/documentIndex': 1,
     'app/documentSingle': 1,
     getAskData: 1,
-    getAnswerData: 1
+    getAnswerData: 1,
+    // VOTE R1/R2 只读查询：评论已赞态 / 链接投票态（架构师实测匿名 POST 200）。
+    // 401 只表示「该接口需登录」，不广播全局登出；写端点 commentVote / linkVote 不在此列。
+    commentVoteData: 1,
+    getLinkVote: 1
   };
 
   /**

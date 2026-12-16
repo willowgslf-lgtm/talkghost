@@ -154,6 +154,266 @@
   }
 
   /* ==========================================================================
+   * 1b. 通用投票器 voteX（评论 / 链接）
+   *
+   * 与上方 vote（文章 / 文档）刻意并列、互不复用：id 不同源（post_id / comment_id /
+   * link_id），store key 必须隔离（votes / votes_comment / votes_link），
+   * 写端点、写入参、回读判据全部由 VOTE_NS 配置驱动。
+   * 状态机：门控 → 登录 → 网络 → pending → 乐观上屏 → 写 → 回读判真 → 固化 / 回滚。
+   * 绝不保留「显示已赞但站点未记录」的假状态（Q1 实测 commentVote 存在 200 假成功）。
+   * ========================================================================== */
+
+  /** 命名空间配置（设计 §1.6）。 */
+  const VOTE_NS = {
+    comment: {
+      ns: 'comment',
+      writeEp: 'commentVote',
+      idField: 'comment_id',
+      readListEp: 'getTopicCommentList',
+      readBackEp: 'commentVoteData',
+      storeKey: 'votes_comment',
+      readBack: 'bool',
+      minInterval: 1200
+    },
+    link: {
+      ns: 'link',
+      writeEp: 'linkVote',
+      idField: 'link_id',
+      readListEp: 'getLinkVote',
+      readBackEp: 'getLinkVote',
+      storeKey: 'votes_link',
+      readBack: 'int',
+      minInterval: 0
+    }
+  };
+
+  const VOTE_X_TTL = 10 * 60 * 1000;
+  const voteXMem = { comment: {}, link: {} };
+  const voteXLastWrite = { comment: 0, link: 0 };
+
+  function voteXStore(ns) {
+    return VOTE_NS[ns] ? voteXMem[ns] : null;
+  }
+
+  function voteXDisk(ns) {
+    const cfg = VOTE_NS[ns];
+    if (!cfg) return {};
+    const box = TG.store.get(cfg.storeKey, null);
+    return box && typeof box === 'object' ? box : {};
+  }
+
+  /** 本地缓存的投票态（不发请求）。 */
+  function voteXPeek(ns, id) {
+    const mem = voteXStore(ns);
+    if (!mem) return null;
+    const key = String(id === null || id === undefined ? '' : id);
+    if (!key) return null;
+    if (mem[key]) return mem[key];
+    const hit = voteXDisk(ns)[key];
+    if (!hit || typeof hit !== 'object') return null;
+    const entry = {
+      up: typeof hit.up === 'number' ? hit.up : 0,
+      isset_up: !!hit.isset_up,
+      at: Number(hit.at) || 0,
+      pending: false
+    };
+    mem[key] = entry;
+    return entry;
+  }
+
+  /** 固化到内存 + 持久化；pending 态只留内存，绝不落盘。 */
+  function voteXSave(ns, id, entry) {
+    const cfg = VOTE_NS[ns];
+    const mem = voteXStore(ns);
+    if (!cfg || !mem || !entry) return null;
+    const key = String(id === null || id === undefined ? '' : id);
+    if (!key) return null;
+    const clean = {
+      up: typeof entry.up === 'number' && isFinite(entry.up) ? entry.up : 0,
+      isset_up: !!entry.isset_up,
+      at: Number(entry.at) || Date.now(),
+      pending: !!entry.pending
+    };
+    mem[key] = clean;
+    if (!clean.pending) {
+      const disk = voteXDisk(ns);
+      disk[key] = { up: clean.up, isset_up: clean.isset_up, at: clean.at };
+      TG.store.set(cfg.storeKey, disk);
+    }
+    return clean;
+  }
+
+  /** 用列表真值注入（评论来自 getTopicCommentList.vote，链接来自 getLinkVote）。 */
+  function voteXSeed(ns, id, up, issetUp) {
+    const entry = voteXPeek(ns, id) || { up: 0, isset_up: false, at: 0, pending: false };
+    if (entry.pending) return entry; // pending 期不被列表态覆盖，避免打断乐观更新
+    const n = U.num(up);
+    return voteXSave(ns, id, {
+      up: n === null ? 0 : Math.max(0, n),
+      isset_up: !!issetUp,
+      at: Date.now(),
+      pending: false
+    });
+  }
+
+  function voteXEmit(ns, id, entry, extra) {
+    TG.bus.emit('tg:voteX', {
+      ns: ns,
+      id: String(id),
+      up: entry ? entry.up : 0,
+      issetUp: !!(entry && entry.isset_up),
+      pending: !!(entry && entry.pending),
+      rollback: !!(extra && extra.rollback)
+    });
+  }
+
+  /** 统一回滚：恢复点击前快照 + rollback 事件 + 轻提示。 */
+  function voteXFail(ns, id, before, env) {
+    const rolled = voteXSave(ns, id, {
+      up: before.up, isset_up: before.isset_up, at: before.at, pending: false
+    });
+    voteXEmit(ns, id, rolled, { rollback: true });
+    if (env && env.reason === 'auth') {
+      TG.overlays.auth.open({ reason: '登录后可以点赞' });
+    } else {
+      TG.toast((env && env.message) || '点赞没成功，请稍后再试', 'warn');
+    }
+    return false;
+  }
+
+  /**
+   * 查状态：link 走 getLinkVote（含 10 分钟本地缓存）；comment 以列表注入为准。
+   * @returns {Promise<Object|null>}
+   */
+  function voteXGet(ns, id) {
+    const cfg = VOTE_NS[ns];
+    if (!cfg) return Promise.resolve(null);
+    const key = String(id === null || id === undefined ? '' : id);
+    if (!key) return Promise.resolve(null);
+    const hit = voteXPeek(ns, key);
+    if (ns === 'comment' || (hit && !hit.pending && Date.now() - hit.at < VOTE_X_TTL)) {
+      return Promise.resolve(hit);
+    }
+    const params = {};
+    params[cfg.idField] = key;
+    return TG.api.call(cfg.readListEp, params).then(function (env) {
+      // status 0 = 网络/代理不可用，不做任何状态改写
+      if (env.status !== 200) return hit || null;
+      const d = env.data && typeof env.data === 'object' ? env.data : null;
+      if (!d) return hit || null;
+      const n = U.num(d.count);
+      const entry = voteXSave(ns, key, {
+        up: n === null ? 0 : Math.max(0, n),
+        isset_up: !!d.isup,
+        at: Date.now(),
+        pending: false
+      });
+      voteXEmit(ns, key, entry);
+      return entry;
+    }).catch(function () { return hit || null; });
+  }
+
+  /**
+   * 写后回读唯一判真：comment=commentVoteData（裸 bool），link=getLinkVote。
+   * normalizeCall 把裸 false 判成 ok:false，但 status 仍 200 / data 仍为 false，
+   * 因此用 status===200 + data 类型判定，避免把合法「未赞」误判成请求失败。
+   * @returns {Promise<boolean>}
+   */
+  function voteXReadBack(ns, id, expectUp) {
+    const cfg = VOTE_NS[ns];
+    if (!cfg) return Promise.resolve(false);
+    const key = String(id === null || id === undefined ? '' : id);
+    const params = {};
+    params[cfg.idField] = key;
+    return TG.api.call(cfg.readBackEp, params).then(function (env) {
+      if (cfg.readBack === 'bool') {
+        return env.status === 200 && typeof env.data === 'boolean' && env.data === expectUp;
+      }
+      if (env.status !== 200 || !env.data || typeof env.data !== 'object') return false;
+      return !!env.data.isup === expectUp;
+    }).catch(function () { return false; });
+  }
+
+  /**
+   * 点赞 / 取消。门控关闭直接返回 false（零入口零请求）。
+   * @param {'comment'|'link'} ns
+   * @param {string|number} id
+   * @returns {Promise<boolean>} 站点真值确认后的最终状态是否成立
+   */
+  function voteXTap(ns, id) {
+    const cfg = VOTE_NS[ns];
+    if (!cfg) return Promise.resolve(false);
+    if (!TG.addon || typeof TG.addon.on !== 'function' || TG.addon.on() !== true) {
+      return Promise.resolve(false);
+    }
+    const key = String(id === null || id === undefined ? '' : id);
+    if (!key) return Promise.resolve(false);
+
+    const session = TG.state.get('session');
+    if (!session || !session.ok) {
+      TG.overlays.auth.open({
+        reason: '登录后可以点赞',
+        replay: function () { voteXTap(ns, key); }
+      });
+      return Promise.resolve(false);
+    }
+    if (!TG.env.online()) {
+      TG.toast('需要网络才能点赞', 'warn');
+      return Promise.resolve(false);
+    }
+    const current = voteXPeek(ns, key);
+    if (current && current.pending) return Promise.resolve(false);
+    // commentVote 有独立频控（invitation_error），全局最小间隔 + pending 期连点忽略
+    if (cfg.minInterval > 0 && Date.now() - (voteXLastWrite[ns] || 0) < cfg.minInterval) {
+      TG.toast('点的太快啦，稍后再试', 'warn');
+      return Promise.resolve(false);
+    }
+    voteXLastWrite[ns] = Date.now();
+
+    const before = current || { up: 0, isset_up: false, at: 0, pending: false };
+    const base = typeof before.up === 'number' ? before.up : 0;
+    const dir = before.isset_up ? -1 : 1;
+    const expectUp = !before.isset_up;
+    const expectCount = Math.max(0, base + dir);
+    voteXSave(ns, key, { up: expectCount, isset_up: expectUp, at: Date.now(), pending: true });
+    voteXEmit(ns, key, voteXPeek(ns, key));
+
+    const params = {};
+    params[cfg.idField] = key;
+    params.type = 'up';
+    return TG.api.call(cfg.writeEp, params).then(function (env) {
+      if (ns === 'link') {
+        // 写返回裸整数 1 / -1；必须严格等于预期方向，0/false/对象一律失败
+        const resp = env.data;
+        if (env.ok && typeof resp === 'number' && (resp === 1 || resp === -1) && resp === dir) {
+          const final = voteXSave(ns, key, {
+            up: expectCount, isset_up: expectUp, at: Date.now(), pending: false
+          });
+          voteXEmit(ns, key, final);
+          return true;
+        }
+        return voteXFail(ns, key, before, env);
+      }
+      // comment 写返回 {comment_up,comment_down} 对象不足以判成功（实测假成功），一律回读
+      if (!env.ok || env.reason === 'auth') return voteXFail(ns, key, before, env);
+      return voteXReadBack(ns, key, expectUp).then(function (matched) {
+        if (matched) {
+          const final = voteXSave(ns, key, {
+            up: expectCount, isset_up: expectUp, at: Date.now(), pending: false
+          });
+          voteXEmit(ns, key, final);
+          return true;
+        }
+        return voteXFail(ns, key, before, {
+          message: '点赞没成功，请稍后再试', reason: ''
+        });
+      });
+    }).catch(function () {
+      return voteXFail(ns, key, before, { message: '点赞没成功，请稍后再试', reason: '' });
+    });
+  }
+
+  /* ==========================================================================
    * 2. 评论：解析
    * ========================================================================== */
 
@@ -983,6 +1243,18 @@
     TG.bus.emit('tg:mission', vm);
   }
 
+  /**
+   * 日历与积分/连续天数同源刷新：只触发加载，日历 VM 独立存放。
+   * skipCalendar=true 供补签成功后的精确控制（日历由日历模块自己 force 回源一次），
+   * 避免同源刷新与补签回源重复打接口。
+   */
+  function syncCalendar(force, skipCalendar) {
+    if (skipCalendar === true) return;
+    if (!TG.calendar || typeof TG.calendar.load !== 'function') return;
+    const sm = typeof TG.calendar.current === 'function' ? TG.calendar.current() : U.today().slice(0, 7);
+    Promise.resolve(TG.calendar.load(sm, force === true)).catch(function () { /* 日历失败不影响签到主链路 */ });
+  }
+
   function staleFromCache() {
     const cached = TG.store.get('mission', null);
     if (!cached || typeof cached !== 'object') return null;
@@ -1001,7 +1273,7 @@
    * 刷新签到与积分。
    * @param {boolean} [force] 忽略 60 秒节流
    */
-  function refreshMission(force) {
+  function refreshMission(force, opts) {
     // 调试注入态（?demo=mission / mission-unknown / offline）不覆盖，保证截图分支稳定
     if (TG.state.get('demo')) return Promise.resolve(TG.state.get('mission'));
     const session = TG.state.get('session');
@@ -1045,6 +1317,8 @@
       const vm = buildVM(missionEnv.data || {}, userEnv.data || {}, cached);
       vm.fetchedAt = U.nowISO();
       cacheMission(vm);
+      // 日历与积分/连续天数同一刷新时机（AC-6/AC-7）；force 一并透传。
+      syncCalendar(force, opts && opts.skipCalendar);
       return vm;
     }).catch(function () {
       refreshing = null;
@@ -1237,8 +1511,26 @@
     if (TG.views && TG.views.isMounted('discover')) TG.views.update('discover');
   });
 
+  // 日历首次联动：mission 数据已到但日历尚未加载时补拉一次（非 force，优先吃缓存）。
+  // 后续刷新的日历回源由 refreshMission() 内的 syncCalendar 负责，避免重复请求。
+  TG.bus.on('tg:mission', function () {
+    if (!TG.calendar || typeof TG.calendar.load !== 'function') return;
+    if (TG.calendar.vm && TG.calendar.vm()) return;
+    syncCalendar(false, false);
+  });
+
   TG.social = {
     vote: { get: get, tap: tap, peek: peek },
+    /** 通用投票器：评论 / 链接；与 vote（文章 / 文档）命名空间严格隔离。 */
+    voteX: {
+      NS: VOTE_NS,
+      peek: voteXPeek,
+      get: voteXGet,
+      tap: voteXTap,
+      seed: voteXSeed,
+      save: voteXSave,
+      readBack: voteXReadBack
+    },
     comments: {
       fetch: fetchComments,
       parse: parseList,
@@ -1253,6 +1545,20 @@
       sign: signMission,
       maybeRefresh: maybeRefresh,
       build: buildVM
+    },
+    /** 日历只读访问器：返回 TG.calendar 模块（渲染与数据由 calendar.js 负责）。 */
+    calendar: {
+      current: function () {
+        return TG.calendar && typeof TG.calendar.current === 'function' ? TG.calendar.current() : '';
+      },
+      load: function (sm, force) {
+        return TG.calendar && typeof TG.calendar.load === 'function'
+          ? TG.calendar.load(sm, force)
+          : Promise.resolve(null);
+      },
+      vm: function () {
+        return TG.calendar && typeof TG.calendar.vm === 'function' ? TG.calendar.vm() : null;
+      }
     },
     feed: { hotComments: hotComments }
   };

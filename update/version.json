@@ -1,13 +1,13 @@
 {
-  "version": "3.4.8",
-  "versionCode": 30408,
+  "version": "3.4.9",
+  "versionCode": 30409,
   "releasedAt": "2026-12-14",
   "size": 137825814,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
-    "3.4.8：更新改回单线程直连GitHub（镜像加速），失败自动切COS兜底；修复多线程卡顿",
-    "3.4.7：消息点评论自动定位高亮，新增按设备灰度发布能力"
+    "3.4.9：评论与友情链接支持点赞（拓展包内开启）",
+    "3.4.8：更新改回单线程直连GitHub（镜像加速），失败自动切COS兜底；修复多线程卡顿"
   ],
   "apkUrl": "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk",
   "fallbackApkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.8.bin",

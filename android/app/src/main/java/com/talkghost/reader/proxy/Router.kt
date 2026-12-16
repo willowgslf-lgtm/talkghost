@@ -2602,6 +2602,10 @@ class Router(
             // 与 server.py ANON_ENDPOINTS 镜像。
             "app/documentIndex", "app/documentSingle",
             "getAskData", "getAnswerData",
+            // VOTE R1/R2 只读查询：评论已赞态 / 链接投票态（架构师实测匿名 POST 200）。
+            // 与 server.py ANON_ENDPOINTS / api.js READ_ONLY_ENDPOINTS 镜像一致。
+            // 写端点 commentVote / linkVote 刻意不加入，401 仍按会话过期处理。
+            "commentVoteData", "getLinkVote",
         )
         private val MODERATED_PAT = Regex("审核|待审|敏感|禁止|频率|太快|间隔|重复|请勿")
         private val AUTH_PAT = Regex("请先登录|未登录|user_error|rest_forbidden|需要登录|登录后")

@@ -79,6 +79,11 @@ ANON_ENDPOINTS = frozenset({
     "app/documentSingle",
     "getAskData",
     "getAnswerData",
+    # VOTE R1/R2 只读查询：评论已赞态 / 链接投票态（架构师实测匿名 POST 200）。
+    # 与 Router.kt ANON_ENDPOINTS / api.js READ_ONLY_ENDPOINTS 镜像一致。
+    # 写端点 commentVote / linkVote 刻意不加入，401 仍按会话过期处理。
+    "commentVoteData",
+    "getLinkVote",
 })
 
 # 站点用这些文案表达「未登录」，统一归一成 401 auth

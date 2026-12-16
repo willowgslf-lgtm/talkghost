@@ -1604,6 +1604,16 @@
       .filter(Boolean);
     return {
       id: num(c.comment_ID || c.comment_id || c.id),
+      // VOTE R1：站点 getTopicCommentList 自带 vote:{up,down,picked}（一级/二级评论均带），
+      // 已赞态与赞数以列表真值为准；voteX 回读仅用于写操作判真，无需额外查态请求。
+      vote: (function () {
+        const v = (c.vote && typeof c.vote === 'object') ? c.vote : {};
+        return {
+          up: num(v.up),
+          down: num(v.down),
+          picked: !!(v.picked || v.isset_up || v.isup)
+        };
+      })(),
       content: String(c.comment_content || c.content || c.comment || c.text || ''),
       author: {
         name: String(a.name || a.nickname || a.display_name || '匿名'),
@@ -1643,6 +1653,77 @@
     });
   }
 
+  /** VOTE R1：点赞门控（严格 ===true）。关闭态零渲染、零请求。 */
+  function voteAddonOn() {
+    return !!(TG.addon && typeof TG.addon.on === 'function' && TG.addon.on() === true);
+  }
+
+  /**
+   * VOTE R1：单条评论的点赞按钮。仅门控开启且 voteX 可用时拼接；
+   * 关闭态返回空串，commentHTML 输出与基线逐字节一致。
+   * @param {Object} c 归一后的评论
+   * @returns {string}
+   */
+  function commentVoteHTML(c) {
+    if (!voteAddonOn() || !c) return '';
+    const cid = num(c.id);
+    if (!(cid > 0)) return '';
+    const vx = TG.social && TG.social.voteX;
+    if (!vx || typeof vx.peek !== 'function') return '';
+    const v = c.vote || {};
+    // 列表真值注入（pending 期不被覆盖），后续 tap 的 before 快照即取自此
+    const entry = (typeof vx.seed === 'function'
+      ? vx.seed('comment', cid, num(v.up), !!v.picked)
+      : null) || vx.peek('comment', cid);
+    const pending = !!(entry && entry.pending);
+    const up = entry ? num(entry.up) : num(v.up);
+    const on = entry ? !!entry.isset_up : !!v.picked;
+    return '<button class="tg-cmtvote' + (on ? ' is-on' : '') + (pending ? ' is-pending' : '') +
+      '" type="button" data-action="cmt-vote" data-cid="' + esc(cid) +
+      '" aria-label="' + (on ? '取消点赞' : '点赞') + '">' +
+      '<span class="tg-cmtvote__icon">' + icon('i-like') + '</span>' +
+      '<span class="tg-cmtvote__count">' + (up > 0 ? String(up) : '赞') + '</span>' +
+      '</button>';
+  }
+
+  /**
+   * VOTE R1：评论 DOM 就绪后按 voteX 真值刷新按钮态（纯本地，不发请求）。
+   */
+  function hydrateCmtVotes() {
+    if (!voteAddonOn()) return;
+    const box = document.getElementById('cComments');
+    const vx = TG.social && TG.social.voteX;
+    if (!box || !vx || typeof vx.peek !== 'function' || typeof box.querySelectorAll !== 'function') return;
+    let buttons = [];
+    try {
+      buttons = Array.prototype.slice.call(box.querySelectorAll('[data-action="cmt-vote"]'));
+    } catch (err) {
+      buttons = [];
+    }
+    for (let i = 0; i < buttons.length; i += 1) {
+      const el = buttons[i];
+      const cid = num(el.getAttribute && el.getAttribute('data-cid'));
+      if (!(cid > 0)) continue;
+      const entry = vx.peek('comment', cid);
+      if (!entry) continue;
+      const on = !!entry.isset_up;
+      const pending = !!entry.pending;
+      if (el.classList) {
+        if (on) el.classList.add('is-on'); else el.classList.remove('is-on');
+        if (pending) el.classList.add('is-pending'); else el.classList.remove('is-pending');
+      }
+      if (el.querySelector) {
+        const count = el.querySelector('.tg-cmtvote__count');
+        if (count && typeof count.textContent !== 'undefined') {
+          count.textContent = entry.up > 0 ? String(entry.up) : '赞';
+        }
+      }
+      if (typeof el.setAttribute === 'function') {
+        el.setAttribute('aria-label', on ? '取消点赞' : '点赞');
+      }
+    }
+  }
+
   /**
    * 单条评论 HTML（复用 .tg-comment 结构）。
    * @param {Object} c 归一后的评论
@@ -1676,6 +1757,7 @@
       '<div class="tg-comment__meta">' +
       '<span>' + esc(name) + '</span>' +
       (time ? '<span>' + time + '</span>' : '') +
+      commentVoteHTML(c) +
       '</div>' +
       '<p class="tg-comment__text">' + text + '</p>' +
       '</div>' +
@@ -1718,6 +1800,8 @@
         icon('i-refresh') + '加载更多评论' + '</button>';
     }
     box.innerHTML = html.join('') + more;
+    // VOTE R1：评论 DOM 就绪后按 voteX 真值刷新点赞按钮（门控关闭时零开销返回）。
+    hydrateCmtVotes();
     // TODOS T02：评论 DOM 就绪后尝试定位（无目标时立即返回，零开销）。
     tryAnchorComment();
   }
@@ -1928,6 +2012,16 @@
         TG.overlays.auth.open({ reason: '登录后可浏览灵异圈' });
       }
     });
+    // VOTE R1：评论点赞（门控关闭 / pending 期直接忽略，绝不连点叠加请求）
+    ui.on('cmt-vote', function (el) {
+      if (!voteAddonOn()) return;
+      const cid = num(el && el.getAttribute && el.getAttribute('data-cid'));
+      if (!(cid > 0)) return;
+      if (el.classList && el.classList.contains('is-pending')) return;
+      const vx = TG.social && TG.social.voteX;
+      if (!vx || typeof vx.tap !== 'function') return;
+      Promise.resolve(vx.tap('comment', cid)).catch(function () { /* 点击路径绝不抛错 */ });
+    });
   }
 
   /**
@@ -1945,6 +2039,14 @@
     feed.at = Date.now();
     renderBody();
     return true;
+  }
+
+  // VOTE R1：投票真值 / 回滚事件驱动按钮刷新（只处理 comment 命名空间，不碰 tg:vote）
+  if (TG.bus && typeof TG.bus.on === 'function') {
+    TG.bus.on('tg:voteX', function (payload) {
+      if (!payload || payload.ns !== 'comment') return;
+      hydrateCmtVotes();
+    });
   }
 
   TG.circle = {
