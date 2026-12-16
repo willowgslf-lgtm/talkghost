@@ -57,13 +57,6 @@
             android:exported="false"
             android:process=":tts" />
 
-        <!-- 多线程分块下载：前台 Service + dataSync 类型，Android 14+ 必需类型声明，
-             否则 startForeground 抛 SecurityException。exported=false 仅本 App 可启动。 -->
-        <service
-            android:name=".proxy.ChunkDownloadService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
-
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -86,7 +79,4 @@
     <!-- 3.0.8 修复「点安装无法触发安装」：Android 6.0+ 应用内安装 APK 必须声明此权限，
          缺失时系统安装器收到 ACTION_VIEW 会静默拒绝（不弹窗也不报错），导致点了安装没反应。 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <!-- 多线程分块下载的前台 Service（Android 9+ / 14+ 分别要求两条权限）。 -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 </manifest>

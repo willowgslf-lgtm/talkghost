@@ -2141,6 +2141,12 @@ class Router(
 
         val local = bundledVersionJson()
         var meta = local ?: installedVersionJson()
+        // 下载源策略由本地 version.json 锁定：GitHub 主源 + COS 一次性兜底。
+        // 远端 version.json 只提供版本/changelog/size/sha，不允许覆盖 apkUrl，
+        // 否则 COS 上未同步的旧 apkUrl 会把默认源悄悄切回 COS。
+        // 本地源为空时仍允许云端注入（兼容老配置 / PWA）。
+        val localApkUrl = local?.optString("apkUrl", "").orEmpty()
+        val localFallback = local?.optString("fallbackApkUrl", "").orEmpty()
         val remoteUrl = local?.optString("remoteUrl", "") ?: ""
         if (remoteUrl.startsWith("http")) {
             try {
@@ -2158,6 +2164,9 @@ class Router(
                 // 云端不可达：继续用内置信息，保证「检查更新」不报错
             }
         }
+        // 合并后还原本地锁定的源策略（远端只改元数据，不改下载线路）。
+        if (localApkUrl.startsWith("http")) meta.put("apkUrl", localApkUrl)
+        if (localFallback.startsWith("http")) meta.put("fallbackApkUrl", localFallback)
         if (meta.optInt("versionCode", 0) < appVersionCode) {
             meta.put("version", appVersionName.ifEmpty { meta.optString("version") })
             meta.put("versionCode", appVersionCode)
@@ -2358,12 +2367,23 @@ class Router(
         // 非 http(s)（demo 的 /update/app.apk 等）不走系统下载器，交由旧流式路径兜底。
         if (!apkUrl.startsWith("http")) return bgUnsupported("安装包暂未上传")
 
-        val retry = parseQuery(query)["retry"]?.firstOrNull() == "1"
+        // retry=1：用户点「换线路重试」，前进到下一镜像；
+        // retry=2：GitHub 失败后的一次性 COS 兜底，直接走 fallbackApkUrl（不经镜像重写）。
+        // 其它值（含缺省）：固定用 GitHub 主源，按版本稳定选镜像。
+        val retryMode = parseQuery(query)["retry"]?.firstOrNull()?.toIntOrNull() ?: 0
+        val retry = retryMode == 1
+        val useFallback = retryMode == 2
         val version = meta.optString("version", "unknown")
         val expectedSize = meta.optLong("size", 0L)
         val expectedSha = meta.optString("sha256", "")
         val name = "talkghost-$version.apk"
-        val source = resolveApkSourceUrl(meta, version, rotate = retry)
+        val fallbackUrl = meta.optString("fallbackApkUrl", "")
+        val fallbackAvailable = fallbackUrl.startsWith("http") && fallbackUrl != apkUrl
+        val source = if (useFallback && fallbackAvailable) {
+            fallbackUrl
+        } else {
+            resolveApkSourceUrl(meta, version, rotate = retry)
+        }
 
         // ① 已存在且校验通过的文件（含旧流式下载留下的包）：直接告诉前端可安装。
         val target = bg.targetFile(version)
@@ -2388,12 +2408,24 @@ class Router(
         val id = try {
             bg.enqueue(source, version, "TalkGhost 更新 v$version", name)
         } catch (e: Exception) {
+            // GitHub 主源启动失败 → 自动切 COS 兜底一次（仅当前还没用兜底源时）。
+            // 只重试一次：兜底再次抛异常就直接 502，前端据此回退旧流式，绝不循环。
+            if (!useFallback && fallbackAvailable) {
+                try {
+                    val fid = bg.enqueue(fallbackUrl, version, "TalkGhost 更新 v$version", name)
+                    return Response.json(obj {
+                        put("ok", true); put("downloadId", fid); put("name", name)
+                        put("size", expectedSize); put("cached", false); put("reused", false)
+                        put("source", fallbackUrl); put("fallback", true)
+                    })
+                } catch (_: Exception) { /* 兜底也失败 → 落到下面的 502 */ }
+            }
             return Response.errorJson("后台下载启动失败：${e.message ?: e.javaClass.simpleName}", 502)
         }
         return Response.json(obj {
             put("ok", true); put("downloadId", id); put("name", name)
             put("size", expectedSize); put("cached", false); put("reused", false)
-            put("source", source)
+            put("source", source); put("fallback", useFallback)
         })
     }
 
@@ -2435,6 +2467,10 @@ class Router(
             put("ok", true); put("state", st.state); put("progress", progress)
             put("bytes", st.bytes); put("total", st.total); put("reason", st.reason)
             put("name", st.name.ifEmpty { "talkghost-$version.apk" }); put("verified", verified)
+            // GitHub 主源失败且存在 COS 兜底源时提示前端自动切一次；
+            // 「只切一次」由前端按版本去重 + Router 的 retry=2 一次性语义共同保证。
+            put("canFallback", st.state == BgStates.FAILED &&
+                meta.optString("fallbackApkUrl", "").startsWith("http"))
         })
     }
 

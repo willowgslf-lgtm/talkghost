@@ -93,9 +93,10 @@ class ProxyServer(
             appVersionName = appVersion.first,
             appVersionCode = appVersion.second,
             context = context,
-            // 后台下载驱动权交给自研前台 Service + 分块线程池；无 context（JVM 单测）时不注入，
+            // 后台下载驱动权交回系统 DownloadManager：单线程直连 COS 源实测 23-27MB/s，
+            // 自研多线程分块反而更慢且引入死锁，已回退。无 context（JVM 单测）时不注入，
             // 两条新路由返回 unsupported 让前端回退旧流式下载。
-            bgDownloader = context?.let { ChunkedBgDownloader(it.applicationContext) },
+            bgDownloader = context?.let { AndroidBgDownloader(it.applicationContext) },
         )
     }
 

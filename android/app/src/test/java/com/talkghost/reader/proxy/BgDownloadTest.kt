@@ -212,7 +212,7 @@ class BgDownloadTest {
     @Test
     fun defaultMirrorsContainNoDeadLines() {
         val mirrors = DownloadMirror.DEFAULT_MIRRORS
-        // 2026-12-15 按下载速度精选：只留快且稳的线路；慢/失效线路不得参与后台下载轮换
+        // 2026-12-16 按真实 APK 实测速度降序精选：只留快且稳的线路；慢/失效线路不得参与轮换
         // （后台按 version.hashCode() 轮换，慢线路即便在列表里也会被轮到）。
         assertEquals(4, mirrors.size)
         assertTrue(mirrors.contains("https://gh-proxy.com/"))
@@ -243,91 +243,6 @@ class BgDownloadTest {
         assertTrue(demo.getBoolean("unsupported"))
     }
 
-    // ---------- 分块实现的状态映射 / 重启记忆 / 异常降级（T05 扩展） ----------
-
-    @Test
-    fun chunkStatusMapperKeepsBgContract() {
-        val name = "talkghost-3.4.3.apk"
-        val running = ChunkJobState(
-            version = "3.4.3", sourceUrl = "https://gh-proxy.com/x.apk",
-            total = 1000L, jobId = 77L, status = ChunkStates.DOWNLOADING,
-            pieces = mapOf(0 to PieceState(0, 0L, 999L, bytesDone = 120L)),
-        )
-        val st = ChunkStatusMapper.map(running, name)
-        assertEquals(BgStates.RUNNING, st.state)
-        assertEquals(12, st.progress)
-        assertTrue(st.progress in 0..99)
-        assertEquals(120L, st.bytes)
-        assertEquals(1000L, st.total)
-        assertEquals(name, st.name)
-        assertFalse(st.verified) // verified 一律由 Router 用 apkFileValid 再算
-
-        val unknown = ChunkStatusMapper.map(running.copy(total = -1L), name)
-        assertEquals(-1, unknown.progress)
-        assertEquals(-1L, unknown.total)
-
-        val success = ChunkStatusMapper.map(running.copy(status = ChunkStates.SUCCESS), name)
-        assertEquals(BgStates.SUCCESS, success.state)
-        assertEquals(100, success.progress)
-
-        val failed = ChunkStatusMapper.map(
-            running.copy(status = ChunkStates.FAILED, reason = "HTTP 502"), name,
-        )
-        assertEquals(BgStates.FAILED, failed.state)
-        assertEquals("HTTP 502", failed.reason)
-    }
-
-    @Test
-    fun chunkStatusMapperFailsZombieJobInsteadOfEndlessRunning() {
-        val name = "talkghost-3.4.5.apk"
-        // 僵尸 job：状态仍在 downloading，但超过 10 分钟没有任何进度落盘。
-        val zombie = ChunkJobState(
-            version = "3.4.5", sourceUrl = "https://cos/x.apk",
-            total = 137835750L, jobId = 88L, status = ChunkStates.DOWNLOADING,
-            updatedAt = System.currentTimeMillis() - ChunkJobState.STALE_MS - 1000L,
-            pieces = mapOf(0 to PieceState(0, 0L, 999L, bytesDone = 120L)),
-        )
-        val st = ChunkStatusMapper.map(zombie, name)
-        assertEquals(BgStates.FAILED, st.state)
-        assertEquals(-1, st.progress)
-        assertTrue(st.reason.contains("长时间"))
-
-        // 刚落过进度的新 job 不能被误判为卡死。
-        val live = zombie.copy(updatedAt = System.currentTimeMillis())
-        assertEquals(BgStates.RUNNING, ChunkStatusMapper.map(live, name).state)
-    }
-
-    @Test
-    fun chunkStoreRestartKeepsActiveIdForVersion() {
-        // 两个 Store 实例共享 backing → 模拟 WebView 重建 / 进程重启后的记忆恢复。
-        class MemoryStore(private val backing: MutableMap<String, ChunkJobState>) : ChunkStateStore {
-            override fun load(version: String): ChunkJobState? = backing[version]
-            override fun save(state: ChunkJobState) { backing[state.version] = state }
-            override fun updatePiece(version: String, piece: PieceState) {
-                val job = backing[version] ?: return
-                backing[version] = job.copy(pieces = job.pieces + (piece.index to piece))
-            }
-            override fun clear(version: String) { backing.remove(version) }
-            override fun activeVersion(): String? =
-                backing.values.firstOrNull { it.isActive() }?.version
-        }
-
-        val backing = mutableMapOf<String, ChunkJobState>()
-        val before = MemoryStore(backing)
-        before.save(ChunkJobState(
-            version = "3.4.3", sourceUrl = "https://gh-proxy.com/x.apk",
-            jobId = 424242L, status = ChunkStates.DOWNLOADING,
-        ))
-        val after = MemoryStore(backing)
-        assertEquals("3.4.3", after.activeVersion())
-        assertEquals(424242L, after.load("3.4.3")?.jobId)
-        assertTrue(after.load("3.4.3")!!.isActive())
-
-        // 完成后 activeIdForVersion 语义必须回到 null（Router 不再误判 reused）
-        after.save(after.load("3.4.3")!!.copy(status = ChunkStates.SUCCESS))
-        assertEquals(null, after.activeVersion())
-    }
-
     @Test
     fun enqueueExceptionReturns502SoFrontendFallsBackToStream() {
         val fake = FakeBgDownloader()
@@ -340,5 +255,90 @@ class BgDownloadTest {
         val out = getBody(res)
         assertFalse(out.getBoolean("ok"))
         assertTrue(out.getString("message").contains("启动失败"))
+    }
+
+    // ---------- GitHub 主源 + COS 一次性兜底（故障注入） ----------
+
+    private fun sourceMeta(): JSONObject = JSONObject()
+        .put("version", "3.4.7")
+        .put("versionCode", 30407)
+        .put("apkUrl", "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk")
+        .put("fallbackApkUrl", "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.7.bin")
+        .put("size", 137841894L)
+        .put("sha256", "c1985d6bf9e9619d897dc4d8144eb5862df5ee87326aebaa246d010d97822ed4")
+        .put("mirrors", JSONArray())
+
+    @Test
+    fun defaultSourceNeverUsesCosFallback() {
+        val fake = FakeBgDownloader()
+        val out = getBody(router(fake, sourceMeta()).handle(req("/api/app/download-bg")))
+        assertTrue(out.getBoolean("ok"))
+        assertFalse(out.optBoolean("fallback")) // 默认 GitHub 主源，不带兜底标记
+        assertFalse(out.getString("source").contains("myqcloud.com")) // 绝不走 COS
+        // GitHub Release 大资产必须走镜像加速前缀，且保留 GitHub 原链。
+        val src = out.getString("source")
+        assertTrue("应保留 GitHub 原链: $src", src.contains("github.com/willowgslf-lgtm/talkghost"))
+        assertTrue("应加镜像前缀: $src",
+            listOf("gh-proxy.com", "gh-proxy.org", "kdns.fr", "fastgit.cc").any { src.contains(it) })
+        assertEquals(1, fake.enqueued.size)
+    }
+
+    @Test
+    fun retry2UsesCosFallbackOnce() {
+        val fake = FakeBgDownloader()
+        val m = sourceMeta()
+        val out = getBody(router(fake, m).handle(req("/api/app/download-bg?retry=2")))
+        assertTrue(out.getBoolean("ok"))
+        assertTrue(out.getBoolean("fallback"))
+        assertEquals(m.getString("fallbackApkUrl"), out.getString("source"))
+        assertEquals(1, fake.enqueued.size)
+    }
+
+    @Test
+    fun enqueueFailureAutoFallsBackToCosExactlyOnce() {
+        val fake = FakeBgDownloader()
+        val m = sourceMeta()
+        val attempts = mutableListOf<String>()
+        val flaky = object : BgDownloader by fake {
+            override fun enqueue(sourceUrl: String, version: String, title: String, desc: String): Long {
+                attempts.add(sourceUrl)
+                if (sourceUrl != m.getString("fallbackApkUrl")) throw IllegalStateException("GitHub 502")
+                return 4242L
+            }
+        }
+        val res = router(flaky, m).handle(req("/api/app/download-bg"))
+        assertEquals(200, res.status)
+        val out = getBody(res)
+        assertTrue(out.getBoolean("ok"))
+        assertTrue(out.getBoolean("fallback"))
+        assertEquals(4242L, out.getLong("downloadId"))
+        // 主源一次 + COS 兜底一次；没有第三次尝试。
+        assertEquals(2, attempts.size)
+        assertEquals(m.getString("fallbackApkUrl"), attempts[1])
+    }
+
+    @Test
+    fun bothSourcesFailReturns502WithoutLoop() {
+        val fake = FakeBgDownloader()
+        var attempts = 0
+        val dead = object : BgDownloader by fake {
+            override fun enqueue(sourceUrl: String, version: String, title: String, desc: String): Long {
+                attempts++
+                throw IllegalStateException("网络失败")
+            }
+        }
+        val res = router(dead, sourceMeta()).handle(req("/api/app/download-bg"))
+        assertEquals(502, res.status)
+        assertEquals(2, attempts) // 主源 + 兜底各一次，绝不循环第三次
+    }
+
+    @Test
+    fun failedStatusAdvertisesFallbackOnlyWhenConfigured() {
+        val fake = FakeBgDownloader()
+        fake.rows[1000L] = BgStatus(state = BgStates.FAILED, reason = "HTTP 502", progress = -1)
+        val withFallback = getBody(router(fake, sourceMeta()).handle(req("/api/app/download-status?id=1000")))
+        assertTrue(withFallback.getBoolean("canFallback"))
+        val without = getBody(router(fake, meta()).handle(req("/api/app/download-status?id=1000")))
+        assertFalse(without.getBoolean("canFallback"))
     }
 }

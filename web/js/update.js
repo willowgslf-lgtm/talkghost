@@ -41,7 +41,10 @@
     hasTotal: false,     // 下载总大小是否已知（Content-Length / meta.size）
     // 两个正交字段：状态枚举 idle|checking|latest|available|downloading|failed|downloaded 不变。
     bgMode: false,       // true = 系统 DownloadManager 驱动（Android）；false = 旧流式路径
-    bgId: 0              // 当前 DownloadManager downloadId
+    bgId: 0,             // 当前 DownloadManager downloadId
+    // COS 兜底：记录已经自动切过兜底源的版本号。GitHub 主源失败时每版本只自动切一次，
+    // 兜底再次失败就停在失败态，绝不循环重试。
+    fallbackVersion: ''
   };
   let bgTimer = null;   // 仅「可见 + downloading + bgMode」时才存在（面板开不开都刷新细条）
   let notifyAsked = false;
@@ -444,15 +447,18 @@
       downloadStream();
       return;
     }
-    startBgDownload(!!retry);
+    // retry 透传数字：1=换线路，2=GitHub 失败后的一次性 COS 兜底；0=默认 GitHub 主源。
+    startBgDownload(retry ? Number(retry) : 0);
   }
 
   /** 发起 / 复用系统后台下载；unsupported 或任何错误都回退旧流式路径。 */
   function startBgDownload(retry) {
     askNotifyOnce();
     // 普通触发不带参数（同一版本锁定同一镜像，重复点击可复用在途任务）；
-    // 只有「换线路重试」带 retry=1，才让原生前进到下一镜像并清残包。
-    const path = '/api/app/download-bg' + (retry ? '?retry=1' : '');
+    // 「换线路重试」带 retry=1 前进到下一镜像；「COS 兜底」带 retry=2 切 fallbackApkUrl。
+    const mode = Number(retry) || 0;
+    const path = '/api/app/download-bg' + (mode ? '?retry=' + mode : '');
+    if (mode === 2) state.fallbackVersion = String((state.meta && state.meta.version) || '');
     return TG.api.get(path).then(function (env) {
       const d = env && env.data;
       // 注意：HTTP 200 + {ok:false, unsupported:true} 在 api.js 里会是 env.ok=true，
@@ -541,6 +547,16 @@
       }
       if (d.state === 'failed') {
         stopBgPolling();
+        const ver = String((state.meta && state.meta.version) || '');
+        // GitHub 主源失败 → 自动切 COS 兜底一次（每版本仅一次，兜底再失败就停在失败态）。
+        // canFallback 由 Router 依据 fallbackApkUrl 下发；fallbackVersion 保证无循环。
+        if (d.canFallback === true && state.fallbackVersion !== ver) {
+          state.fallbackVersion = ver;
+          TG.toast('主线路下载失败，正在切换备用源重试…');
+          setBarText('主线路下载失败，正在切换备用源…');
+          startBgDownload(2);
+          return env;
+        }
         state.phase = 'failed';
         state.error = '下载失败：' + String(d.reason || '网络异常');
         renderPanel();

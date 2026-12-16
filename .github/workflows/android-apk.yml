@@ -242,13 +242,15 @@ jobs:
               'size': int(os.environ['APK_SIZE']),
               'sha256': os.environ['APK_SHA256'],
               'changelog': changelog,
-              # apkUrl 优先沿用仓库 update/version.json 里的源（如 COS 直链，国内快 20 倍）；
-              # 源文件没写（或仍是旧占位）才回落到 GitHub Release 自包含兜底源。
-              # 注意：COS 默认域名禁分发 .apk，需用 .bin 后缀；发版前须把 APK 传COS对应路径。
-              'apkUrl': base.get('apkUrl') if str(base.get('apkUrl', '')).startswith('https://') else (
-                  'https://github.com/%s/releases/latest/download/app-release.apk' % os.environ['REPO_SLUG']
+              # 默认下载源固定 GitHub Release 单线程直链 + 镜像加速（3.3.x 稳定方案）。
+              # COS 只作 GitHub 失败/超时时的一次性兜底源，平时绝不走：兜底链接从仓库
+              # version.json 的 fallbackApkUrl 继承（COS 默认域名禁分发 .apk，须用 .bin）。
+              'apkUrl': 'https://github.com/%s/releases/latest/download/app-release.apk' % os.environ['REPO_SLUG'],
+              'fallbackApkUrl': base.get('fallbackApkUrl', ''),
+              # 版本检查仍走 COS 快通道（只有 APK 下载改 GitHub）；源文件没写才回落 GitHub。
+              'remoteUrl': base.get('remoteUrl') or (
+                  'https://github.com/%s/releases/latest/download/version.json' % os.environ['REPO_SLUG']
               ),
-              'remoteUrl': 'https://github.com/%s/releases/latest/download/version.json' % os.environ['REPO_SLUG'],
           })
           pathlib.Path('dist/version.json').write_text(
               json.dumps(meta, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

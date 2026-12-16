@@ -684,6 +684,8 @@ def app_version_payload() -> dict:
         "size": size,
         "changelog": changelog if isinstance(changelog, list) else [],
         "apkUrl": apk_url,
+        # GitHub 主源失败时的一次性 COS 兜底源（缺省为空则不兜底）。
+        "fallbackApkUrl": str(meta.get("fallbackApkUrl") or ""),
         "force": bool(meta.get("force")),
         "minVersion": str(meta.get("minVersion") or ""),
         # 云端应急开关：只有显式 false 才让前端回退旧 save-apk 流式；

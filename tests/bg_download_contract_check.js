@@ -118,8 +118,12 @@ function harness(options) {
       get: function (path) {
         calls.push(path);
         if (path === '/api/app/version') return Promise.resolve({ ok: true, status: 200, data: meta });
-        if (path === '/api/app/download-bg') return Promise.resolve(state.bgStart);
-        if (path.indexOf('/api/app/download-status') === 0) return Promise.resolve(state.bgStatus);
+        if (path.indexOf('/api/app/download-bg') === 0) return Promise.resolve(state.bgStart);
+        if (path.indexOf('/api/app/download-status') === 0) {
+          // 支持函数式桩：按调用序返回不同状态，用于故障注入（GitHub 失败 → COS 成功）。
+          const st = typeof state.bgStatus === 'function' ? state.bgStatus(path) : state.bgStatus;
+          return Promise.resolve(st);
+        }
         return Promise.resolve({ ok: true, status: 200, data: { ok: true } });
       },
     },
@@ -386,6 +390,72 @@ async function main() {
         assert(item.h.calls.indexOf('/api/app/download-bg') >= 0, item.label + ' 应请求 download-bg');
         assert(item.h.calls.indexOf('/api/app/save-apk') < 0, item.label + ' 不得回退 save-apk');
       }
+    });
+  }
+
+  // 13. GitHub 主源失败 → 自动切 COS 兜底一次，兜底成功后进入可安装
+  {
+    const h = harness({ meta: {
+      apkUrl: 'https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk',
+      fallbackApkUrl: 'https://cos.example/app-3.4.7.bin',
+    } });
+    h.openPanel();
+    let n = 0;
+    h.state.bgStatus = function () {
+      n += 1;
+      if (n === 1) {
+        return { ok: true, status: 200, data: {
+          ok: true, state: 'failed', reason: 'HTTP 502', canFallback: true,
+        } };
+      }
+      return { ok: true, status: 200, data: {
+        ok: true, state: 'success', progress: 100, bytes: 1000, total: 1000, verified: true,
+      } };
+    };
+    await h.TG.update.check(false);
+    await flush();
+    check('GitHub 失败自动切 COS 一次（?retry=2）', function () {
+      const retries = h.calls.filter(function (c) { return c === '/api/app/download-bg?retry=2'; });
+      assert.strictEqual(retries.length, 1, '应且仅应触发一次兜底重试');
+    });
+    check('兜底成功后进入可安装终态', function () {
+      assert.strictEqual(h.TG.update.state(), 'downloaded');
+      assert.strictEqual(h.intervals.size, 0, '终态必须停表');
+    });
+  }
+
+  // 14. 兜底也失败 → 不再切第二次（无循环），停在 failed
+  {
+    const h = harness({ meta: {
+      apkUrl: 'https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk',
+      fallbackApkUrl: 'https://cos.example/app-3.4.7.bin',
+    } });
+    h.openPanel();
+    h.state.bgStatus = { ok: true, status: 200, data: {
+      ok: true, state: 'failed', reason: 'HTTP 502', canFallback: true,
+    } };
+    await h.TG.update.check(false);
+    await flush();
+    check('兜底失败后不循环重试（仅一次 ?retry=2）', function () {
+      const retries = h.calls.filter(function (c) { return c === '/api/app/download-bg?retry=2'; });
+      assert.strictEqual(retries.length, 1, '兜底再失败不得触发第二次');
+      assert.strictEqual(h.TG.update.state(), 'failed');
+    });
+  }
+
+  // 15. 无故障时绝不走 COS（默认路径观测）
+  {
+    const h = harness({ meta: {
+      apkUrl: 'https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk',
+      fallbackApkUrl: 'https://cos.example/app-3.4.7.bin',
+    } });
+    h.openPanel();
+    await h.TG.update.check(false);
+    await flush();
+    check('无故障时默认路径不触发 COS 兜底', function () {
+      assert(h.calls.indexOf('/api/app/download-bg') >= 0, '应走默认 GitHub 后台下载');
+      assert.strictEqual(h.calls.indexOf('/api/app/download-bg?retry=2'), -1, '不得触发 COS 兜底');
+      assert.strictEqual(h.TG.update.state(), 'downloading');
     });
   }
 

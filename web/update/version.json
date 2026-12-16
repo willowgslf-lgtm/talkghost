@@ -1,15 +1,16 @@
 {
-  "version": "3.4.7",
-  "versionCode": 30407,
+  "version": "3.4.8",
+  "versionCode": 30408,
   "releasedAt": "2026-12-14",
-  "size": 137834018,
+  "size": 137841894,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
-    "3.4.7：消息点评论自动定位高亮，新增按设备灰度发布能力",
-    "3.4.6：修复后台下载卡在“下载中”的问题，增加云端应急下载开关"
+    "3.4.8：更新改回单线程直连GitHub（镜像加速），失败自动切COS兜底；修复多线程卡顿",
+    "3.4.7：消息点评论自动定位高亮，新增按设备灰度发布能力"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.6.bin",
+  "apkUrl": "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk",
+  "fallbackApkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.7.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json",
-  "sha256": "c0f20c67c192fd0c542329c2de1bdfc987ee3ca3fffc1bcd67aa1af765cfa152"
+  "sha256": "c1985d6bf9e9619d897dc4d8144eb5862df5ee87326aebaa246d010d97822ed4"
 }

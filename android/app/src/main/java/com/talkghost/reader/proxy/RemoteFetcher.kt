@@ -125,21 +125,21 @@ object DownloadMirror {
     const val KEY_RANGE_START = "tg_range_start"
 
     /**
-     * 内置默认镜像（2026-12-15 按「下载速度」精选，version.json 下发 mirrors 则以远端为准）。
+     * 内置默认镜像（2026-12-16 按「实测速度降序」精选，version.json 下发 mirrors 则以远端为准）。
      *
-     * 用户反馈更新慢，主理人对 v3.4.2 真实 Release APK 做前 3MB 下载测速：
-     *   xsadwsd.kdns.fr 2.24MB/s（最快）、fastgit.cc 1.80MB/s、
-     *   gh-proxy.com / gh-proxy.org（官方主站+统一域名，社区长期首选，稳定）。
-     * 因后台下载按 version.hashCode() 在此列表轮换（防重下），故只保留「快且稳」的线路，
-     * 让用户无论轮到哪条都快——慢线路即便只在列表里也会被轮到。
-     * 剔除：github.ednovas.xyz（1.18MB/s 偏慢）、tvv.tw（复测连不上）、
-     *   gh-proxy 之外的 ghproxy.net（失效）、ghproxy.imciel.com（403）、ghfast.top（社区实测不稳）。
+     * 主理人用真实 v3.4.7 APK 前 3MB 下载测速（代理 7890，全部 HTTP 206 可用）：
+     *   xsadwsd.kdns.fr 2.61MB/s（最快）、fastgit.cc 2.20MB/s、
+     *   gh-proxy.org 复测 3 次全通、gh-proxy.com 0.98MB/s（最慢）；直连 GitHub 1.73MB/s。
+     * 无失效线路，不增删；顺序按速度降序排列，使轮换起点（hashCode / rotate）优先快线。
+     * 因后台下载按 version.hashCode() 在此列表轮换（防重下），慢线路即便在列表里也会被轮到，
+     * 故候选备用全部淘汰：ghproxy.imciel.com（403）、tvv.tw（连不上）、moeyy（404）、
+     *   github.ednovas.xyz（0.45MB/s）、ghfast.top（0.35MB/s）、ghproxy.net（失效）。
      */
     val DEFAULT_MIRRORS: List<String> = listOf(
-        "https://gh-proxy.com/",
-        "https://gh-proxy.org/",
         "https://xsadwsd.kdns.fr/",
         "https://fastgit.cc/",
+        "https://gh-proxy.org/",
+        "https://gh-proxy.com/",
     )
 
     private val cursor = AtomicInteger(0)

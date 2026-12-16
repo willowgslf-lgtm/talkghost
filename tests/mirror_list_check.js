@@ -15,15 +15,18 @@ const src = fs.readFileSync(
   'utf8',
 );
 
+// 2026-12-16 真实 v3.4.7 APK 前 3MB 实测速度降序（代理 7890，均 HTTP 206）：
+//   kdns.fr 2.61MB/s → fastgit.cc 2.20MB/s → gh-proxy.org 复测3次全通 → gh-proxy.com 0.98MB/s。
+// 直连 GitHub 1.73MB/s；轮换起点 (hashCode/rotate) 应优先命中快线，故顺序不可调换。
 const EXPECTED = [
-  'https://gh-proxy.com/',
-  'https://gh-proxy.org/',
   'https://xsadwsd.kdns.fr/',
   'https://fastgit.cc/',
+  'https://gh-proxy.org/',
+  'https://gh-proxy.com/',
 ];
-// 失效 + 实测偏慢/连不上的线路都不得参与轮换（后台按 hashCode 轮换，慢线路也会被轮到）。
+// 失效 + 实测偏慢/连不上的候选备用都不得参与轮换（后台按 hashCode 轮换，慢线路也会被轮到）。
 const DEAD = ['ghfast.top', 'ghproxy.net', 'ghproxy.imciel.com',
-  'github.ednovas.xyz', 'tvv.tw'];
+  'github.ednovas.xyz', 'tvv.tw', 'moeyy'];
 
 const block = src.slice(
   src.indexOf('val DEFAULT_MIRRORS: List<String> = listOf('),
@@ -37,7 +40,7 @@ function check(name, fn) {
   catch (err) { checks.push('FAIL  ' + name + ' :: ' + err.message); console.error('FAIL  ' + name + ' :: ' + err.message); process.exitCode = 1; }
 }
 
-check('六条可用线路按稳定性排序', function () {
+check('四条可用线路按实测速度降序', function () {
   assert.deepStrictEqual(found, EXPECTED);
 });
 check('含官方主站与新域名', function () {

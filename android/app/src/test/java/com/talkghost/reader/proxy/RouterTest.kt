@@ -1481,6 +1481,28 @@ class RouterTest {
     }
 
     @Test
+    fun appVersionKeepsLocalApkSourceAgainstStaleRemote() {
+        // 本地锁定 GitHub 主源 + COS 兜底；远端 COS version.json 仍是旧 apkUrl，
+        // 合并后不得覆盖本地源策略，否则默认下载会悄悄走回 COS。
+        val localMeta = """{"version":"3.4.7","versionCode":30407,"remoteUrl":"https://cdn.example/version.json","apkUrl":"https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk","fallbackApkUrl":"https://cos.example/app-3.4.7.bin","size":137841894}"""
+        val static = MapStatic(mapOf("update/version.json" to ("application/json" to localMeta)))
+        val remote = FakeRemote()
+        remote.getHandler = { 404 to "" }
+        remote.postHandler = { _, _, _ ->
+            200 to JSONObject("""{"version":"3.4.7","versionCode":30407,"apkUrl":"https://cos.example/app-3.4.6.bin","size":137834018}""")
+        }
+        val r = Router(remote, Sessions(), static)
+        val out = JSONObject(String(r.handle(req("GET", "/api/app/version")).body, Charsets.UTF_8))
+        assertEquals(
+            "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk",
+            out.optString("apkUrl"),
+        )
+        assertEquals("https://cos.example/app-3.4.7.bin", out.optString("fallbackApkUrl"))
+        // 元数据（size）仍取远端最新值：只锁源，不锁版本信息。
+        assertEquals(137834018L, out.optLong("size"))
+    }
+
+    @Test
     fun appVersionRemoteMergeKeepsBgDownloadEnabledSwitch() {
         val static = MapStatic(
             mapOf(
@@ -1580,13 +1602,13 @@ class RouterTest {
         assertFalse(out.getBoolean("ok"))
     }
 
-    // ---------- 分块适配器注入后的 Router 契约回归（T05） ----------
+    // ---------- 后台下载适配器注入后的 Router 契约回归 ----------
 
     @Test
-    fun chunkedBgAdapterKeepsRouterContract() {
-        // 模拟 ChunkedBgDownloader 的九方法行为（Router 一行不改）
-        class FakeChunked : BgDownloader {
-            val target = File.createTempFile("tg-chunked-fake", ".apk").also { it.deleteOnExit() }
+    fun bgAdapterKeepsRouterContract() {
+        // 模拟系统 DownloadManager 适配器的九方法行为（Router 一行不改）
+        class FakeBgAdapter : BgDownloader {
+            val target = File.createTempFile("tg-bg-fake", ".apk").also { it.deleteOnExit() }
             val rows = mutableMapOf<Long, BgStatus>()
             var enqueued = 0
             var activeId: Long? = null
@@ -1614,7 +1636,7 @@ class RouterTest {
 
         val metaJson = """{"version":"3.4.3","versionCode":30403,"apkUrl":"https://example.com/talkghost-3.4.3.apk","size":100,"sha256":""}"""
         val static = MapStatic(mapOf("update/version.json" to ("application/json" to metaJson)))
-        val fake = FakeChunked()
+        val fake = FakeBgAdapter()
         val r = Router(FakeRemote(), Sessions(), static, bgDownloader = fake)
 
         val start = JSONObject(String(r.handle(req("GET", "/api/app/download-bg")).body, Charsets.UTF_8))
