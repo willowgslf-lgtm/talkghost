@@ -2,7 +2,7 @@
   "version": "3.5.0",
   "versionCode": 30500,
   "releasedAt": "2026-12-14",
-  "size": 137832222,
+  "size": 137832174,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
@@ -10,7 +10,7 @@
     "3.4.9：评论与友情链接支持点赞（拓展包内开启）"
   ],
   "apkUrl": "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk",
-  "fallbackApkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.9.bin",
+  "fallbackApkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.5.0.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json",
-  "sha256": "03f99e335a26d61d8d8f01b56e8204942134baedad33d836b98870431c660cf9"
+  "sha256": "b6cd735433aa5e4770297f1e7afcb15aee6a25b5721e378ae7554960a842c9ba"
 }
