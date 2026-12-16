@@ -867,10 +867,19 @@
 
   function dataPanelHTML(vm) {
     const days = vm.known && vm.known.days ? vm.days : null;
-    // 站点不提供 tk.days → 整块 7 日格隐藏（只保留数字与按钮，禁止用 0 冒充）
-    const grid = days === null
-      ? ''
-      : '<div class="tg-mission__hr"></div>' + daysGridHTML(days);
+    // 日历签到：整月日历替换原 7 日格，独立 VM（TG.state['calendar']），
+    // 不塞进 missionVM，buildVM 一处不改（AC-16）。
+    // 模块缺失（旧 APK 资源混用）时原样回退 daysGridHTML，保证零回归。
+    let grid;
+    if (TG.calendar && typeof TG.calendar.monthHTML === 'function') {
+      grid = '<div class="tg-mission__hr"></div>' +
+        TG.calendar.monthHTML(TG.state.get('calendar'), { stale: vm.stale, expired: vm.expired });
+    } else {
+      // 站点不提供 tk.days → 整块 7 日格隐藏（只保留数字与按钮，禁止用 0 冒充）
+      grid = days === null
+        ? ''
+        : '<div class="tg-mission__hr"></div>' + daysGridHTML(days);
+    }
     return '<div class="tg-mission' + (vm.stale ? ' is-stale' : '') + '">' +
       statsHTML(vm) +
       grid +
@@ -910,9 +919,29 @@
       { name: 'site-saved', icon: 'i-bookmark', label: '站点收藏' },
       { name: 'new-comments', icon: 'i-spark', label: '最新评论' }
     ];
+    // T00/T02/T04：拓展包开启才出现鬼市 / 积分格；关闭态宫格严格 4 项。
+    // FEATURES2：第二梯队任务/文档/问答再追加 3 格 → 3×3 共 9 格，仍整齐；
+    // 友链放设置组单独一行（避免 10 格不对称）。三项均受同一 addon 门控。
+    if (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()) {
+      cells.push({ name: 'guishi', icon: 'i-spark', label: '鬼市' });
+      cells.push({ name: 'gold', icon: 'i-trophy', label: '积分明细' });
+      cells.push({ name: 'task', icon: 'i-trophy', label: '任务中心' });
+      cells.push({ name: 'doc', icon: 'i-text', label: '文档中心' });
+      cells.push({ name: 'ask', icon: 'i-chat', label: '问答频道' });
+    }
+    // TODOS T04：灰度实验室（gate.on 已叠加灰度命中 + addon 勾选），
+    // 默认关 → 宫格严格保持原有项，对 9 大拓展功能零影响。
+    if (TG.gate && typeof TG.gate.on === 'function' && TG.gate.on('grayLab')) {
+      cells.push({ name: 'grayLab', icon: 'i-spark', label: '灰度实验室' });
+    }
     return '<div class="tg-grid4">' + cells.map(function (cell) {
+      let badge = '';
+      if (cell.name === 'message') {
+        const n = U.num(TG.state.get('messageUnread')) || 0;
+        if (n > 0) badge = '<span class="tg-grid4__badge" data-ref="msgBadge">' + (n > 99 ? '99+' : n) + '</span>';
+      }
       return '<button class="tg-grid4__cell" type="button" data-action="feature" data-name="' + cell.name + '">' +
-        icon(cell.icon) + '<span>' + cell.label + '</span></button>';
+        icon(cell.icon) + badge + '<span>' + cell.label + '</span></button>';
     }).join('') + '</div>';
   }
 
@@ -923,9 +952,21 @@
     return '<div class="tg-settings">' +
       ui.row.t('阅读偏好', '字号 ' + fontPct + '%', { action: 'sheet', id: 'prefs', chevron: true }) +
       ui.row.t('检查更新', TG.state.get('syncLabel') || '已最新', { action: 'check-update' }) +
+      (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on()
+        ? ui.row.t('站点公告', '', { action: 'notices', chevron: true }) +
+          ui.row.t('关注 / 粉丝', '', { action: 'follow-list', chevron: true }) +
+          // FEATURES2：友情链接独立一行；data-name="links" 走统一 feature 分发（links.js 亦兜底）。
+          '<button class="tg-row tg-row--t" type="button" data-action="feature" data-name="links">' +
+            '<span class="tg-row__label">友情链接</span>' +
+            '<span class="tg-row__chev">' + icon('i-chevron') + '</span>' +
+          '</button>'
+        : '') +
       ui.row.t('离线缓存', bytes === null || bytes < 1024 ? '—' : U.fmtSize(bytes)) +
       ui.row.t('诊断日志', TG.diag && TG.diag.pending() ? TG.diag.pending() + ' 份待上报' : '查看 / 一键上报', { action: 'diag-open', chevron: true }) +
       ui.row.t('清空收藏', '清除', { action: 'clear-bookmarks', danger: true }) +
+      (TG.state.get('session').ok
+        ? ui.row.t('退出登录', '', { action: 'logout', danger: true })
+        : '') +
       '<a class="tg-row tg-row--t" href="https://www.talkghost.com" target="_blank" rel="noopener noreferrer">' +
       '<span class="tg-row__label">访问原网站</span><span class="tg-row__value">↗</span></a>' +
       ui.row.t('关于 · v' + ((TG.update && TG.update.localVersion && TG.update.localVersion()) || '3.0.1') +
@@ -954,6 +995,23 @@
         }
       });
     }
+    // 进入「我的」Tab 拉一次消息未读数，只用于宫格角标（本地展示，不写站点状态）。
+    if (TG.state.get('session').ok && TG.api && TG.api.message &&
+        typeof TG.api.message.list === 'function') {
+      TG.api.message.list().then(function (env) {
+        if (!env || !env.ok || !env.data) return;
+        const rows = Array.isArray(env.data.rows) ? env.data.rows : [];
+        const n = U.num(env.data.unread) || 0;
+        if (TG.msgread && typeof TG.msgread.adopt === 'function') {
+          // 已读态唯一入口：由 msgread 统一重算并写 messageUnread（幂等，不重复扣减）。
+          TG.msgread.adopt(rows, n);
+        } else if (n !== (U.num(TG.state.get('messageUnread')) || 0)) {
+          TG.state.set({ messageUnread: n });
+        }
+      }).catch(function () {
+        /* 离线 / 未登录静默降级：不打扰用户，角标保持上次的值 */
+      });
+    }
     // 登录响应已带字段则不回源；字段不全时拉一次完整资料
     fetchProfileIfNeeded();
     update();
@@ -965,7 +1023,11 @@
     injectCoverStyle();
     root.innerHTML = coverHostHTML() +
       accountHTML() +
-      '<section class="tg-sec tg-sec--mission">' + missionHTML() + '</section>' +
+      '<section class="tg-sec tg-sec--mission">' + missionHTML() +
+      '</section>' +
+      '<section class="tg-sec">' +
+        ui.row.t('我已发布过的帖子', '', { action: 'my-posts', chevron: true }) +
+      '</section>' +
       '<section class="tg-sec">' + gridHTML() + '</section>' +
       '<section class="tg-sec">' + settingsHTML() + '</section>' +
       '<div class="tg-foot">内容来自 talkghost.com，仅供个人阅读。版权归原作者及原网站所有。</div>';
@@ -984,6 +1046,30 @@
   /* ==========================================================================
    * 交互
    * ========================================================================== */
+
+  /**
+   * 消息角标即时刷新：只读 state.messageUnread，就地更新单个徽标节点，
+   * 不整页重绘（避免打断 cover 加载与转生码异步）。
+   * 0 → 移除节点；>99 → 显示 99+；正数 → 直接写文本。
+   */
+  TG.state.sub('messageUnread', function (value) {
+    if (!root) return;
+    const cell = root.querySelector('[data-name="message"]');
+    if (!cell) return;
+    let badge = cell.querySelector('[data-ref="msgBadge"]');
+    const n = U.num(value) || 0;
+    if (n <= 0) {
+      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+      return;
+    }
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'tg-grid4__badge';
+      badge.setAttribute('data-ref', 'msgBadge');
+      cell.appendChild(badge);
+    }
+    badge.textContent = n > 99 ? '99+' : String(n);
+  });
 
   ui.on('rebirth', function () {
     if (!TG.state.get('session').ok) return;
@@ -1030,8 +1116,39 @@
       TG.bus.emit('tg:tab', 'saved');
       return;
     }
-    const labels = { message: '消息', comments: '我的评论', 'new-comments': '最新评论' };
+    // FEATURES2：第二梯队 4 个入口与既有拓展入口共用同一门控；关闭态一律不分发、不发请求。
+    if (name === 'guishi' || name === 'gold' ||
+        name === 'task' || name === 'doc' || name === 'ask' || name === 'links') {
+      if (!TG.addon || !TG.addon.on()) return;
+      TG.bus.emit('tg:tab', name);
+      return;
+    }
+    // TODOS T04：灰度实验室双重门控（gate.on 已含 addon），深链绕过也不分发。
+    if (name === 'grayLab') {
+      if (!TG.gate || !TG.gate.on('grayLab')) return;
+      TG.bus.emit('tg:tab', name);
+      return;
+    }
+    if (name === 'message') {
+      if (TG.overlays && TG.overlays.message && typeof TG.overlays.message.open === 'function') {
+        TG.overlays.message.open();
+      } else {
+        TG.toast('当前版本不支持消息通知', 'warn');
+      }
+      return;
+    }
+    // 私信 / 我的评论列表不在这次范围内，保持原「即将开放」文案不动。
+    const labels = { comments: '我的评论', 'new-comments': '最新评论' };
     TG.toast((labels[name] || '该功能') + '即将开放');
+  });
+
+  /** 我的发布：入口行分发到 myPosts 覆盖层（模块缺失时给固定提示，不崩）。 */
+  ui.on('my-posts', function () {
+    if (TG.overlays && TG.overlays.myPosts && typeof TG.overlays.myPosts.open === 'function') {
+      TG.overlays.myPosts.open();
+    } else {
+      TG.toast('当前版本不支持我的发布', 'warn');
+    }
   });
 
   ui.on('sheet', function (el) {
@@ -1040,7 +1157,12 @@
   });
 
   ui.on('check-update', function () {
-    if (TG.update && typeof TG.update.check === 'function') {
+    // T00：拓展开关放在检查更新面板里，所以无论有无新版本都必须打开面板。
+    // 原「仅 hasUpdate 才 open」改为「总是 open」；下载 / 安装链路一字未改。
+    if (TG.update && typeof TG.update.open === 'function') {
+      TG.update.check(true);
+      TG.update.open({ skipCheck: true });
+    } else if (TG.update && typeof TG.update.check === 'function') {
       TG.update.check(true).then(function (res) {
         if (res && res.hasUpdate) TG.update.open();
       });
@@ -1071,6 +1193,38 @@
     update();
     TG.views.update('saved');
     TG.toast('收藏已清空');
+  });
+
+  ui.on('logout', function () {
+    if (!TG.state.get('session').ok) {
+      TG.toast('当前未登录', 'warn');
+      return;
+    }
+    TG.overlays.sheets.open('logout-confirm');
+  });
+
+  ui.on('logout-confirm-do', function () {
+    TG.overlays.sheetClose();
+    if (!TG.api || typeof TG.api.logout !== 'function') {
+      TG.toast('当前版本不支持退出登录', 'warn');
+      return;
+    }
+    TG.api.logout().then(function (res) {
+      if (!res || !res.ok) {
+        TG.toast((res && res.message) || '退出失败，请重试', 'warn');
+        return;
+      }
+      // 用户主动退出：走 session.forget 清本地痕迹并发 tg:session，
+      // 刻意不广播 tg:auth-lost，避免误弹「登录已过期」。
+      TG.session.forget();
+      // 清会话内已读集合（msgread 内部也会写 messageUnread=0，此处保留原 state 写入兜底）。
+      if (TG.msgread && typeof TG.msgread.clear === 'function') TG.msgread.clear();
+      TG.state.set({ messageUnread: 0 });
+      update();
+      TG.toast('已退出登录');
+    }).catch(function () {
+      TG.toast('退出失败，请重试', 'warn');
+    });
   });
 
   ui.on('diag-open', function () {
@@ -1129,6 +1283,12 @@
 
   ui.on('about', function () {
     TG.overlays.sheets.open('about');
+    // T02：拓展包开启时「关于」面板追加站点关于正文；关闭时保持 3.3.9 原 sheet。
+    if (TG.addon && TG.addon.on() && TG.notice && typeof TG.notice.renderAbout === 'function') {
+      const sheet = ui.layer('sheet');
+      const box = sheet && sheet.querySelector('[data-ref="siteAbout"]');
+      if (box) TG.notice.renderAbout(box);
+    }
   });
 
   /* ==========================================================================

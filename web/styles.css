@@ -4481,3 +4481,24 @@ body.splash-active .tg-main {
   flex: 0 0 auto; color: var(--accent);
   font-size: calc(13px * var(--ui-scale, 1)); white-space: nowrap;
 }
+
+/* ---- 消息评论定位（TODOS T02）：独立语义定位，绝不复用 / 改写通用 .is-target ----
+ * 根 div 保持 class="tg-comment" 精确形态（旧契约脚本按此计数，零回归）；
+ * 独立定位语义由 data-comment-id 承担，高亮只作用于带该属性的评论根元素。
+ * .tg-ctopic__comment 作为独立类别名一并保留，便于将来 DOM 结构升级时零成本切换。 */
+.tg-comment[data-comment-id],
+.tg-ctopic__comment {
+  border-radius: 10px;
+  transition: background-color .35s ease, box-shadow .35s ease;
+}
+.tg-comment[data-comment-id].is-target,
+.tg-ctopic__comment.is-target {
+  background: var(--accent-soft, rgba(255, 190, 60, .16));
+  box-shadow: inset 0 0 0 1px var(--accent, #ffb43c), 0 0 14px rgba(255, 180, 60, .22);
+  animation: tg-anchor-fade 2.6s ease forwards;
+}
+@keyframes tg-anchor-fade { 0%, 60% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .tg-comment[data-comment-id].is-target,
+  .tg-ctopic__comment.is-target { animation: none; }
+}

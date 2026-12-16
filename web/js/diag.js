@@ -149,6 +149,20 @@
         tab: TG.state.get('tab') || '',
         layer: (TG.state.get('overlay') || []).map(function (o) { return o && o.name; }).filter(Boolean).join(',')
       },
+      // TODOS T05 · 灰度观测（无凭证）：deviceId / 版本 / 各 flag 命中 / 配置来源
+      gray: (function () {
+        const snap = (TG.gray && typeof TG.gray.snapshot === 'function')
+          ? TG.gray.snapshot()
+          : { deviceId: '', version: '', versionCode: 0, flags: {}, source: 'none', fetchedAt: 0 };
+        return {
+          deviceId: String(snap.deviceId || ''),
+          version: String(snap.version || ''),
+          versionCode: Number(snap.versionCode) || 0,
+          flags: snap.flags && typeof snap.flags === 'object' ? snap.flags : {},
+          source: String(snap.source || 'none'),
+          fetchedAt: Number(snap.fetchedAt) || 0
+        };
+      })(),
       errors: errors.slice(-200),
       http: http.slice(-100),
       actions: actions.slice(-20),

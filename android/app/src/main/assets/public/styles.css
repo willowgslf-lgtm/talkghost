@@ -1033,10 +1033,13 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
 /* 消息通知层：与搜索同级，必须 flex 才能让 .tg-msg 撑满并提供返回按钮 */
 .tg-layer--message { z-index: var(--z-search); }
 .tg-layer--message.is-open { display: flex; flex-direction: column; }
-/* 与根目录 styles.css 同源：消息层专属顶部安全区。
-   --msg-safe-top 由 MainActivity 注入 = --sat + 常驻胶囊避让量（仅消息层引用）。
-   本份是随包资源，补齐以防直接 gradle 出包时漏掉 cap:sync；其它层一律不动。 */
+/* 3.3.3 消息层专属顶部安全区：默认完全沿用全局 --safe-top（Android 注入 --sat 的路径不变）；
+   仅 iOS WKWebView（@supports -webkit-touch-callout）解除全局 48px 截断并给 44px 下限，
+   避免灵动岛机型被截顶。作用域仅限 .tg-layer--message，不外溢到其它层。 */
 .tg-layer--message { padding-top: var(--msg-safe-top, var(--safe-top)); }
+@supports (-webkit-touch-callout: none) {
+  .tg-layer--message { padding-top: max(44px, env(safe-area-inset-top, 0px), var(--sat, 0px)); }
+}
 .tg-layer--comments.is-open,
 .tg-layer--player.is-open { display: block; }
 .tg-bar {
@@ -1484,6 +1487,52 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   height: 1px;
   margin: var(--sp-3) calc(var(--gutter) * -1) var(--sp-4);
   background: var(--line);
+}
+/* ---------- 3.3.3 作者主页背景：同源头像模糊铺底 + 渐变淡出，无头像纯渐变 ----------
+   只追加作者页选择器，不触碰消息顶栏 / myposts 选择器。头像已与页面昵称同源绑定，
+   绝不使用 session.user.cover（那是「我的」背景，贴他人主页就是张冠李戴）。 */
+.tg-authorhead__cover {
+  position: relative;
+  overflow: hidden;
+  box-sizing: border-box;
+  width: calc(100% + var(--gutter) * 2);
+  max-height: 180px;
+  margin: 0 calc(var(--gutter) * -1) var(--sp-3);
+  background: var(--surface-3);
+}
+.tg-authorhead__cover__img {
+  display: block;
+  width: 100%;
+  height: 180px;
+  object-fit: cover;
+  filter: blur(18px);
+  transform: scale(1.12);
+  opacity: .42;
+  transition: opacity .2s ease;
+}
+.tg-authorhead__cover__fade {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 72px;
+  background: linear-gradient(transparent, var(--bg));
+  pointer-events: none;
+}
+.tg-authorhead__cover.is-fallback {
+  min-height: 96px;
+  background: linear-gradient(135deg, var(--surface-2), var(--surface-3), var(--bg));
+}
+.tg-authorhead__cover.is-fallback .tg-authorhead__cover__img { display: none; }
+/* 降级提示：身份信息有限 / 部分勋章暂不可用 */
+.tg-authorhead__notice {
+  margin: var(--sp-2) 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-1);
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.5;
 }
 /* ---------- 19. 登录（层 80） ---------- */
 .tg-layer--auth.is-open { display: flex; align-items: center; justify-content: center; background: var(--scrim); }
@@ -2439,6 +2488,17 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   font-weight: 600;
   cursor: pointer;
 }
+/* 后台下载：细条迷你进度。默认隐藏，仅 downloading 时点亮，不打开面板也能看到在动。 */
+.tg-updbar__mini {
+  display: none;
+  flex: 0 0 52px;
+  height: 3px;
+  background: var(--surface-3);
+  border-radius: var(--r-pill);
+  overflow: hidden;
+}
+.tg-updbar.is-downloading .tg-updbar__mini { display: block; }
+.tg-updbar__mini i { display: block; height: 100%; width: 0; background: var(--accent); }
 .tg-upd__head { font-size: calc(17px * var(--ui-scale, 1)); font-weight: 600; color: var(--text); }
 .tg-upd__meta {
   display: flex;
@@ -2463,6 +2523,22 @@ mark { background: none; color: var(--accent-ink); font-weight: 600; }
   overflow: hidden;
 }
 .tg-upd__progress i { display: block; height: 100%; width: 0; background: var(--accent); }
+/* total 未知（镜像代理无 Content-Length / DownloadManager 刚 enqueue）时，
+   用循环滑块代替恒 0% 死条；配合"已下载 N"字节文案，用户随时能看到进度在变化。 */
+@keyframes tg-progress-slide {
+  from { transform: translateX(-110%); }
+  to   { transform: translateX(300%); }
+}
+.tg-upd__progress.is-indeterminate i,
+.tg-updbar__mini.is-indeterminate i {
+  width: 34% !important;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: tg-progress-slide 1200ms ease-in-out infinite alternate;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tg-upd__progress.is-indeterminate i,
+  .tg-updbar__mini.is-indeterminate i { animation-duration: 2400ms; }
+}
 .tg-upd__hint { margin-top: var(--sp-2); font-size: calc(11px * var(--ui-scale, 1)); line-height: 1.6; color: var(--text-3); }
 .tg-upd__hint.is-warn { color: var(--warn); }
 .tg-upd .tg-btn + .tg-btn { margin-top: var(--sp-2); }
@@ -3550,12 +3626,21 @@ body.splash-active .tg-main {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  height: 52px;
+  height: 44px; /* 3.3.3：52→44，缩短消息顶栏，灵动岛机型不局促 */
   padding: 0 var(--sp-2);
   border-bottom: 1px solid var(--line);
   flex: 0 0 auto;
 }
-.tg-msg__title { font-size: calc(16px * var(--ui-scale, 1)); font-weight: 600; }
+.tg-msg__title {
+  font-size: calc(16px * var(--ui-scale, 1));
+  font-weight: 600;
+  /* 3.3.3：标题弹性占位 + 省略号，大字号下不挤压按钮、不被截断 */
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .tg-msg__body { flex: 1 1 auto; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 .tg-msg__item {
   display: flex;
@@ -3618,3 +3703,802 @@ body.splash-active .tg-main {
 }
 .tg-ctopic__restricted .icon { width: 40px; height: 40px; color: var(--text-3); }
 .tg-ctopic__restricted p { margin: 0; font-size: calc(15px * var(--ui-scale, 1)); }
+
+/* ---------- 3.3.2 消息：一键已读按钮（常驻标题右侧，无未读时置灰禁用） ---------- */
+.tg-msg__readall {
+  margin-left: 0; /* 3.3.3：标题已 flex:1 撑开，按钮固定右侧，无需 auto 外边距 */
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 15px;
+  background: var(--surface-2);
+  color: var(--accent);
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-weight: 600;
+  line-height: 28px;
+  white-space: nowrap;
+}
+.tg-msg__readall.is-disabled,
+.tg-msg__readall[disabled],
+.tg-msg__readall[aria-disabled="true"] {
+  color: var(--text-3);
+  border-color: var(--line);
+  cursor: default;
+}
+
+/* ---------- 3.3.2 我的发布列表层（层级同 search，打开 reader 前须先 pop） ---------- */
+.tg-layer--myposts { z-index: var(--z-search); }
+.tg-layer--myposts.is-open { display: flex; flex-direction: column; }
+.tg-layer--myposts .tg-layer__body { flex: 1 1 auto; }
+.tg-myposts__notice {
+  margin: var(--sp-2) 0 var(--sp-3);
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.5;
+}
+.tg-myposts__row { width: 100%; text-align: left; }
+.tg-myposts__state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-8) var(--sp-4);
+  text-align: center;
+}
+.tg-myposts__icon { color: var(--text-3); }
+.tg-myposts__icon .icon { width: 40px; height: 40px; }
+.tg-myposts__title { color: var(--text-2); font-size: calc(15px * var(--ui-scale, 1)); }
+.tg-myposts__desc { color: var(--text-3); font-size: calc(12px * var(--ui-scale, 1)); line-height: 1.5; }
+/* 3.3.3 我的发布：来源标签（文章 / 圈子 / 本机记录），轻量角标，不抢占标题 */
+.tg-myposts__src {
+  display: inline-block;
+  flex: 0 0 auto;
+  margin-right: var(--sp-1);
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: calc(10px * var(--ui-scale, 1));
+  line-height: 16px;
+  vertical-align: middle;
+}
+.tg-myposts__src--article { color: var(--text-2); }
+.tg-myposts__src--circle { color: var(--accent-ink); border-color: var(--line-strong); }
+.tg-myposts__src--newsflash { color: var(--text-2); border-color: var(--line-strong); }
+.tg-myposts__src--local { color: var(--text-3); border-style: dashed; }
+/* 局部提示条：一类源失败时就地提示 + 重试，不整页报错（data-action="my-posts-retry"） */
+.tg-myposts__notice--warn {
+  border-color: var(--line-strong);
+  color: var(--text-2);
+}
+.tg-myposts__notice--partial { color: var(--text-3); }
+.tg-myposts__notice--warn button {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-ink);
+  font-size: inherit;
+  cursor: pointer;
+}
+
+/* ==========================================================================
+ * 日历签到（TG.calendar）—— 只追加 .tg-cal__*，不改动任何既有选择器
+ * 5 类状态：is-sign / is-miss(.is-cardable) / is-today / is-future / is-empty
+ * ========================================================================== */
+.tg-cal { padding: 2px 0 4px; }
+.tg-cal__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.tg-cal__title {
+  flex: 1;
+  text-align: center;
+  color: var(--text-1);
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tg-cal__nav,
+.tg-cal__today,
+.tg-cal__rulebtn {
+  flex: 0 0 auto;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 1;
+  cursor: pointer;
+}
+.tg-cal__today,
+.tg-cal__rulebtn { font-size: calc(11px * var(--ui-scale, 1)); }
+.tg-cal__nav:disabled,
+.tg-cal__nav[aria-disabled="true"],
+.tg-cal__today:disabled,
+.tg-cal__rulebtn:disabled {
+  color: var(--text-3);
+  opacity: .5;
+  cursor: default;
+}
+.tg-cal__stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--text-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+}
+.tg-cal__stats b {
+  color: var(--text-1);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tg-cal__sep { color: var(--text-3); }
+.tg-cal__stale {
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-size: calc(10px * var(--ui-scale, 1));
+}
+.tg-cal__week {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.tg-cal__weekcell {
+  text-align: center;
+  color: var(--text-3);
+  font-size: calc(10px * var(--ui-scale, 1));
+}
+.tg-cal__grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+}
+.tg-cal__cell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 1 / 1;
+  min-height: 34px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-1, var(--bg));
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.tg-cal__num { line-height: 1; }
+.tg-cal__mark {
+  position: absolute;
+  right: 2px;
+  bottom: 1px;
+  font-size: calc(9px * var(--ui-scale, 1));
+  line-height: 1;
+}
+.tg-cal__todaydot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--accent-ink);
+}
+.tg-cal__cell.is-sign {
+  border-color: var(--line-strong);
+  background: var(--accent-weak);
+  color: var(--accent-ink);
+}
+.tg-cal__cell.is-miss.is-cardable {
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+.tg-cal__cell.is-miss.is-cardable .tg-cal__mark { color: var(--accent-ink); }
+.tg-cal__cell.is-today {
+  border-color: var(--accent-ink);
+  color: var(--text-1);
+}
+.tg-cal__cell.is-future,
+.tg-cal__cell.is-empty {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-3);
+  opacity: .45;
+  cursor: default;
+}
+.tg-cal__cell.is-empty { border-style: dashed; }
+.tg-cal__notice {
+  padding: 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  text-align: center;
+}
+.tg-cal__notice.is-expired { color: var(--text-3); }
+.tg-cal__relink {
+  margin-left: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-ink);
+  font-size: inherit;
+  cursor: pointer;
+}
+.tg-cal__info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--surface-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--text-2);
+}
+.tg-cal__infodate { color: var(--text-1); }
+.tg-cal__sign,
+.tg-cal__yes,
+.tg-cal__no {
+  min-width: 52px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-1);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: calc(11px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-cal__no {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.tg-cal__sign:disabled,
+.tg-cal__yes:disabled,
+.tg-cal__no:disabled {
+  opacity: .5;
+  cursor: default;
+}
+.tg-cal__confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  color: var(--text-1);
+}
+.tg-cal__rules {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--line-strong);
+  color: var(--text-3);
+  font-size: calc(10px * var(--ui-scale, 1));
+  line-height: 1.6;
+}
+
+/* =============================================================================
+ * 拓展功能包（T00–T05）——只新增选择器，不改任何 3.3.9 基线选择器。
+ * 全部沿用现有 token；关闭态这些节点根本不渲染，对布局零影响。
+ * ========================================================================== */
+
+/* ---- T00 检查更新面板内的开关 ---- */
+.tg-addon {
+  margin-bottom: var(--sp-4);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.tg-addon__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 32px;
+  color: var(--text-1);
+  font-size: calc(14px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-addon__check {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  flex: none;
+}
+.tg-addon__label { font-weight: 600; }
+.tg-addon__desc {
+  margin-top: var(--sp-2);
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.6;
+}
+
+/* ---- T02 积分明细 / 榜、公告 ---- */
+.tg-gold, .tg-notice { padding-bottom: var(--sp-4); }
+/* 2026-12-15 站点公告列表容器：独立类名，避免撞上前面降级细条 .tg-notice
+   （那个是 flex 横排定高条，会把多条公告挤成多列竖排）。这里强制块级纵向列表。 */
+.tg-noticelist { display: block; padding-bottom: var(--sp-4); }
+.tg-noticelist > .tg-notice__item { display: block; width: 100%; }
+.tg-gold__total {
+  display: flex;
+  justify-content: space-between;
+  padding: var(--sp-3) 0;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+}
+.tg-gold__total b { color: var(--text-1); font-size: calc(18px * var(--ui-scale, 1)); }
+.tg-gold__tabs, .tg-notice__tabs {
+  display: flex;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+.tg-gold__tab, .tg-notice__tab {
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-gold__tab.is-active, .tg-notice__tab.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.tg-gold__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 46px;
+  padding: var(--sp-2) 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-1);
+  font-size: calc(12px * var(--ui-scale, 1));
+}
+.tg-gold__row-main { flex: 1; min-width: 0; }
+.tg-gold__row-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tg-gold__row-sub { color: var(--text-3); font-size: calc(10px * var(--ui-scale, 1)); }
+.tg-gold__delta { color: var(--accent); font-variant-numeric: tabular-nums; }
+.tg-gold__rank { width: 28px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tg-gold__more, .tg-notice__more {
+  display: block;
+  width: 100%;
+  margin-top: var(--sp-3);
+  padding: var(--sp-2);
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-gold__hint, .tg-notice__hint {
+  padding: var(--sp-3) 0;
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+}
+.tg-notice__item {
+  display: block;
+  padding: var(--sp-3) 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-1);
+}
+.tg-notice__title { font-size: calc(14px * var(--ui-scale, 1)); }
+.tg-notice__desc {
+  margin-top: 4px;
+  color: var(--text-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tg-notice__date { color: var(--text-3); font-size: calc(10px * var(--ui-scale, 1)); }
+.tg-about-site {
+  padding: var(--sp-3) 0;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  line-height: 1.8;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tg-about-site__title {
+  margin-bottom: var(--sp-2);
+  color: var(--text-1);
+  font-size: calc(14px * var(--ui-scale, 1));
+  font-weight: 600;
+}
+
+/* ---- T03 站点收藏（仅门控开启时渲染） ---- */
+.tg-sitefav__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--sp-2) 0;
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+}
+.tg-sitefav__sync {
+  padding: 4px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(11px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+
+/* ---- T04 鬼市（只读内容，不含任何售卖字段样式/入口） ---- */
+.tg-guishi__cats {
+  display: flex;
+  gap: var(--sp-2);
+  overflow-x: auto;
+  padding: var(--sp-2) 0 var(--sp-3);
+}
+.tg-guishi__cat {
+  flex: none;
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-guishi__cat.is-active { border-color: var(--accent); color: var(--accent); }
+.tg-guishi__item {
+  display: block;
+  width: 100%;
+  padding: var(--sp-3) 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+}
+.tg-guishi__title { font-size: calc(14px * var(--ui-scale, 1)); }
+.tg-guishi__meta {
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: calc(10px * var(--ui-scale, 1));
+}
+.tg-guishi__back {
+  padding: var(--sp-2) 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: calc(12px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-guishi__detail h1 {
+  margin: var(--sp-3) 0;
+  font-size: calc(20px * var(--ui-scale, 1));
+}
+.tg-guishi__content {
+  color: var(--text-1);
+  font-size: calc(14px * var(--ui-scale, 1));
+  line-height: 1.9;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tg-guishi__img {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: var(--sp-3);
+}
+
+/* ---- T04 关注 / 粉丝 ---- */
+.tg-follow {
+  flex: none;
+  min-width: 64px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--accent);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--accent);
+  font-size: calc(11px * var(--ui-scale, 1));
+  cursor: pointer;
+}
+.tg-follow.is-active { background: var(--accent); color: var(--accent-text); }
+.tg-authorcard__actions { display: flex; gap: var(--sp-2); align-items: center; }
+.tg-follow__list { padding: var(--sp-2) 0; }
+.tg-follow__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 52px;
+  border-bottom: 1px solid var(--line);
+}
+.tg-follow__name { color: var(--text-1); font-size: calc(13px * var(--ui-scale, 1)); }
+
+/* ---- T05 搜索升级：多类型结果分组 ---- */
+.tg-searchhit__grouphead {
+  padding: var(--sp-3) 0 var(--sp-1);
+  color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+}
+.tg-searchhit {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: 52px;
+  padding: var(--sp-2) 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+}
+.tg-searchhit__main { flex: 1; min-width: 0; }
+.tg-searchhit__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: calc(13px * var(--ui-scale, 1));
+}
+.tg-searchhit__meta { color: var(--text-3); font-size: calc(10px * var(--ui-scale, 1)); }
+.tg-searchhit__thumb {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  background: var(--surface-2);
+}
+.tg-searchhit__empty { padding: var(--sp-3) 0; color: var(--text-3); }
+
+/* ==========================================================================
+ * FEATURES2 · 第二梯队 4 功能独立样式段（2026-12-15）
+ * 铁律：仅使用 .tg-task* / .tg-doc* / .tg-ask* / .tg-link* 四个全库核对过的
+ * 独立前缀；严禁复用公告细条 / 积分 / 签到 / 阅读器 / 宫格等既有老类名
+ * （3.4.4 公告页类名撞车前车之鉴，故本段不写出任何老选择器字面量）。
+ * 布局：列表容器 display:block + 条目块级兄弟纵向堆叠；不设任何多列排版属性；
+ * 长文本 min-width:0 + 折行或省略；字号随 --ui-scale 缩放。
+ * 本段只新增选择器，不修改任何 3.4.4 基线规则。
+ * ========================================================================== */
+
+/* ---- FEATURES2 / R1 任务中心 ---- */
+.tg-task { display: block; padding: var(--sp-3) var(--gutter) var(--sp-5); }
+.tg-task__hint {
+  display: block; padding: var(--sp-2) 0; color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1)); word-break: break-word;
+}
+.tg-task__group { display: block; margin-bottom: var(--sp-4); }
+.tg-task__grouptitle {
+  display: block; padding: var(--sp-2) 0; color: var(--text-3);
+  font-size: calc(12px * var(--ui-scale, 1)); word-break: break-word;
+}
+.tg-task__list { display: block; }
+.tg-task__item {
+  display: flex; align-items: center; gap: var(--sp-3);
+  width: 100%; min-height: 56px; padding: var(--sp-3) 0;
+  border: 0; border-bottom: 1px solid var(--line);
+  background: transparent; color: var(--text-1); text-align: left;
+}
+.tg-task__item[data-action] { cursor: pointer; }
+.tg-task__icon {
+  flex: 0 0 32px; width: 32px; height: 32px; border-radius: 8px;
+  background: var(--surface-2); text-align: center; line-height: 32px;
+  color: var(--accent); font-size: calc(16px * var(--ui-scale, 1)); overflow: hidden;
+}
+.tg-task__main { flex: 1 1 auto; min-width: 0; }
+.tg-task__name {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-1); font-size: calc(14px * var(--ui-scale, 1));
+  word-break: break-word; overflow-wrap: anywhere;
+}
+.tg-task__meta {
+  display: block; margin-top: 2px; color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1)); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.tg-task__progress {
+  display: inline-block; color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1)); font-variant-numeric: tabular-nums;
+}
+.tg-task__credit {
+  flex: 0 0 auto; color: var(--accent);
+  font-size: calc(12px * var(--ui-scale, 1)); font-variant-numeric: tabular-nums;
+  white-space: nowrap; word-break: break-word;
+}
+.tg-task__item.is-done .tg-task__name { color: var(--text-3); }
+.tg-task__item.is-done .tg-task__credit { color: var(--text-3); }
+
+/* ---- FEATURES2 / R2 文档中心 ---- */
+.tg-doc { display: block; padding-bottom: var(--sp-5); }
+.tg-doc__hint {
+  display: block; padding: var(--sp-2) var(--gutter); color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1)); word-break: break-word;
+}
+.tg-doc__cats {
+  display: flex; flex-wrap: wrap; gap: var(--sp-2);
+  padding: var(--sp-3) var(--gutter);
+}
+.tg-doc__cat {
+  flex: 0 0 auto; max-width: 100%; padding: 6px 12px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-pill);
+  background: transparent; color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1)); cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tg-doc__cat.is-active { border-color: var(--accent); color: var(--accent); }
+.tg-doc__list { display: block; }
+.tg-doc__item {
+  display: block; width: 100%; padding: var(--sp-3) var(--gutter);
+  border: 0; border-bottom: 1px solid var(--line);
+  background: transparent; color: var(--text-1); text-align: left; cursor: pointer;
+}
+.tg-doc__title {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-1); font-size: calc(14px * var(--ui-scale, 1));
+  word-break: break-word;
+}
+.tg-doc__desc {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; margin-top: 4px; color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1)); line-height: 1.5;
+  word-break: break-word; overflow-wrap: anywhere;
+}
+.tg-doc__meta {
+  display: block; margin-top: 4px; color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tg-doc__detail { display: block; padding: var(--sp-4) var(--gutter); }
+.tg-doc__back, .tg-ask__back {
+  display: inline-block; margin-bottom: var(--sp-3); padding: 4px 10px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-pill);
+  background: transparent; color: var(--text-2);
+  font-size: calc(12px * var(--ui-scale, 1)); cursor: pointer;
+}
+.tg-doc__detailtitle {
+  display: block; color: var(--text-1);
+  font-size: calc(18px * var(--ui-scale, 1)); line-height: 1.4;
+  word-break: break-word; overflow-wrap: anywhere;
+}
+.tg-doc__body {
+  display: block; margin-top: var(--sp-3);
+  font-size: calc(16px * var(--reader-scale, 1)); line-height: 1.8; color: var(--text);
+  white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+}
+
+/* ---- FEATURES2 / R3 问答频道 ---- */
+.tg-ask { display: block; padding-bottom: var(--sp-5); }
+.tg-ask__hint {
+  display: block; padding: var(--sp-2) var(--gutter); color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1)); word-break: break-word;
+}
+.tg-ask__list { display: block; }
+.tg-ask__item {
+  display: block; width: 100%; padding: var(--sp-3) var(--gutter);
+  border: 0; border-bottom: 1px solid var(--line);
+  background: transparent; color: var(--text-1); text-align: left; cursor: pointer;
+}
+.tg-ask__title {
+  display: block; color: var(--text-1);
+  font-size: calc(14px * var(--ui-scale, 1)); line-height: 1.4;
+  word-break: break-word; overflow-wrap: anywhere;
+}
+.tg-ask__author {
+  display: flex; align-items: center; gap: var(--sp-2); margin-top: var(--sp-2);
+}
+.tg-ask__avatar {
+  flex: 0 0 24px; width: 24px; height: 24px; border-radius: 50%;
+  object-fit: cover; background: var(--surface-2); overflow: hidden;
+}
+.tg-ask__avatar.is-text {
+  display: block; line-height: 24px; text-align: center; color: var(--accent);
+  font-size: calc(12px * var(--ui-scale, 1));
+}
+.tg-ask__meta {
+  flex: 1 1 auto; min-width: 0; color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tg-ask__detail { display: block; padding: var(--sp-3) var(--gutter); }
+.tg-ask__detailtitle {
+  display: block; color: var(--text-1);
+  font-size: calc(18px * var(--ui-scale, 1)); line-height: 1.4;
+  word-break: break-word; overflow-wrap: anywhere;
+}
+.tg-ask__qtext {
+  display: block; padding: var(--sp-2) 0; color: var(--text);
+  font-size: calc(14px * var(--ui-scale, 1)); line-height: 1.7;
+  white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+}
+.tg-ask__answer { display: block; padding: var(--sp-3) 0; border-top: 1px solid var(--line); }
+.tg-ask__answerhead {
+  display: flex; align-items: center; gap: var(--sp-2); min-width: 0;
+}
+.tg-ask__answermeta {
+  flex: 1 1 auto; min-width: 0; color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1));
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tg-ask__answerbody {
+  display: block; margin-top: var(--sp-2); color: var(--text-1);
+  font-size: calc(14px * var(--ui-scale, 1)); line-height: 1.7;
+  white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+}
+.tg-ask__best {
+  display: inline-block; margin-left: 6px; padding: 1px 6px;
+  border-radius: var(--r-pill); background: var(--accent); color: var(--surface);
+  font-size: calc(10px * var(--ui-scale, 1)); white-space: nowrap;
+}
+
+/* ---- FEATURES2 / R4 友情链接 ---- */
+.tg-link { display: block; padding: var(--sp-3) var(--gutter) var(--sp-5); }
+.tg-link__hint {
+  display: block; padding: var(--sp-2) 0; color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1)); word-break: break-word;
+}
+.tg-link__grid { display: block; }
+.tg-link__item {
+  display: flex; align-items: center; gap: var(--sp-3);
+  width: 100%; min-height: 60px; padding: var(--sp-3) 0;
+  border: 0; border-bottom: 1px solid var(--line);
+  background: transparent; color: var(--text-1); text-align: left; cursor: pointer;
+}
+.tg-link__thumb {
+  flex: 0 0 40px; width: 40px; height: 40px; border-radius: 8px;
+  object-fit: cover; background: var(--surface-2); overflow: hidden;
+}
+.tg-link__main { flex: 1 1 auto; min-width: 0; }
+.tg-link__name {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-1); font-size: calc(14px * var(--ui-scale, 1));
+  word-break: break-word;
+}
+.tg-link__desc {
+  display: block; margin-top: 3px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; color: var(--text-3);
+  font-size: calc(11px * var(--ui-scale, 1)); word-break: break-word;
+}
+.tg-link__ext {
+  flex: 0 0 auto; color: var(--accent);
+  font-size: calc(13px * var(--ui-scale, 1)); white-space: nowrap;
+}
+
+/* ---- 消息评论定位（TODOS T02）：独立语义定位，绝不复用 / 改写通用 .is-target ----
+ * 根 div 保持 class="tg-comment" 精确形态（旧契约脚本按此计数，零回归）；
+ * 独立定位语义由 data-comment-id 承担，高亮只作用于带该属性的评论根元素。
+ * .tg-ctopic__comment 作为独立类别名一并保留，便于将来 DOM 结构升级时零成本切换。 */
+.tg-comment[data-comment-id],
+.tg-ctopic__comment {
+  border-radius: 10px;
+  transition: background-color .35s ease, box-shadow .35s ease;
+}
+.tg-comment[data-comment-id].is-target,
+.tg-ctopic__comment.is-target {
+  background: var(--accent-soft, rgba(255, 190, 60, .16));
+  box-shadow: inset 0 0 0 1px var(--accent, #ffb43c), 0 0 14px rgba(255, 180, 60, .22);
+  animation: tg-anchor-fade 2.6s ease forwards;
+}
+@keyframes tg-anchor-fade { 0%, 60% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .tg-comment[data-comment-id].is-target,
+  .tg-ctopic__comment.is-target { animation: none; }
+}

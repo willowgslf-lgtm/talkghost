@@ -585,8 +585,47 @@
     } else if (tab === 'links') {
       if (TG.links && typeof TG.links.renderHome === 'function') TG.links.renderHome(root);
       else root.innerHTML = ui.empty({ icon: 'i-link', title: '友情链接暂不可用', desc: '请稍后重试' });
+    } else if (tab === 'grayLab') {
+      renderGrayLab(root);
     }
     // me 由 profile.js 负责
+  }
+
+  /**
+   * TODOS T04 · 灰度实验室：展示本机 deviceId / 版本 / 各 flag 命中，
+   * 进入时主动请求一次 GET /api/app/features（QA 可观察的受控请求）。
+   * 纯展示，不发任何站点业务请求；关闭态不会被调用（mount 已二次门控）。
+   */
+  function renderGrayLab(root) {
+    const snap = (TG.gray && typeof TG.gray.snapshot === 'function')
+      ? TG.gray.snapshot()
+      : { deviceId: '', version: '', versionCode: 0, flags: {}, source: 'none', fetchedAt: 0 };
+    const flags = snap.flags && typeof snap.flags === 'object' ? snap.flags : {};
+    const rows = Object.keys(flags).map(function (name) {
+      return ui.row.t(name, flags[name] ? '命中' : '未命中');
+    }).join('');
+    root.innerHTML =
+      '<section class="tg-sec">' +
+        '<div class="tg-sec__head"><h2 class="tg-sec__title">灰度实验室</h2></div>' +
+        '<div class="tg-sec__body">' +
+          '<p class="tg-graylab__line">deviceId：' + esc(snap.deviceId) + '</p>' +
+          '<p class="tg-graylab__line">版本：' + esc(snap.version) + '（' + esc(snap.versionCode) + '）</p>' +
+          '<p class="tg-graylab__line">配置来源：' + esc(snap.source) + ' · ' + esc(snap.fetchedAt) + '</p>' +
+          rows +
+          '<p class="tg-graylab__line" data-ref="graylabStatus">正在刷新配置…</p>' +
+        '</div>' +
+      '</section>';
+    if (TG.api && typeof TG.api.get === 'function') {
+      TG.api.get('/api/app/features').then(function (env) {
+        const status = root.querySelector('[data-ref="graylabStatus"]');
+        if (!status) return;
+        const body = env && env.data ? env.data : {};
+        status.textContent = '配置已刷新：' + String(body.source || 'none');
+      }).catch(function () {
+        const status = root.querySelector('[data-ref="graylabStatus"]');
+        if (status) status.textContent = '配置刷新失败（已按默认关继续）';
+      });
+    }
   }
 
   function mount(tab) {
@@ -595,6 +634,9 @@
     // 拓展路由二次门控：即使深链 / 事件绕过 app.go() 也不渲染、不发请求。
     if (ADDON_VIEWS.indexOf(tab) >= 0 &&
         !(TG.addon && typeof TG.addon.on === 'function' && TG.addon.on())) return;
+    // TODOS T04：灰度路由二次门控，关闭态不渲染、不发 /api/app/features 请求。
+    if (TG.gate && TG.gate.GATED_ROUTES && TG.gate.GATED_ROUTES.indexOf(tab) >= 0 &&
+        !(typeof TG.gate.on === 'function' && TG.gate.on(tab))) return;
     if (tab === 'me') {
       TG.profile.mount(root);
       mounted.me = true;

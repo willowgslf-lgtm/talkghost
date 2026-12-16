@@ -118,6 +118,11 @@ DIAG_UPLOADS = 0  # 每进程最多 20 次日志上报（防滥用）
 
 UPDATE_DIR = BASE_DIR / "update"
 UPDATE_LOCAL_JSON = UPDATE_DIR / "version.json"
+
+# TODOS T03：灰度配置同源转发（与 Router.kt 镜像；COS features.json 公开读、零新增成本）
+FEATURE_TTL_MS = 5 * 60 * 1000
+_features_cache: dict | None = None
+_features_cache_at = 0
 APK_MIME = "application/vnd.android.package-archive"
 
 # ---- 登录记忆：会话 30 天有效，并落盘到 .cache/sessions.json ----
@@ -685,6 +690,62 @@ def app_version_payload() -> dict:
         # 缺省 / true / 非布尔值一律保持原后台下载行为。
         "bgDownloadEnabled": meta.get("bgDownloadEnabled", True) is not False,
     }
+
+
+def features_url_from_remote(meta: dict) -> str:
+    """由 version.json 的 remoteUrl 派生 features.json（同桶同目录，仅末尾文件名不同）。"""
+    url = str((meta or {}).get("remoteUrl") or "").strip()
+    if not re.search(r"version\.json\s*$", url):
+        return ""
+    return re.sub(r"version\.json\s*$", "features.json", url)
+
+
+def load_features_meta(meta: dict | None = None) -> tuple[dict | None, str]:
+    """读灰度配置：远端 features.json（公开读）优先 → 内置 update/features.json → None。
+
+    与 Router.kt 的 resolveFeatures() 逐字镜像：优先级、schema 校验、source 取值一致。
+    @returns {(data, source)} source ∈ {'remote','local','none'}
+    """
+    remote = features_url_from_remote(meta if meta is not None else load_update_meta())
+    if remote.startswith("http"):
+        try:
+            req = urllib.request.Request(remote, headers={"User-Agent": UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if (isinstance(data, dict) and not isinstance(data.get("schema"), bool)
+                    and data.get("schema") == 1):
+                return data, "remote"
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"[features] 远端读取失败，回落内置：{exc}\n")
+    try:
+        local = UPDATE_DIR / "features.json"
+        if local.is_file():
+            with open(local, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if (isinstance(data, dict) and not isinstance(data.get("schema"), bool)
+                    and data.get("schema") == 1):
+                return data, "local"
+    except Exception:  # noqa: BLE001
+        pass
+    return None, "none"
+
+
+def app_features_payload() -> dict:
+    """GET /api/app/features：软失败信封，永远 HTTP 200 + data:null，前端静默默认关。"""
+    global _features_cache, _features_cache_at
+    now_ms = int(time.time() * 1000)
+    if _features_cache is not None and now_ms - _features_cache_at < FEATURE_TTL_MS:
+        return _features_cache
+    data, source = load_features_meta()
+    out = {
+        "ok": True,
+        "data": data,
+        "source": source,
+        "fetchedAt": now_ms if data is not None else 0,
+    }
+    _features_cache = out
+    _features_cache_at = now_ms
+    return out
 
 
 # ============ 在线增量同步（公开接口，无需登录） ============
@@ -1704,6 +1765,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/app/version":
             self.send_json(app_version_payload())
+            return
+        if path == "/api/app/features":
+            self.send_json(app_features_payload())
             return
         if path == "/api/app/download-bg":
             # Python / PWA 没有 DownloadManager：只做能力声明，前端据此回退旧流式下载。

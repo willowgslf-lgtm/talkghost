@@ -339,6 +339,13 @@
   function check(manual) {
     state.manual = !!manual;
     if (manual) TG.toast('正在检查更新…');
+    // TODOS T04：并行刷新灰度配置（TG.gray 内部吞异常），不阻塞、不改变更新链路任何行为。
+    if (TG.gray && typeof TG.gray.load === 'function') {
+      try {
+        const pending = TG.gray.load();
+        if (pending && typeof pending.catch === 'function') pending.catch(function () {});
+      } catch (err) { /* 灰度失败绝不影响检查更新 */ }
+    }
     return TG.api.get('/api/app/version').then(function (env) {
       if (!env.ok || !env.data) {
         state.phase = 'idle';

@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "updatedAt": "2026-12-16T00:00:00Z",
+  "enabled": false,
+  "globalDefault": false,
+  "features": {
+    "grayLab": {
+      "enabled": false,
+      "deviceWhitelist": [],
+      "deviceBlacklist": [],
+      "versionCodeRange": { "min": 30406, "max": 30406 },
+      "versionRange": { "min": "3.4.6", "max": "3.4.6" },
+      "requiresAddon": true,
+      "default": false
+    }
+  }
+}

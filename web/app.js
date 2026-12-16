@@ -30,7 +30,9 @@
     task: { mode: 'title', title: '任务中心', actions: [] },
     doc: { mode: 'title', title: '文档中心', actions: [] },
     ask: { mode: 'title', title: '问答频道', actions: [] },
-    links: { mode: 'title', title: '友情链接', actions: [] }
+    links: { mode: 'title', title: '友情链接', actions: [] },
+    // TODOS T04：灰度实验室隐藏屏，默认无入口，仅 TG.gate.on('grayLab') 可达
+    grayLab: { mode: 'title', title: '灰度实验室', actions: [] }
   };
 
   /** @returns {URLSearchParams|null} */
@@ -62,12 +64,17 @@
    */
   // saved 不是底栏格，但仍是合法路由（「我的 → 站点收藏」跳进来）。
   // guishi/gold/notices 是拓展包隐藏路由，关闭态按未知路由回落 discover。
-  const ROUTES = TABS.concat(['saved', 'guishi', 'gold', 'notices', 'task', 'doc', 'ask', 'links']);
+  const ROUTES = TABS.concat(['saved', 'guishi', 'gold', 'notices', 'task', 'doc', 'ask', 'links', 'grayLab']);
   const ADDON_ROUTES = ['guishi', 'gold', 'notices', 'task', 'doc', 'ask', 'links'];
+  /** TODOS T04：灰度门控路由；深链 / 直接 go() 同样拦住（渲染 / 请求 / 路由三层）。 */
+  const GRAY_ROUTES = (TG.gate && Array.isArray(TG.gate.GATED_ROUTES))
+    ? TG.gate.GATED_ROUTES : ['grayLab'];
 
   function go(tab) {
     let next = ROUTES.indexOf(tab) >= 0 ? tab : 'discover';
     if (ADDON_ROUTES.indexOf(next) >= 0 && !(TG.addon && TG.addon.on())) next = 'discover';
+    if (GRAY_ROUTES.indexOf(next) >= 0 &&
+        !(TG.gate && typeof TG.gate.on === 'function' && TG.gate.on(next))) next = 'discover';
     const prev = TG.state.get('tab');
     if (next === 'compose' && prev !== 'compose') TG.state.set({ composeReturn: prev || 'circle' });
     TG.state.set({ tab: next });
@@ -180,6 +187,16 @@
     };
     if (TG.addon && typeof TG.state.sub === 'function') TG.state.sub('addon', onAddonChange);
 
+    // TODOS T04：灰度命中变化即时重绘「我的」入口；关闭瞬间若停在灰度屏 → 回落 discover。
+    if (TG.gray && typeof TG.bus.on === 'function') {
+      TG.bus.on('tg:gray', function () {
+        const tab = TG.state.get('tab');
+        if (GRAY_ROUTES.indexOf(tab) >= 0 &&
+            !(TG.gate && typeof TG.gate.on === 'function' && TG.gate.on(tab))) go('discover');
+        if (tab === 'me' && TG.profile && typeof TG.profile.update === 'function') TG.profile.update();
+      });
+    }
+
     // 遮罩点击关闭 sheet / auth
     document.addEventListener('click', function (ev) {
       const target = ev.target;
@@ -222,6 +239,8 @@
     TG.prefs.load();
     // T00：首屏渲染前装载开关，杜绝入口闪现；关闭态与 3.3.9 逐字一致。
     if (TG.addon && typeof TG.addon.load === 'function') TG.addon.load();
+    // TODOS T04：灰度配置不阻塞渲染；拉取失败时 TG.gray 内部吞掉并默认全关。
+    if (TG.gray && typeof TG.gray.load === 'function') TG.gray.load();
     const wantTheme = q && q.get('theme');
     if (wantTheme === 'light' || wantTheme === 'dark') TG.prefs.save({ theme: wantTheme });
     else TG.prefs.apply();

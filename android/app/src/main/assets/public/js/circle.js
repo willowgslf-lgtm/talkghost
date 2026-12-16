@@ -95,6 +95,11 @@
    * 避免「提交成功但列表不刷新 / 被旧响应覆盖」。
    */
   const comments = { list: [], paged: 0, pages: 1, locked: false, lockTopic: '', error: '', seq: 0, autoLoading: false };
+  /**
+   * 消息评论定位状态（TODOS T02）：无目标时 tryAnchorComment 立即返回，零开销。
+   * target 来自「认同 / 不认同评论」消息的 post_id（== 评论 id，非帖子 id）。
+   */
+  const anchorState = { done: false, target: 0, timer: null };
 
   /* ==========================================================================
    * 工具
@@ -195,7 +200,10 @@
   let presetSeq = 0;
   const presetKeys = new Map();
   function authorPresetKey(a) {
-    const id = a && num(a.id);
+    // 3.3.3：归一后的评论作者带 siteId（原 id 字段只对动态作者保留），
+    // 这里读 siteId 作为 id 的同源别名，仍是同一条「站点数字 id → c<id>」规则，
+    // 让带 id 的评论作者也能走双源核验；无 id/siteId 者仍落 name-hash 降级。
+    const id = a && num(a.siteId || a.id || a.user_id);
     if (id > 0) {
       const key = 'c' + id;
       registerAuthorPreset(key, a);
@@ -222,7 +230,13 @@
     if (!TG.overlays || !TG.overlays.author || typeof TG.overlays.author.registerPreset !== 'function') return;
     TG.overlays.author.registerPreset(key, {
       name: String((a && a.name) || '匿名'),
-      avatar: String((a && (a.avatar || a.user_avatar || a.avatar_url)) || '')
+      avatar: String((a && (a.avatar || a.avatar_webp || a.user_avatar || a.avatar_url)) || ''),
+      // 3.3.3：完整透传站点数字 id / 主页 link / 等级 / 认证，供作者主页双源核验。
+      siteId: num(a && (a.siteId || a.id || a.user_id)),
+      link: String((a && a.link) || ''),
+      lv: String((a && a.lv) || ''),
+      vip: String((a && a.vip) || ''),
+      source: 'circle'
     });
   }
 
@@ -561,7 +575,13 @@
         id: num(a.id || a.user_id),
         name: String(a.name || a.nickname || a.display_name || '匿名'),
         // 站点实测 author = {avatar, avatar_webp, ...}；webp 是同源别名，必须一起认。
-        avatar: a.avatar || a.avatar_webp || a.user_avatar || a.avatar_url || ''
+        avatar: a.avatar || a.avatar_webp || a.user_avatar || a.avatar_url || '',
+        // 3.3.3 作者主页增强：站点 payload 本就带数字 id/link/lv/vip，仅透传不再丢弃。
+        // 原 id/name/avatar 的计算与取值完全不变，老调用零影响。
+        siteId: num(a.id || a.user_id),
+        link: String(a.link || ''),
+        lv: String(a.lv || ''),
+        vip: String(a.vip || '')
       },
       time: time,
       vote: num(t.vote || t.vote_count || t.likes || metaVote.up || 0),
@@ -580,6 +600,84 @@
       // 权限上下文原样保留，供后续接口（如评论）使用，不参与本地判定。
       role: String(t.role || (t.data && t.data.role) || '')
     };
+  }
+
+  /**
+   * 按当前用户数字 id 拉取「近期圈子动态」（站点 getTopicList 的 author 参数）。
+   * 站点是否真正实现 author 过滤未在本仓库验证，因此拉回后一律按 author.id 本地二次过滤，
+   * 即便站点忽略 author 参数也不会把别人的帖子显示成「我发的」。
+   * 不承诺全量历史：分页有上限（默认最多 3 页），coverage 诚实标记。
+   * @param {number} userId 站点数字用户 id（session.user.id / user_id / 数字型 user_code）
+   * @param {{paged?:number, maxPages?:number}} [opts] 默认 paged=1, maxPages=3
+   * @returns {Promise<{rows:Array, coverage:'partial'|'full', error:string}>} 永不 reject
+   */
+  function listMyTopics(userId, opts) {
+    const uid = num(userId);
+    if (!uid || uid <= 0) {
+      // uid 非数字一律视为「无法对齐」：不拉网络源、不按昵称猜
+      return Promise.resolve({ rows: [], coverage: 'partial', error: '无法定位当前用户 id' });
+    }
+    const o = opts || {};
+    const startPage = Math.max(1, Math.floor(num(o.paged) || 1));
+    const maxPages = Math.max(1, Math.min(10, Math.floor(num(o.maxPages) || 3)));
+    const rows = [];
+    const seen = Object.create(null);
+    let pages = 0;
+    let failed = false;
+
+    /** 拉取单页：请求体严格沿用 loadFeed 已验证形状，不传 order_by（站点 403）。 */
+    function pull(paged) {
+      return call('getTopicList', {
+        paged: paged,
+        circle_id: 0,
+        type: 'all',
+        role: 'all',
+        file: 'all',
+        status: '',
+        author: uid
+      }).then(function (res) {
+        if (!res || !res.ok) {
+          failed = true;
+          return;
+        }
+        const data = res.data || {};
+        const sitePages = num(data.pages) || num(res.pages) || 0;
+        if (sitePages > pages) pages = sitePages;
+        // 响应三种形状：res.data 为数组 / res.data.data / res.data.list
+        const list = Array.isArray(res.data) ? res.data : (data.data || data.list || []);
+        (Array.isArray(list) ? list : []).forEach(function (raw) {
+          const topic = normalizeTopic(raw);
+          if (!topic) return;
+          // 本地二次过滤（正确性底线）：author.id 必须与 uid 为同一站点数字 id
+          if (num(topic.author.id) !== uid) return;
+          const key = topicKey(topic.topic_id);
+          if (!key || key === '0' || seen[key]) return;
+          seen[key] = true;
+          rows.push(topic);
+        });
+      }).catch(function () {
+        failed = true;
+      });
+    }
+
+    /** 逐页拉取：站点声明的页数已拉完即停，否则最多 maxPages 页。 */
+    function step(paged) {
+      if (paged > maxPages) return Promise.resolve();
+      return pull(paged).then(function () {
+        if (failed) return;
+        if (pages > 0 && paged >= pages) return;
+        return step(paged + 1);
+      });
+    }
+
+    return step(startPage).then(function () {
+      const coverage = (pages > 0 && pages <= maxPages) ? 'full' : 'partial';
+      return {
+        rows: rows,
+        coverage: coverage,
+        error: failed ? (rows.length ? '部分圈子动态暂时无法获取' : '圈子动态暂时无法获取') : ''
+      };
+    });
   }
 
   /**
@@ -1075,8 +1173,9 @@
    *   3. 立即渲染详情层占位，再拉 getDataByTopicId 补全正文/作者/点赞数，最后拉评论。
    * @param {number|string} rawId 站点原始 topic_id
    * @param {number|string} [index] 动态流里的下标（可能不存在）
+   * @param {number|string} [targetCommentId] 可选评论 id（仅消息定位入口传；帖子 id 绝不传这里）
    */
-  function openTopicDetail(rawId, index) {
+  function openTopicDetail(rawId, index, targetCommentId) {
     const id = normalizeTopicId(rawId);
     if (topicKey(id) === '' || topicKey(id) === '0') {
       // 没有有效 ID 就不要打开一个空白详情层
@@ -1098,6 +1197,14 @@
       }
     }
     openTopic = same ? topicFromCard(same, id) : createOpenTopic(id);
+    // TODOS T02：把定位目标写入详情对象；普通入口 target=0，行为与 3.4.6 完全一致。
+    openTopic.targetCommentId = num(targetCommentId) || 0;
+    anchorState.done = false;
+    anchorState.target = openTopic.targetCommentId;
+    if (anchorState.timer !== null) {
+      clearTimeout(anchorState.timer);
+      anchorState.timer = null;
+    }
     comments.list = [];
     comments.paged = 0;
     comments.pages = 1;
@@ -1500,7 +1607,12 @@
       content: String(c.comment_content || c.content || c.comment || c.text || ''),
       author: {
         name: String(a.name || a.nickname || a.display_name || '匿名'),
-        avatar: a.avatar || a.avatar_webp || a.user_avatar || a.avatar_url || ''
+        avatar: a.avatar || a.avatar_webp || a.user_avatar || a.avatar_url || '',
+        // 3.3.3：评论作者 payload（实测 comment_author）同样带数字 id/link/lv/vip，透传供作者主页核验。
+        siteId: num(a.id || a.user_id),
+        link: String(a.link || ''),
+        lv: String(a.lv || ''),
+        vip: String(a.vip || '')
       },
       time: commentTime(c),
       parent: num(c.parent || c.comment_parent || 0),
@@ -1543,7 +1655,12 @@
     const time = ago(c.time);
     // styles.css 里暂无 tg-comment--child 规则，缩进用现有间距变量内联，
     // 避免为一行缩进去改 3 份 styles.css 与版本号（版本由主理人统一收紧）。
+    // TODOS T02：保留 class="tg-comment" 精确形态（旧契约脚本按此精确计数，零回归）；
+    // 定位独立语义由 data-comment-id 承担，高亮走 .tg-comment[data-comment-id].is-target，
+    // 绝不复用通用 .is-target。原 tg-comment / tg-comment--child 规则一律不动。
     const cls = 'tg-comment' + (isChild ? ' tg-comment--child' : '');
+    const cid = num(c.id);
+    const dataId = cid > 0 ? ' data-comment-id="' + esc(cid) + '"' : '';
     const style = isChild ? ' style="margin-left: var(--sp-5)"' : '';
     // 正文为空时不留空 <p>，给占位文案，避免出现空瘪的评论行。
     const text = c.content
@@ -1551,7 +1668,7 @@
       : '（这条评论没有文字内容）';
     // 评论头像可点击打开作者主页：评论作者通常无 id，authorPresetKey 走 name-hash 稳定 key。
     const authorKey = authorPresetKey(c.author || { name: name });
-    return '<div class="' + cls + '"' + style + '>' +
+    return '<div class="' + cls + '"' + dataId + style + '>' +
       '<button class="tg-comment__avatar" type="button" data-action="open-author" data-key="' + esc(authorKey) +
         '" aria-label="查看 ' + esc(name) + ' 的主页" style="display:inline-flex;padding:0;margin:0;border:0;background:transparent;cursor:pointer;vertical-align:middle">' +
         ui.avatar(name, (c.author && c.author.avatar) || '', 'tg-avatar--32') + '</button>' +
@@ -1571,6 +1688,7 @@
     if (!box) return; // 详情层已关闭：安全返回
     if (!comments.list.length) {
       box.innerHTML = ui.empty({ icon: 'i-chat', title: '还没有评论', desc: '来抢沙发' });
+      tryAnchorComment();
       return;
     }
     const html = [];
@@ -1588,6 +1706,7 @@
     }
     if (!html.length) {
       box.innerHTML = ui.empty({ icon: 'i-chat', title: '还没有评论', desc: '来抢沙发' });
+      tryAnchorComment();
       return;
     }
     let more = '';
@@ -1599,6 +1718,52 @@
         icon('i-refresh') + '加载更多评论' + '</button>';
     }
     box.innerHTML = html.join('') + more;
+    // TODOS T02：评论 DOM 就绪后尝试定位（无目标时立即返回，零开销）。
+    tryAnchorComment();
+  }
+
+  /**
+   * TODOS T02 · 评论定位：按 num(data-comment-id)===target 找 DOM。
+   * 命中 → scrollIntoView(block:center) + 独立类 .is-target + 2.6s 后淡出；
+   * 未命中 → 自动加载更多页时下页重试；全部加载完仍未命中则静默清零（AC-C3）。
+   * 全程不拼 CSS 选择器（避免转义问题）、不抛错、不触碰 markRead / 三分流。
+   */
+  function tryAnchorComment() {
+    if (anchorState.done) return;
+    const target = Number(anchorState.target) || 0;
+    if (!target) return;
+    const box = document.getElementById('cComments');
+    if (!box) return;
+    let hit = null;
+    const nodes = box.querySelectorAll('[data-comment-id]');
+    for (let i = 0; i < nodes.length; i += 1) {
+      const el = nodes[i];
+      if (num(el.getAttribute('data-comment-id')) === target) { hit = el; break; }
+    }
+    if (!hit) {
+      // 自动翻页中：下一页 renderComments 会重试；否则目标不存在，静默结束。
+      if (!comments.autoLoading) {
+        anchorState.target = 0;
+        if (openTopic) openTopic.targetCommentId = 0;
+      }
+      return;
+    }
+    const reduce = typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    try {
+      if (typeof hit.scrollIntoView === 'function') {
+        hit.scrollIntoView({ block: 'center', behavior: reduce ? 'auto' : 'smooth' });
+      }
+    } catch (err) { /* 老 WebView 不支持选项对象：忽略，不影响高亮 */ }
+    hit.classList.add('is-target');
+    anchorState.done = true;
+    if (anchorState.timer !== null) clearTimeout(anchorState.timer);
+    anchorState.timer = setTimeout(function () {
+      hit.classList.remove('is-target');
+      anchorState.timer = null;
+    }, 2600);
+    // 后续翻页 / 提交评论重渲染不再重复滚动。
+    if (openTopic) openTopic.targetCommentId = 0;
   }
 
   /** 提交评论（commentSubmit）。 */
@@ -1786,6 +1951,15 @@
     mount: mount,
     update: update,
     openTopic: openTopicDetail,
+    /**
+     * TODOS T02：消息定位专用入口。index 必须留 undefined，
+     * 绝不把评论 id 当动态索引（AC-C6）。原 openTopic(topicId,index) 原样保留。
+     */
+    openTopicAnchored: function (topicId, targetCommentId) {
+      return openTopicDetail(topicId, undefined, targetCommentId);
+    },
+    listMyTopics: listMyTopics,
+    normalizeTopic: normalizeTopic,
     join: join,
     bind: bind,
     prependTopic: prependTopic

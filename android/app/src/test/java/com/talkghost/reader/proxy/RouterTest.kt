@@ -1648,4 +1648,68 @@ class RouterTest {
         assertEquals(100, success.getInt("progress"))
         assertTrue(success.getBoolean("verified"))
     }
+
+    // ---------- TODOS T03：GET /api/app/features 灰度配置（与 server.py 镜像） ----------
+
+    private fun featuresVersionJson(): String =
+        """{"version":"3.4.6","versionCode":30406,"remoteUrl":"https://cdn.example.com/talkghost/update/version.json"}"""
+
+    @Test
+    fun appFeaturesRemoteSuccess() {
+        val remote = FakeRemote()
+        remote.postHandler = { url, _, _ ->
+            assertEquals("https://cdn.example.com/talkghost/update/features.json", url)
+            200 to JSONObject("""{"schema":1,"enabled":true,"globalDefault":false,"features":{}}""")
+        }
+        val static = MapStatic(mapOf("update/version.json" to ("application/json" to featuresVersionJson())))
+        val res = Router(remote, Sessions(), static).handle(req("GET", "/api/app/features"))
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertTrue(out.getBoolean("ok"))
+        assertEquals("remote", out.getString("source"))
+        assertEquals(1, out.getJSONObject("data").getInt("schema"))
+        assertEquals(1, remote.postCalls.size)
+    }
+
+    @Test
+    fun appFeaturesFailureSoftNull() {
+        val remote = FakeRemote()
+        remote.postHandler = { _, _, _ -> 502 to JSONObject().put("message", "offline") }
+        val static = MapStatic(mapOf("update/version.json" to ("application/json" to featuresVersionJson())))
+        val res = Router(remote, Sessions(), static).handle(req("GET", "/api/app/features"))
+        assertEquals(200, res.status)
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertTrue(out.getBoolean("ok"))
+        assertTrue(out.isNull("data"))
+        assertEquals("none", out.getString("source"))
+        assertEquals(0L, out.getLong("fetchedAt"))
+    }
+
+    @Test
+    fun appFeaturesBadSchemaFallsBackToBundled() {
+        val remote = FakeRemote()
+        remote.postHandler = { _, _, _ -> 200 to JSONObject("""{"schema":2,"enabled":true}""") }
+        val static = MapStatic(mapOf(
+            "update/version.json" to ("application/json" to featuresVersionJson()),
+            "update/features.json" to ("application/json" to """{"schema":1,"enabled":false,"features":{}}"""),
+        ))
+        val res = Router(remote, Sessions(), static).handle(req("GET", "/api/app/features"))
+        val out = JSONObject(String(res.body, Charsets.UTF_8))
+        assertEquals(200, res.status)
+        assertEquals("local", out.getString("source"))
+        assertEquals(1, out.getJSONObject("data").getInt("schema"))
+    }
+
+    @Test
+    fun appFeaturesTtlCache() {
+        val remote = FakeRemote()
+        remote.postHandler = { _, _, _ -> 200 to JSONObject("""{"schema":1,"enabled":true,"features":{}}""") }
+        val static = MapStatic(mapOf("update/version.json" to ("application/json" to featuresVersionJson())))
+        val r = Router(remote, Sessions(), static)
+        val first = JSONObject(String(r.handle(req("GET", "/api/app/features")).body, Charsets.UTF_8))
+        val second = JSONObject(String(r.handle(req("GET", "/api/app/features")).body, Charsets.UTF_8))
+        assertEquals("remote", first.getString("source"))
+        assertEquals(1, remote.postCalls.size)   // 第二次命中 5min 缓存，不再拉远端
+        assertEquals(first.getLong("fetchedAt"), second.getLong("fetchedAt"))
+    }
 }

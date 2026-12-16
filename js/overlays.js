@@ -571,6 +571,15 @@
   let msgRows = [];
 
   /**
+   * TODOS T02 评论定位白名单：只有这两类的 post_id 是评论 id。
+   * 架构师真实样本实测（2026-12-16）：comment_up/down 的 post_id=101734
+   * == getTopicCommentList 的 comment_ID=101734；其它类型（如
+   * comment_to_post_reply 的 post_id=131687）是帖子 id，一律不传，避免错位高亮。
+   * 集中一处定义，便于将来站点改版时扩展。
+   */
+  const ANCHOR_TYPES = ['comment_up', 'comment_down'];
+
+  /**
    * 从消息行解析可交给 TG.reader.open 的数字文章 id（设计 §5 Q2，顺序固定）：
    *   1. post.link 必须是 http(s)；
    *   2. 依次尝试 /<digits>.html → ?p/id/post_id=<digits> → /archives/<digits>；
@@ -758,7 +767,15 @@
           // circle 层 z-index 高于 message：不 pop，关闭详情后自然回到消息列表。
           try {
             if (TG.circle && typeof TG.circle.openTopic === 'function') {
-              TG.circle.openTopic(circleId);
+              // TODOS T02：仅 comment_up / comment_down 的 post_id 是评论 id。
+              // markRead / 清红点 / 同步按钮三行在前面已原样执行，定位不触碰 msgread.js。
+              const msgType = String(row.type == null ? '' : row.type).trim().toLowerCase();
+              if (ANCHOR_TYPES.indexOf(msgType) >= 0 && rawPid && rawPid !== '0' &&
+                  typeof TG.circle.openTopicAnchored === 'function') {
+                TG.circle.openTopicAnchored(circleId, rawPid);
+              } else {
+                TG.circle.openTopic(circleId);
+              }
             } else {
               TG.toast('打开圈子动态失败，请稍后重试', 'warn');
             }

@@ -929,6 +929,11 @@
       cells.push({ name: 'doc', icon: 'i-text', label: '文档中心' });
       cells.push({ name: 'ask', icon: 'i-chat', label: '问答频道' });
     }
+    // TODOS T04：灰度实验室（gate.on 已叠加灰度命中 + addon 勾选），
+    // 默认关 → 宫格严格保持原有项，对 9 大拓展功能零影响。
+    if (TG.gate && typeof TG.gate.on === 'function' && TG.gate.on('grayLab')) {
+      cells.push({ name: 'grayLab', icon: 'i-spark', label: '灰度实验室' });
+    }
     return '<div class="tg-grid4">' + cells.map(function (cell) {
       let badge = '';
       if (cell.name === 'message') {
@@ -1115,6 +1120,12 @@
     if (name === 'guishi' || name === 'gold' ||
         name === 'task' || name === 'doc' || name === 'ask' || name === 'links') {
       if (!TG.addon || !TG.addon.on()) return;
+      TG.bus.emit('tg:tab', name);
+      return;
+    }
+    // TODOS T04：灰度实验室双重门控（gate.on 已含 addon），深链绕过也不分发。
+    if (name === 'grayLab') {
+      if (!TG.gate || !TG.gate.on('grayLab')) return;
       TG.bus.emit('tg:tab', name);
       return;
     }

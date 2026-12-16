@@ -21,7 +21,18 @@
     me: { mode: 'title', title: '我的', actions: [{ icon: 'i-more', action: 'about', label: '更多' }] },
     circle: { mode: 'brand', title: '灵异圈', actions: [{ icon: 'i-search', action: 'open-search', label: '搜索' }] },
     // 全站唯一的发帖入口的顶栏标题 + 蓝色发布按钮（文案按钮，非图标）
-    compose: { mode: 'title', title: '发帖', actions: [{ text: '发布', action: 'compose-publish', label: '发布' }] }
+    compose: { mode: 'title', title: '发帖', actions: [{ text: '发布', action: 'compose-publish', label: '发布' }] },
+    // T00/T04：拓展包隐藏屏，仅在 TG.addon.on() 时可达（门控见 go()）
+    guishi: { mode: 'title', title: '鬼市', actions: [] },
+    gold: { mode: 'title', title: '积分', actions: [] },
+    notices: { mode: 'title', title: '站点公告', actions: [] },
+    // FEATURES2：第二梯队 4 个隐藏屏，仅在 TG.addon.on() 时可达（门控见 go()）。
+    task: { mode: 'title', title: '任务中心', actions: [] },
+    doc: { mode: 'title', title: '文档中心', actions: [] },
+    ask: { mode: 'title', title: '问答频道', actions: [] },
+    links: { mode: 'title', title: '友情链接', actions: [] },
+    // TODOS T04：灰度实验室隐藏屏，默认无入口，仅 TG.gate.on('grayLab') 可达
+    grayLab: { mode: 'title', title: '灰度实验室', actions: [] }
   };
 
   /** @returns {URLSearchParams|null} */
@@ -52,10 +63,18 @@
    * @param {string} tab
    */
   // saved 不是底栏格，但仍是合法路由（「我的 → 站点收藏」跳进来）。
-  const ROUTES = TABS.concat(['saved']);
+  // guishi/gold/notices 是拓展包隐藏路由，关闭态按未知路由回落 discover。
+  const ROUTES = TABS.concat(['saved', 'guishi', 'gold', 'notices', 'task', 'doc', 'ask', 'links', 'grayLab']);
+  const ADDON_ROUTES = ['guishi', 'gold', 'notices', 'task', 'doc', 'ask', 'links'];
+  /** TODOS T04：灰度门控路由；深链 / 直接 go() 同样拦住（渲染 / 请求 / 路由三层）。 */
+  const GRAY_ROUTES = (TG.gate && Array.isArray(TG.gate.GATED_ROUTES))
+    ? TG.gate.GATED_ROUTES : ['grayLab'];
 
   function go(tab) {
-    const next = ROUTES.indexOf(tab) >= 0 ? tab : 'discover';
+    let next = ROUTES.indexOf(tab) >= 0 ? tab : 'discover';
+    if (ADDON_ROUTES.indexOf(next) >= 0 && !(TG.addon && TG.addon.on())) next = 'discover';
+    if (GRAY_ROUTES.indexOf(next) >= 0 &&
+        !(TG.gate && typeof TG.gate.on === 'function' && TG.gate.on(next))) next = 'discover';
     const prev = TG.state.get('tab');
     if (next === 'compose' && prev !== 'compose') TG.state.set({ composeReturn: prev || 'circle' });
     TG.state.set({ tab: next });
@@ -146,6 +165,38 @@
       if (TG.state.get('tab') === 'me') TG.profile.update();
     });
 
+    // T00：拓展包切换即时重绘。关闭瞬间若停在拓展页 → 回落 discover 并收起搜索层，
+    // 杜绝「功能已关但界面还停在其内部」的残留；缓存数据保留不删。
+    const onAddonChange = function (payload) {
+      const tab = TG.state.get('tab');
+      const enabled = !!(payload && payload.enabled);
+      if (!enabled) {
+        if (ADDON_ROUTES.indexOf(tab) >= 0) go('discover');
+        const top = TG.ui.stack.top();
+        if (top && top.name === 'search') TG.ui.stack.pop();
+      }
+      if (tab === 'me' && TG.profile && typeof TG.profile.update === 'function') TG.profile.update();
+      if (tab === 'saved' && TG.views && typeof TG.views.isMounted === 'function' &&
+          TG.views.isMounted('saved')) TG.views.update('saved');
+      // 关闭时清空拓展屏的挂载标记（不删缓存数据）；重开后再进入会重新渲染。
+      if (TG.views && typeof TG.views.remount === 'function') {
+        ADDON_ROUTES.forEach(function (name) {
+          if (TG.views.isMounted(name)) TG.views.remount(name);
+        });
+      }
+    };
+    if (TG.addon && typeof TG.state.sub === 'function') TG.state.sub('addon', onAddonChange);
+
+    // TODOS T04：灰度命中变化即时重绘「我的」入口；关闭瞬间若停在灰度屏 → 回落 discover。
+    if (TG.gray && typeof TG.bus.on === 'function') {
+      TG.bus.on('tg:gray', function () {
+        const tab = TG.state.get('tab');
+        if (GRAY_ROUTES.indexOf(tab) >= 0 &&
+            !(TG.gate && typeof TG.gate.on === 'function' && TG.gate.on(tab))) go('discover');
+        if (tab === 'me' && TG.profile && typeof TG.profile.update === 'function') TG.profile.update();
+      });
+    }
+
     // 遮罩点击关闭 sheet / auth
     document.addEventListener('click', function (ev) {
       const target = ev.target;
@@ -186,6 +237,10 @@
 
     const q = params();
     TG.prefs.load();
+    // T00：首屏渲染前装载开关，杜绝入口闪现；关闭态与 3.3.9 逐字一致。
+    if (TG.addon && typeof TG.addon.load === 'function') TG.addon.load();
+    // TODOS T04：灰度配置不阻塞渲染；拉取失败时 TG.gray 内部吞掉并默认全关。
+    if (TG.gray && typeof TG.gray.load === 'function') TG.gray.load();
     const wantTheme = q && q.get('theme');
     if (wantTheme === 'light' || wantTheme === 'dark') TG.prefs.save({ theme: wantTheme });
     else TG.prefs.apply();

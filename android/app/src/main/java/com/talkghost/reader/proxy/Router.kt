@@ -186,6 +186,7 @@ class Router(
                 req.path == "/api/tts/status" -> handleTtsStatus()
                 req.path == "/api/rebirth-code" -> handleRebirthCode(sid, parseQuery(req.query))
                 req.path == "/api/app/version" -> handleAppVersion()
+                req.path == "/api/app/features" -> handleAppFeatures()
                 req.path == "/api/app/download" -> handleAppDownload()
                 req.path == "/api/app/save-apk" -> handleSaveApk()
                 req.path == "/api/app/install" -> handleInstall()
@@ -2177,6 +2178,65 @@ class Router(
     /** GET /api/app/version：检查更新真源（前端 update.js 消费）。 */
     private fun handleAppVersion(): Response = Response.json(resolveVersion())
 
+    /** GET /api/app/features：灰度配置同源转发（软失败，绝不回 4xx/5xx）。 */
+    private fun handleAppFeatures(): Response = Response.json(resolveFeatures())
+
+    /** 由 version.json 的 remoteUrl 派生 features.json（同桶同目录，仅末尾文件名不同）。 */
+    private fun featuresUrlFromRemote(local: JSONObject?): String {
+        val url = local?.optString("remoteUrl", "") ?: ""
+        val tail = Regex("version\\.json\\s*$")
+        return if (tail.containsMatchIn(url)) url.replace(tail, "features.json") else ""
+    }
+
+    /**
+     * 解析灰度配置：远端 features.json（公开读）优先 → 内置 assets/public/update/features.json → null。
+     * 与 server.py 的 load_features_meta()/app_features_payload() 逐字镜像：
+     * schema 严格 ===1；source ∈ {remote, local, none}；5 分钟 TTL；失败软降 data:null。
+     */
+    private fun resolveFeatures(): JSONObject {
+        val cached = featuresCache
+        if (cached != null && System.currentTimeMillis() - featuresCacheAt < FEATURE_TTL_MS) return cached
+
+        val now = System.currentTimeMillis()
+        var data: JSONObject? = null
+        var source = "none"
+        val remoteUrl = featuresUrlFromRemote(bundledVersionJson())
+        if (remoteUrl.startsWith("http")) {
+            try {
+                val (status, body) = remote.requestRemote(remoteUrl, null, null)
+                val schemaValid = body is JSONObject && body.opt("schema") is Int && body.optInt("schema", 0) == 1
+                if (status in 200..299 && schemaValid) {
+                    data = body as JSONObject
+                    source = "remote"
+                }
+            } catch (_: Exception) {
+                // 远端不可达：回落内置，绝不把异常抛给前端
+            }
+        }
+        if (data == null) {
+            val bundled = staticProvider.serve("/update/features.json")
+            if (bundled != null) {
+                try {
+                    val body = JSONObject(String(bundled.body, Charsets.UTF_8))
+                    if (body.opt("schema") is Int && body.optInt("schema", 0) == 1) {
+                        data = body
+                        source = "local"
+                    }
+                } catch (_: Exception) {
+                    // 内置文件不存在 / 损坏：继续 null
+                }
+            }
+        }
+        val out = JSONObject()
+            .put("ok", true)
+            .put("data", data ?: JSONObject.NULL)
+            .put("source", source)
+            .put("fetchedAt", if (data != null) now else 0L)
+        featuresCache = out
+        featuresCacheAt = now
+        return out
+    }
+
     /**
      * GET /api/app/download：把远端 APK 以流式转发成本源下载流，规避 WebView 跨域，
      * 且不把整个安装包读进内存（旧实现一次性 requestBinary 会因 ~195MB OOM 闪退）。
@@ -2444,6 +2504,13 @@ class Router(
     @Volatile
     private var versionCacheAt = 0L
 
+    /** 灰度配置缓存（与版本缓存同 TTL；与 server.py 的 _features_cache 镜像）。 */
+    @Volatile
+    private var featuresCache: JSONObject? = null
+
+    @Volatile
+    private var featuresCacheAt = 0L
+
     companion object {
         /** 公网 IP 回显服务（只对 /api/myip 用；代理出网，WebView 自身无外部出口）。 */
         private const val MY_IP_URL = "https://api.ipify.org?format=json"
@@ -2628,6 +2695,9 @@ class Router(
 
         /** 远端版本信息缓存时长。 */
         private const val VERSION_TTL_MS = 5 * 60 * 1000L
+
+        /** 灰度配置缓存时长（与 VERSION_TTL_MS 同值，server.py FEATURE_TTL_MS 镜像）。 */
+        private const val FEATURE_TTL_MS = 5 * 60 * 1000L
 
         /** 控制字符（对齐 server.py _TTS_CTRL_RE：\x00-\x08\x0b\x0c\x0e-\x1f）。 */
         private val CTRL_RE = Regex("[\u0000-\u0008\u000B\u000C\u000E-\u001F]")

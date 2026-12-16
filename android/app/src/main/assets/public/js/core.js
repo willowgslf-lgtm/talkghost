@@ -496,6 +496,12 @@
     reader: { id: null, paraIdx: -1, scrollTop: 0 },
     mission: null,
     network: { online: true, proxy: true },
+    /** 拓展功能包开关（T00）：默认关闭；仅开启时才显示 5 功能 + 搜索升级 */
+    addon: { enabled: false },
+    /** 灰度发布（TODOS T01）：设备标识；同安装内重启 / 清缓存稳定 */
+    device: { id: '' },
+    /** 灰度配置：cfg=null 即全关（3.4.6 基线）；at=最近一次成功拉取时间 */
+    gray: { cfg: null, at: 0, source: 'none' },
     demo: null
   };
 
@@ -845,6 +851,385 @@
   };
 
   TG.demo = demo;
+
+  /* ==========================================================================
+   * 8b. 拓展功能包开关（T00 · 全站唯一门控读口）
+   *
+   * 设计：docs/FEATURES1-ADDON-DESIGN-2026-12-15.md
+   * 默认关闭 = 3.3.9 原样；所有新功能入口与请求都先过 TG.addon.on()。
+   * 持久化走 TG.store（实际键 tg_addon_enabled），失败只在内存中生效并
+   * toast 告知，绝不因为隐私模式 / 配额超限而崩溃。
+   * ========================================================================== */
+  const ADDON_KEY = 'addon_enabled';
+
+  /** QA 深链 ?addon=1：仅本次内存强开，不写盘、不影响默认态。 */
+  function addonDebugForce() {
+    try {
+      if (typeof URLSearchParams !== 'function' || !window.location) return false;
+      return new URLSearchParams(window.location.search).get('addon') === '1';
+    } catch (err) {
+      return false;
+    }
+  }
+
+  const addon = {
+    /** 启动装载：store → state；老用户无键 / 读失败一律默认 false。 */
+    load: function () {
+      const stored = store.get(ADDON_KEY, false);
+      const enabled = stored === true || addonDebugForce();
+      state.set({ addon: { enabled: enabled } });
+      return enabled;
+    },
+    /** 全站唯一门控读口：只有严格 true 才算开启。 */
+    on: function () {
+      return state.get('addon.enabled') === true;
+    },
+    /**
+     * 写入并即时生效；落盘失败时内存态照常生效并给出可见提示。
+     * @param {boolean} enabled
+     * @param {{silent?:boolean}} [opts] silent=true 时不弹 toast（装载用）
+     * @returns {boolean} 是否成功落盘
+     */
+    set: function (enabled, opts) {
+      const next = !!enabled;
+      const persisted = store.set(ADDON_KEY, next);
+      state.set({ addon: { enabled: next } });
+      bus.emit('tg:addon', { enabled: next, persisted: persisted });
+      if (!(opts && opts.silent)) {
+        if (!persisted) TG.toast('设置未能保存，本次开启重启后可能失效', 'warn');
+        else TG.toast(next ? '拓展功能已开启' : '拓展功能已关闭，界面已恢复简约版');
+      }
+      return persisted;
+    },
+    /** 取反切换。 */
+    toggle: function () {
+      return addon.set(!addon.on());
+    }
+  };
+
+  TG.addon = addon;
+
+  /* ==========================================================================
+   * 8c. 灰度发布底座（TODOS T01）
+   *
+   * 设计：docs/TODOS-DESIGN-2026-12-16.md §1.1 / §1.2 / §1.6
+   * deviceId 落 localStorage(tg_device_id)；配置由本地代理从 COS features.json
+   * 同源转发（/api/app/features），判定全部在 JS；与 TG.addon 叠加成 TG.gate。
+   * 任一环节失败一律 cfg=null（全关），绝不抛错、不阻断启动、不弹 toast。
+   * ========================================================================== */
+
+  const DEVICE_KEY = 'device_id';
+  const GRAY_CFG_KEY = 'gray_config';
+  const GRAY_CACHE_MAX_AGE = 30 * 60 * 1000;
+
+  /** UUID v4：优先原生 crypto.randomUUID，老 WebView 用 Math.random 兜底。 */
+  function generateUuidV4() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID();
+      }
+    } catch (err) { /* 落到下方兜底 */ }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (ch) {
+      const r = Math.floor(Math.random() * 16);
+      const v = ch === 'x' ? r : ((r & 0x3) | 0x8);
+      return v.toString(16);
+    });
+  }
+
+  let deviceMem = '';
+
+  const device = {
+    /**
+     * 同页内存缓存 → localStorage → 新生成并落盘。
+     * 隐私模式 / 配额超限写盘失败时仍返回本次内存值，绝不抛错阻断启动。
+     * @returns {string}
+     */
+    id: function () {
+      if (deviceMem) return deviceMem;
+      let value = '';
+      try {
+        const stored = store.get(DEVICE_KEY, '');
+        if (typeof stored === 'string' && /^[0-9a-f-]{8,}$/i.test(stored)) value = stored;
+      } catch (err) { /* ignore */ }
+      if (!value) {
+        value = generateUuidV4();
+        try { store.set(DEVICE_KEY, value); } catch (err) { /* 内存态兜底 */ }
+      }
+      deviceMem = value;
+      state.set({ device: { id: value } });
+      return value;
+    },
+    /** 仅清内存（诊断用，不写盘、不改变 localStorage）。 */
+    resetForDebug: function () {
+      deviceMem = '';
+      state.set({ device: { id: '' } });
+    },
+    generateUuid: generateUuidV4
+  };
+
+  TG.device = device;
+
+  function grayMeta(name, fallback) {
+    try {
+      const el = document.querySelector('meta[name="' + name + '"]');
+      const value = el ? String(el.getAttribute('content') || '').trim() : '';
+      return value || fallback;
+    } catch (err) {
+      return fallback;
+    }
+  }
+
+  /** 判定上下文：deviceId（localStorage）+ 版本（index.html meta）。 */
+  function grayContext() {
+    const code = num(grayMeta('tg-app-version-code', '0'));
+    return {
+      deviceId: device.id(),
+      versionCode: code === null ? 0 : code,
+      version: grayMeta('tg-app-version', '')
+    };
+  }
+
+  /**
+   * R-G13 调试强开：?gray=1（当前唯一灰度功能 grayLab）或 ?grayFeature=<name>。
+   * 仅内存生效、不写盘；作为 eval 的最后一级 OR，配置拉取失败时也能验功能。
+   */
+  function grayDebugForce(name) {
+    try {
+      if (typeof URLSearchParams !== 'function' || !window.location) return false;
+      const q = new URLSearchParams(window.location.search);
+      if (q.get('gray') === '1') return name === 'grayLab' || !name;
+      return q.get('grayFeature') === String(name || '');
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /** 数值闭区间；缺一端表示该端无界，两端都缺视为规则不存在。 */
+  function numberInRange(value, range) {
+    if (!range || typeof range !== 'object' || Array.isArray(range)) return false;
+    const v = num(value);
+    if (v === null) return false;
+    const min = num(range.min);
+    const max = num(range.max);
+    if (min === null && max === null) return false;
+    if (min !== null && v < min) return false;
+    if (max !== null && v > max) return false;
+    return true;
+  }
+
+  function semverParts(value) {
+    return String(value || '').split('.').map(function (part) {
+      const n = num(String(part).replace(/\D/g, ''));
+      return n === null ? 0 : n;
+    });
+  }
+
+  function semverCompare(a, b) {
+    const x = semverParts(a);
+    const y = semverParts(b);
+    for (let i = 0; i < Math.max(x.length, y.length); i += 1) {
+      const d = (x[i] || 0) - (y[i] || 0);
+      if (d) return d < 0 ? -1 : 1;
+    }
+    return 0;
+  }
+
+  /** 语义版本闭区间（备用维度，P0 以 versionCodeRange 为准）。 */
+  function semverInRange(version, range) {
+    if (!range || typeof range !== 'object' || Array.isArray(range)) return false;
+    const v = String(version || '');
+    if (!v) return false;
+    const hasMin = range.min !== undefined && range.min !== null && range.min !== '';
+    const hasMax = range.max !== undefined && range.max !== null && range.max !== '';
+    if (!hasMin && !hasMax) return false;
+    if (hasMin && semverCompare(v, range.min) < 0) return false;
+    if (hasMax && semverCompare(v, range.max) > 0) return false;
+    return true;
+  }
+
+  function normalizeRange(raw, numeric) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    if (numeric) {
+      const min = num(raw.min);
+      const max = num(raw.max);
+      if (min !== null) out.min = min;
+      if (max !== null) out.max = max;
+    } else {
+      if (raw.min !== undefined && raw.min !== null && raw.min !== '') out.min = String(raw.min);
+      if (raw.max !== undefined && raw.max !== null && raw.max !== '') out.max = String(raw.max);
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
+  /** defensive 解析：缺失 / 类型错一律视为不存在，schema!==1 整份无效。 */
+  function normalizeGrayCfg(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (raw.schema !== 1) return null;
+    const cfg = {
+      schema: 1,
+      updatedAt: String(raw.updatedAt || ''),
+      enabled: raw.enabled === true,
+      globalDefault: typeof raw.globalDefault === 'boolean' ? raw.globalDefault : false,
+      features: {}
+    };
+    const src = (raw.features && typeof raw.features === 'object' && !Array.isArray(raw.features))
+      ? raw.features : {};
+    Object.keys(src).forEach(function (name) {
+      const rule = src[name];
+      if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return;
+      cfg.features[name] = {
+        enabled: rule.enabled === true,
+        deviceWhitelist: Array.isArray(rule.deviceWhitelist) ? rule.deviceWhitelist.map(String) : [],
+        deviceBlacklist: Array.isArray(rule.deviceBlacklist) ? rule.deviceBlacklist.map(String) : [],
+        versionCodeRange: normalizeRange(rule.versionCodeRange, true),
+        versionRange: normalizeRange(rule.versionRange, false),
+        requiresAddon: rule.requiresAddon === true,
+        default: typeof rule.default === 'boolean' ? rule.default : null
+      };
+    });
+    return cfg;
+  }
+
+  /**
+   * 纯函数判定引擎（便于单测）：黑名单优先；deviceHit || versionHit；
+   * 都未命中时 feature.default > globalDefault > false；debug 为最后一级 OR。
+   * @param {Object} cfg 已 normalize 的配置
+   * @param {{deviceId:string,versionCode:number,version:string,debug?:boolean}} ctx
+   * @param {string} name 功能名
+   * @returns {boolean}
+   */
+  function grayEval(cfg, ctx, name) {
+    const c = ctx || {};
+    // 调试强开放最前：配置拉取失败 / schema 不符时 QA 仍能验功能（仅内存）。
+    if (c.debug === true) return true;
+    if (!cfg || cfg.schema !== 1 || cfg.enabled !== true) return false;
+    const features = cfg.features;
+    if (!features || typeof features !== 'object' || Array.isArray(features)) return false;
+    const rule = features[name];
+    if (!rule || typeof rule !== 'object' || rule.enabled !== true) return false;
+    const deviceId = String(c.deviceId || '');
+    const blacklist = Array.isArray(rule.deviceBlacklist) ? rule.deviceBlacklist : [];
+    if (deviceId && blacklist.some(function (d) { return String(d) === deviceId; })) return false;
+    const whitelist = Array.isArray(rule.deviceWhitelist) ? rule.deviceWhitelist : [];
+    const deviceHit = !!deviceId && whitelist.some(function (d) { return String(d) === deviceId; });
+    const versionHit = numberInRange(c.versionCode, rule.versionCodeRange) ||
+      semverInRange(c.version, rule.versionRange);
+    if (deviceHit || versionHit) return true;
+    if (typeof rule.default === 'boolean') return rule.default;
+    if (typeof cfg.globalDefault === 'boolean') return cfg.globalDefault;
+    return false;
+  }
+
+  /** 网络失败 / 配置缺失 / JSON 损坏：用 30min 内上次好值，否则全关。 */
+  function grayFallback() {
+    let cached = null;
+    try { cached = store.get(GRAY_CFG_KEY, null); } catch (err) { /* ignore */ }
+    if (cached && cached.cfg && typeof cached.at === 'number' &&
+        Date.now() - cached.at <= GRAY_CACHE_MAX_AGE) {
+      const cfg = normalizeGrayCfg(cached.cfg);
+      if (cfg) {
+        state.set({ gray: { cfg: cfg, at: cached.at, source: 'cache' } });
+        bus.emit('tg:gray', { source: 'cache' });
+        return;
+      }
+    }
+    state.set({ gray: { cfg: null, at: 0, source: 'none' } });
+    bus.emit('tg:gray', { source: 'none' });
+  }
+
+  const gray = {
+    /**
+     * 拉取配置（不阻塞渲染，永不 reject）。代理软失败时 data:null → 全关。
+     * @returns {Promise<void>}
+     */
+    load: function () {
+      if (!TG.api || typeof TG.api.get !== 'function') {
+        grayFallback();
+        return Promise.resolve();
+      }
+      return TG.api.get('/api/app/features').then(function (env) {
+        const body = env && env.ok ? env.data : null;
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          grayFallback();
+          return;
+        }
+        // 代理信封 {ok,data:cfg,source} → env.data 是整包；裸 cfg 也兼容。
+        const raw = Object.prototype.hasOwnProperty.call(body, 'data') ? body.data : body;
+        const cfg = normalizeGrayCfg(raw);
+        if (!cfg) {
+          grayFallback();
+          return;
+        }
+        const at = Date.now();
+        const source = String(body.source || 'remote');
+        state.set({ gray: { cfg: cfg, at: at, source: source } });
+        try { store.set(GRAY_CFG_KEY, { cfg: cfg, at: at }); } catch (err) { /* 隐私模式忽略 */ }
+        bus.emit('tg:gray', { source: source, at: at });
+      }).catch(grayFallback);
+    },
+    /** 唯一发布层读口；含调试强开，失败即 false。 */
+    isOn: function (name) {
+      const key = String(name || '');
+      if (!key) return false;
+      const cfg = state.get('gray.cfg') || null;
+      const ctx = grayContext();
+      ctx.debug = grayDebugForce(key);
+      return grayEval(cfg, ctx, key) === true;
+    },
+    eval: grayEval,
+    debugOverride: grayDebugForce,
+    /** 取归一化规则（供 TG.gate 读 requiresAddon）。 */
+    ruleOf: function (name) {
+      const cfg = state.get('gray.cfg') || null;
+      const rule = cfg && cfg.features ? cfg.features[name] : null;
+      return rule && typeof rule === 'object' ? rule : null;
+    },
+    /** 诊断观测快照（无凭证）：deviceId / 版本 / 各 flag / 配置来源。 */
+    snapshot: function () {
+      const cfg = state.get('gray.cfg') || null;
+      const ctx = grayContext();
+      const flags = {};
+      if (cfg && cfg.features && typeof cfg.features === 'object') {
+        Object.keys(cfg.features).forEach(function (name) {
+          flags[name] = gray.isOn(name);
+        });
+      }
+      return {
+        deviceId: ctx.deviceId,
+        version: ctx.version,
+        versionCode: ctx.versionCode,
+        flags: flags,
+        source: String(state.get('gray.source') || 'none'),
+        fetchedAt: Number(state.get('gray.at')) || 0
+      };
+    }
+  };
+
+  TG.gray = gray;
+
+  /** 灰度门控路由（与 app.js ROUTES 对齐）；routeFlag 把路由名映射到功能名。 */
+  const GRAY_GATED_ROUTES = ['grayLab'];
+
+  const gate = {
+    GATED_ROUTES: GRAY_GATED_ROUTES,
+    routeFlag: function (route) {
+      return GRAY_GATED_ROUTES.indexOf(route) >= 0 ? String(route) : '';
+    },
+    /**
+     * AC-G10 口径：可见 = 灰度发布命中 && (!requiresAddon || addon 勾选)。
+     * TG.addon.on() 语义完全不改，仅在此读取，关闭态与 3.3.9 一致。
+     */
+    on: function (name) {
+      const key = String(name || '');
+      if (!gray.isOn(key)) return false;
+      const rule = gray.ruleOf(key);
+      const requiresAddon = !!(rule && rule.requiresAddon === true);
+      return !requiresAddon || (TG.addon && typeof TG.addon.on === 'function' && TG.addon.on() === true);
+    }
+  };
+
+  TG.gate = gate;
 
   /* ==========================================================================
    * 9. 启动完整性校验
