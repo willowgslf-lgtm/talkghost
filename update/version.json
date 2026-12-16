@@ -2,14 +2,14 @@
   "version": "3.4.6",
   "versionCode": 30406,
   "releasedAt": "2026-12-14",
-  "size": 137835750,
+  "size": 137834018,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
     "3.4.6：修复后台下载卡在“下载中”的问题，增加云端应急下载开关",
     "3.4.5：拓展包新增任务中心、文档中心、问答频道、友情链接（检查更新处开启），全部适配 UI"
   ],
-  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.5.bin",
+  "apkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.6.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json",
-  "sha256": "f451cae95a4d49ab7afbadc7be609ec9084704202bde02e6ce91c52249dea27a"
+  "sha256": "c0f20c67c192fd0c542329c2de1bdfc987ee3ca3fffc1bcd67aa1af765cfa152"
 }
