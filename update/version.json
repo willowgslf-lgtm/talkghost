@@ -2,7 +2,7 @@
   "version": "3.4.9",
   "versionCode": 30409,
   "releasedAt": "2026-12-14",
-  "size": 137825814,
+  "size": 137832222,
   "force": false,
   "minVersion": "1.0.0",
   "changelog": [
@@ -10,7 +10,7 @@
     "3.4.8：更新改回单线程直连GitHub（镜像加速），失败自动切COS兜底；修复多线程卡顿"
   ],
   "apkUrl": "https://github.com/willowgslf-lgtm/talkghost/releases/latest/download/app-release.apk",
-  "fallbackApkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.8.bin",
+  "fallbackApkUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/app-3.4.9.bin",
   "remoteUrl": "https://willow-1540374946.cos.ap-nanjing.myqcloud.com/talkghost/update/version.json",
-  "sha256": "956cd591ac8ca43f2aa2b95bea762818c22821908243337b30eabf522abff2fb"
+  "sha256": "03f99e335a26d61d8d8f01b56e8204942134baedad33d836b98870431c660cf9"
 }
